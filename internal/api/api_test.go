@@ -27,6 +27,7 @@ func setup(t *testing.T) testEnv {
 	cfg := config.Defaults()
 	cfg.Domain = "test-03.lan"
 	cfg.StateDir = dir
+	cfg.AllowLocalRepos = true // Tests nutzen lokale Pfade als Repo-URLs
 	st, err := store.Open(filepath.Join(dir, "db.sqlite"), filepath.Join(dir, "master.key"))
 	if err != nil {
 		t.Fatal(err)
@@ -147,6 +148,60 @@ func TestScopedTokenAndSecrets(t *testing.T) {
 	code, _ = e.do(t, "DELETE", "/v1/projects/shop/environments/beta", e.agent, nil)
 	if code != 403 {
 		t.Fatalf("beta destroy agent code=%d, erwartet 403", code)
+	}
+}
+
+func TestPublicExposureForcesToken(t *testing.T) {
+	// Server mit öffentlicher Exposition: access_mode lan muss erzwungen token werden.
+	dir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.Domain = "test-03.lan"
+	cfg.StateDir = dir
+	cfg.AllowLocalRepos = true
+	cfg.Exposure = "public"
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"), filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	mgr := deploy.NewManager(cfg, st)
+	ts := httptest.NewServer(NewServer(cfg, st, mgr).Handler())
+	t.Cleanup(ts.Close)
+	agent, _, _ := st.NewToken("agent", "agent", "")
+	e := testEnv{srv: ts, agent: agent, st: st}
+	e.do(t, "POST", "/v1/projects", agent, map[string]any{"name": "shop", "repo_url": "/tmp/shop"})
+	code, m := e.do(t, "POST", "/v1/projects/shop/environments/dev", agent, map[string]any{"access_mode": "lan"})
+	if code != 201 {
+		t.Fatalf("create env code=%d m=%v", code, m)
+	}
+	envObj, _ := m["environment"].(map[string]any)
+	access, _ := envObj["access"].(map[string]any)
+	if access == nil || access["mode"] != "token" {
+		t.Fatalf("public muss token erzwingen, erhalten %v", access)
+	}
+	if _, hatPw := m["access_password"]; !hatPw {
+		t.Fatal("public-Umgebung ohne erzeugtes Passwort in Antwort")
+	}
+}
+
+func TestRollbackCrossProjectRejected(t *testing.T) {
+	e := setup(t)
+	e.do(t, "POST", "/v1/projects", e.agent, map[string]any{"name": "shop", "repo_url": "/tmp/shop"})
+	e.do(t, "POST", "/v1/projects", e.agent, map[string]any{"name": "blog", "repo_url": "/tmp/blog"})
+	e.do(t, "POST", "/v1/projects/shop/environments/dev", e.agent, map[string]any{})
+	e.do(t, "POST", "/v1/projects/blog/environments/dev", e.agent, map[string]any{})
+	// Erfolgreiches Deployment in shop direkt in den Store legen.
+	foreign := store.Deployment{ID: "dep_fremd1", Project: "shop", Env: "dev", Ref: "main", SHA: "abc1234", Source: "agent", State: "succeeded", FinishedAt: "2026-12-19T00:00:00Z"}
+	if err := e.st.CreateDeployment(foreign); err != nil {
+		t.Fatal(err)
+	}
+	code, _ := e.do(t, "POST", "/v1/projects/blog/environments/dev/rollback", e.agent, map[string]any{"to": "dep_fremd1"})
+	if code != 404 {
+		t.Fatalf("cross-project rollback code=%d, erwartet 404", code)
+	}
+	code, _ = e.do(t, "POST", "/v1/projects/blog/environments/dev/rollback", e.agent, map[string]any{"to": "--upload-pack=touch"})
+	if code != 400 {
+		t.Fatalf("injection rollback code=%d, erwartet 400", code)
 	}
 }
 

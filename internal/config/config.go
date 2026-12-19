@@ -21,6 +21,7 @@ type Config struct {
 	ACMEEmail       string `yaml:"acme_email"`
 	BackupRepo      string `yaml:"backup_repo"`
 	BackupPassFile  string `yaml:"backup_passphrase_file"`
+	AllowLocalRepos bool   `yaml:"allow_local_repos"`
 }
 
 func Defaults() Config {
@@ -82,6 +83,8 @@ func Load(path string) (Config, error) {
 				cfg.BackupRepo = v
 			case "backup_passphrase_file":
 				cfg.BackupPassFile = v
+			case "allow_local_repos":
+				cfg.AllowLocalRepos = v == "true"
 			}
 		}
 	}

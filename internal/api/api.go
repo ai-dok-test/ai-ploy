@@ -7,9 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -275,6 +278,39 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, map[string]any{"ok": status == 200, "checks": checks})
 }
 
+// validRepoURL begrenzt Repository-URLs: keine Option-Injection (führendes -),
+// keine lokalen Pfade ohne Freigabe, keine Loopback-/privaten IP-Literale als Host.
+func validRepoURL(raw string, allowLocal bool) bool {
+	if raw == "" || strings.HasPrefix(raw, "-") {
+		return false
+	}
+	host := ""
+	isLocal := !strings.Contains(raw, "://") && !strings.HasPrefix(raw, "git@")
+	if strings.Contains(raw, "://") {
+		if u, err := url.Parse(raw); err == nil {
+			host = u.Hostname()
+		}
+	} else if strings.HasPrefix(raw, "git@") {
+		rest := strings.TrimPrefix(raw, "git@")
+		if h, _, ok := strings.Cut(rest, ":"); ok {
+			host = h
+		}
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+			// SSH/HTTPS zu internen IP-Literalen ist ein SSRF-Vektor vom Host aus.
+			return false
+		}
+	}
+	if isLocal && !allowLocal {
+		return false
+	}
+	return true
+}
+
 func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	tok, _ := tokenFrom(r)
 	if tok.Role == "agent" && tok.ScopeProject != "" {
@@ -290,6 +326,22 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	if err := readJSON(r, &body); err != nil || body.Name == "" || body.RepoURL == "" {
 		writeErr(w, 400, "invalid_request", "name und repo_url sind Pflicht", "", nil)
 		return
+	}
+	if strings.HasPrefix(body.RepoURL, "-") {
+		writeErr(w, 400, "invalid_request", "repo_url darf nicht mit - beginnen", "", nil)
+		return
+	}
+	if !validRepoURL(body.RepoURL, s.cfg.AllowLocalRepos) {
+		writeErr(w, 400, "invalid_request", "repo_url ist nicht erlaubt (nur ssh/https, keine lokalen Pfade/IPs ohne Freigabe)", "", nil)
+		return
+	}
+	if body.ComposePath != "" {
+		clean := path.Clean(body.ComposePath)
+		if strings.HasPrefix(clean, "/") || clean == ".." || strings.HasPrefix(clean, "../") || strings.Contains(clean, "\\") {
+			writeErr(w, 400, "invalid_request", "compose_path muss relativ innerhalb des Repositorys liegen", "", nil)
+			return
+		}
+		body.ComposePath = clean
 	}
 	if !deploy.ValidName(body.Name) {
 		writeErr(w, 400, "invalid_name", "Name muss RFC1123 entsprechen (a-z,0-9,-)", "", nil)
@@ -436,11 +488,19 @@ func (s *Server) createEnv(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = readJSON(r, &body)
 	accessMode := body.AccessMode
-	if accessMode == "" {
-		accessMode = "lan"
-		if s.cfg.Exposure == "public" {
-			accessMode = "token"
+	if accessMode != "" && accessMode != "lan" && accessMode != "token" {
+		writeErr(w, 400, "invalid_request", "access_mode muss lan oder token sein", "", nil)
+		return
+	}
+	// Öffentliche Instanz: Zugangsschutz ist Pflicht und kann nicht per
+	// access_mode:"lan" umgangen werden (Review-Befund).
+	if s.cfg.Exposure == "public" {
+		accessMode = "token"
+		if body.AccessPassword == "" && false {
+			// Passwort wird unten erzeugt.
 		}
+	} else if accessMode == "" {
+		accessMode = "lan"
 	}
 	env, err := s.st.CreateEnvironment(projName, kind, accessMode)
 	if err != nil {
@@ -698,6 +758,16 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
 		}
 		text = out
 	}
+	// Secret-Werte in Logs maskieren (Defense-in-depth gegen versehentliche Ausgabe).
+	if env2, ok2 := s.st.EnvironmentByKind(d.Project, d.Env); ok2 {
+		if sm, err := s.st.SecretsMap(env2.ID); err == nil {
+			for _, v := range sm {
+				if len(v) >= 4 {
+					text = strings.ReplaceAll(text, v, "***")
+				}
+			}
+		}
+	}
 	writeJSON(w, 200, map[string]any{"deployment_id": id, "stream": stream, "logs": text})
 }
 
@@ -742,16 +812,21 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		d, ok2 := s.st.DeploymentByID(target)
-		if !ok2 || d.State != "succeeded" {
-			// target als SHA interpretieren
-			if target == "" {
-				writeErr(w, 404, "not_found", "Ziel nicht gefunden", "", nil)
+		if ok2 && d.State == "succeeded" {
+			// Ein fremdes Deployment darf nie als Rollback-Ziel dienen.
+			if d.Project != projName || d.Env != kind {
+				writeErr(w, 404, "not_found", "Deployment gehört nicht zu dieser Umgebung", "", nil)
+				return
+			}
+			prev = d
+			found = true
+		} else {
+			// Freies Ziel nur als hex-SHA (7–64 Zeichen), sonst Injection-Gefahr.
+			if !rollbackSHARX.MatchString(target) {
+				writeErr(w, 400, "invalid_sha", "Ziel muss eine Deployment-ID oder eine hex-SHA sein", "", nil)
 				return
 			}
 			prev = store.Deployment{Project: projName, Env: kind, Ref: target, SHA: target, ImageRefs: envImageRefsFallback(s.st, projName, kind, target)}
-			found = true
-		} else {
-			prev = d
 			found = true
 		}
 	}
@@ -791,6 +866,8 @@ func envImageRefsFallback(st *store.Store, project, env, sha string) string {
 }
 
 var secretKeyRE = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
+
+var rollbackSHARX = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
 
 func (s *Server) putSecrets(w http.ResponseWriter, r *http.Request) {
 	tok, _ := tokenFrom(r)

@@ -138,9 +138,9 @@ if plan "binary + config"; then
   elif [ -n "$RELEASE_URL" ]; then
     ARCH=$(dpkg --print-architecture)
     curl -fsSL "$RELEASE_URL/aiployd-$ARCH" -o "/tmp/aiployd-$ARCH"
-    if curl -fsSL "$RELEASE_URL/aiployd-$ARCH.sha256" -o "/tmp/aiployd-$ARCH.sha256" 2>/dev/null; then
-      (cd /tmp && sha256sum -c "aiployd-$ARCH.sha256")
-    fi
+    # Prüfsumme ist Pflicht: ohne sie wird nichts installiert.
+    curl -fsSL "$RELEASE_URL/aiployd-$ARCH.sha256" -o "/tmp/aiployd-$ARCH.sha256" || die "Prüfsumme fehlt (aiployd-$ARCH.sha256) — Installation abgebrochen"
+    (cd /tmp && sha256sum -c "aiployd-$ARCH.sha256") || die "Prüfsumme stimmt nicht — Installation abgebrochen"
     install -m 0755 "/tmp/aiployd-$ARCH" /usr/local/bin/aiployd
     rm -f "/tmp/aiployd-$ARCH"
   else
@@ -162,6 +162,7 @@ tls_mode: ${TLS_MODE}
 acme_email: ${ACME_EMAIL}
 backup_repo: /var/lib/aiploy/backups/restic
 backup_passphrase_file: /etc/aiploy/restic-passphrase
+allow_local_repos: ${AIPLOY_ALLOW_LOCAL_REPOS:-false}
 EOF
   # restic-Passphrase erzeugen (falls fehlend) und Repository initialisieren
   if [ ! -f /etc/aiploy/restic-passphrase ]; then

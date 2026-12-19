@@ -95,7 +95,8 @@ if [ -n "$BINARY" ]; then
 elif [ -n "$RELEASE_URL" ]; then
   ARCH=$(dpkg --print-architecture)
   curl -fsSL "$RELEASE_URL/aiploy-$ARCH" -o "/tmp/aiploy-$ARCH"
-  if curl -fsSL "$RELEASE_URL/aiploy-$ARCH.sha256" -o "/tmp/aiploy-$ARCH.sha256" 2>/dev/null; then (cd /tmp && sha256sum -c "aiploy-$ARCH.sha256"); fi
+  curl -fsSL "$RELEASE_URL/aiploy-$ARCH.sha256" -o "/tmp/aiploy-$ARCH.sha256" || die "Prüfsumme fehlt (aiploy-$ARCH.sha256) — Installation abgebrochen"
+  (cd /tmp && sha256sum -c "aiploy-$ARCH.sha256") || die "Prüfsumme stimmt nicht — Installation abgebrochen"
   install -m 0755 "/tmp/aiploy-$ARCH" "$BIN_DIR/aiploy"; rm -f "/tmp/aiploy-$ARCH"
 else
   die "--binary oder --release ist nötig"

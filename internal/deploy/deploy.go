@@ -184,6 +184,9 @@ func tailLines(s string, n int) string {
 }
 
 func (m *Manager) resolveRef(project, envName, ref string) (string, error) {
+	if strings.HasPrefix(ref, "-") {
+		return "", fmt.Errorf("ref darf nicht mit - beginnen")
+	}
 	dir := m.checkoutDir(project, envName)
 	gitEnv := m.gitEnv(project)
 	// Remote zuerst: der lokale Branch im Checkout ist ein veralteter Klon-Stand.
@@ -484,6 +487,12 @@ func (m *Manager) RunDeployment(depID string) {
 		return
 	}
 	composeAbs := filepath.Join(repoDir, proj.ComposePath)
+	// Defense-in-depth: Compose-Pfad muss im Checkout bleiben (auch bei manipulierten DB-Einträgen).
+	if rel, rerr := filepath.Rel(repoDir, composeAbs); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		failDeployment(m.st, &dep, "invalid_manifest", "compose_path verlässt das Repository", "")
+		failEnv("invalid_manifest", "compose_path ungültig")
+		return
+	}
 	if _, err := os.Stat(composeAbs); err != nil {
 		failDeployment(m.st, &dep, "invalid_manifest", "Compose-Datei fehlt: "+proj.ComposePath, "")
 		failEnv("invalid_manifest", "Compose-Datei fehlt")
@@ -517,6 +526,8 @@ func (m *Manager) RunDeployment(depID string) {
 		failEnv("internal", "Interner Fehler")
 		return
 	}
+	// Die aufgelöste Config enthält interpolierte Secrets: nach der Prüfung entfernen.
+	defer os.Remove(resolvedPath)
 	violations, err := policy.Validate(resolvedPath, composeAbs, repoDir)
 	if err != nil {
 		failDeployment(m.st, &dep, "internal", "Policy-Prüfung fehlgeschlagen", err.Error())
