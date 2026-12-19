@@ -1,0 +1,7 @@
+# erwartete Regel: too_many_replicas
+
+services:
+  web:
+    image: nginx:alpine
+    deploy:
+      replicas: 5

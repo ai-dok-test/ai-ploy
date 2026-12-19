@@ -1,0 +1,7 @@
+# erwartete Regel: dns
+
+services:
+  web:
+    image: nginx:alpine
+    dns:
+      - 8.8.8.8

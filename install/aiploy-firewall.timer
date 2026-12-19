@@ -1,0 +1,10 @@
+[Unit]
+Description=Re-apply ai-ploy container network rules
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

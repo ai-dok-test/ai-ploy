@@ -1,0 +1,15 @@
+# erwartete Regel: stack_cpu_exceeded
+
+services:
+  a:
+    image: nginx:alpine
+    deploy:
+      resources:
+        limits:
+          cpus: "3"
+  b:
+    image: nginx:alpine
+    deploy:
+      resources:
+        limits:
+          cpus: "3"

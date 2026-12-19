@@ -1,0 +1,6 @@
+services:
+  web:
+    build: .
+  cache:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]

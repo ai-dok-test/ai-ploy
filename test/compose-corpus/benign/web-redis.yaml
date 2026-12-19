@@ -1,0 +1,11 @@
+services:
+  web:
+    image: node:22-alpine
+    command: ["node", "server.js"]
+    environment:
+      REDIS_URL: redis://cache:6379
+    depends_on:
+      - cache
+  cache:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]

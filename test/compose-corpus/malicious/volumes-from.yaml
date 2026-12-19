@@ -1,0 +1,10 @@
+# erwartete Regel: volumes_from
+
+services:
+  other:
+    image: alpine:3
+    command: ["sleep", "600"]
+  web:
+    image: nginx:alpine
+    volumes_from:
+      - other

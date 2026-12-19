@@ -1,0 +1,9 @@
+services:
+  web:
+    image: nginx:alpine
+    configs:
+      - source: app
+        target: /etc/app.conf
+configs:
+  app:
+    content: "key=value\n"

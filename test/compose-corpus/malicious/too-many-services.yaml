@@ -1,0 +1,25 @@
+# erwartete Regel: too_many_services
+
+services:
+  s1:
+    image: nginx:alpine
+  s2:
+    image: nginx:alpine
+  s3:
+    image: nginx:alpine
+  s4:
+    image: nginx:alpine
+  s5:
+    image: nginx:alpine
+  s6:
+    image: nginx:alpine
+  s7:
+    image: nginx:alpine
+  s8:
+    image: nginx:alpine
+  s9:
+    image: nginx:alpine
+  s10:
+    image: nginx:alpine
+  s11:
+    image: nginx:alpine

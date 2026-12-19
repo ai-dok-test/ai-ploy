@@ -1,0 +1,6 @@
+# erwartete Regel: mem_swappiness
+
+services:
+  web:
+    image: nginx:alpine
+    mem_swappiness: 0

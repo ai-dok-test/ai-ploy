@@ -1,0 +1,181 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"aiploy/internal/api"
+	"aiploy/internal/config"
+	"aiploy/internal/deploy"
+	"aiploy/internal/proxy"
+	"aiploy/internal/store"
+)
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "backup-state" {
+		runBackupState(os.Args[2:])
+		return
+	}
+	configPath := flag.String("config", "/etc/aiploy/config.yaml", "Konfigurationsdatei")
+	domain := flag.String("domain", "", "Domain überschreiben")
+	listen := flag.String("listen", "", "Listen-Adresse überschreiben")
+	stateDir := flag.String("state-dir", "", "State-Verzeichnis überschreiben")
+	flag.Parse()
+
+	cfg, err := config.Load(*configPath)
+	if err != nil && *configPath != "" {
+		// Ohne Datei weiterlaufen, wenn Domain per Flag/Env gesetzt ist.
+		if _, statErr := os.Stat(*configPath); statErr != nil && (*domain != "" || os.Getenv("AIPLOY_DOMAIN") != "") {
+			cfg = config.Defaults()
+			if *domain != "" {
+				cfg.Domain = *domain
+			} else {
+				cfg.Domain = os.Getenv("AIPLOY_DOMAIN")
+			}
+		} else if err != nil {
+			log.Fatalf("config: %v", err)
+		}
+	}
+	if *domain != "" {
+		cfg.Domain = *domain
+	}
+	if *listen != "" {
+		cfg.Listen = *listen
+	}
+	if *stateDir != "" {
+		cfg.StateDir = *stateDir
+	}
+	if cfg.Domain == "" {
+		log.Fatalf("domain fehlt (Flag --domain, Env AIPLOY_DOMAIN oder Config)")
+	}
+	for _, d := range []string{cfg.StateDir, cfg.WorkDir(), cfg.KeysDir(), cfg.LogsDir()} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			log.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	st, err := store.Open(cfg.DBPath(), cfg.MasterKeyPath())
+	if err != nil {
+		log.Fatalf("store: %v", err)
+	}
+	defer st.Close()
+
+	if st.CountTokens() == 0 {
+		opTok, _, _ := st.NewToken("operator", "operator", "")
+		agTok, _, _ := st.NewToken("agent", "agent", "")
+		content := fmt.Sprintf("operator: %s\nagent: %s\n", opTok, agTok)
+		if err := os.WriteFile(cfg.BootstrapPath(), []byte(content), 0o600); err != nil {
+			log.Fatalf("bootstrap tokens schreiben: %v", err)
+		}
+		log.Printf("bootstrap tokens geschrieben nach %s", cfg.BootstrapPath())
+	}
+
+	mgr := deploy.NewManager(cfg, st)
+	reconcileSecs := 120
+	if v := os.Getenv("AIPLOY_RECONCILE_INTERVAL_SEC"); v != "" {
+		if n, err := fmt.Sscanf(v, "%d", &reconcileSecs); err != nil || n != 1 || reconcileSecs < 5 {
+			reconcileSecs = 120
+		}
+	}
+	mgr.StartReconciler(time.Duration(reconcileSecs) * time.Second)
+	mgr.StartLoops()
+	// Laufende Deployments als failed markieren (Absturz-Neustart-Verhalten, Phase 1 minimal).
+	srv := api.NewServer(cfg, st, mgr)
+
+	// Caddy-Konfiguration aus dem Ist-Zustand laden (falls Caddy läuft).
+	if err := proxy.ReloadFromStore(cfg, st); err != nil {
+		log.Printf("warn: caddy reload beim Start fehlgeschlagen: %v", err)
+	}
+
+	httpSrv := &http.Server{
+		Addr:         cfg.Listen,
+		Handler:      srv.Handler(),
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 120 * time.Second,
+	}
+	log.Printf("aiployd hört auf %s (domain %s, state %s)", cfg.Listen, cfg.Domain, cfg.StateDir)
+	log.Fatal(httpSrv.ListenAndServe())
+}
+
+// runBackupState: `aiployd backup-state <ziel>` sichert DB, Master-Key,
+// Konfiguration, Deploy-Keys und CA-Dateien in ein Verzeichnis (Phase 4).
+// Das Verzeichnis ist vertraulich zu behandeln (enthält Schlüssel).
+func runBackupState(args []string) {
+	if len(args) < 1 {
+		fmt.Fprintln(os.Stderr, "Aufruf: aiployd backup-state <zielverzeichnis> [--config pfad]")
+		os.Exit(2)
+	}
+	target := args[0]
+	configPath := "/etc/aiploy/config.yaml"
+	for i := 1; i+1 < len(args); i++ {
+		if args[i] == "--config" {
+			configPath = args[i+1]
+		}
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		if _, serr := os.Stat(configPath); serr == nil {
+			log.Fatalf("config: %v", err)
+		}
+		cfg = config.Defaults()
+		if d := os.Getenv("AIPLOY_DOMAIN"); d != "" {
+			cfg.Domain = d
+		}
+		if d := os.Getenv("AIPLOY_STATE_DIR"); d != "" {
+			cfg.StateDir = d
+		}
+	}
+	if err := os.MkdirAll(target, 0o750); err != nil {
+		log.Fatalf("ziel anlegen: %v", err)
+	}
+	st, err := store.Open(cfg.DBPath(), cfg.MasterKeyPath())
+	if err != nil {
+		log.Fatalf("store öffnen: %v", err)
+	}
+	defer st.Close()
+	dbDest := filepath.Join(target, "aiploy.db")
+	if err := st.BackupTo(dbDest); err != nil {
+		log.Fatalf("db backup: %v", err)
+	}
+	copyFile := func(src, dst string) {
+		data, err := os.ReadFile(src)
+		if err != nil {
+			log.Printf("warn: %s übersprungen (%v)", src, err)
+			return
+		}
+		if err := os.WriteFile(dst, data, 0o600); err != nil {
+			log.Fatalf("kopieren %s: %v", dst, err)
+		}
+	}
+	copyFile(cfg.MasterKeyPath(), filepath.Join(target, "master.key"))
+	if data, err := os.ReadFile(configPath); err == nil {
+		_ = os.WriteFile(filepath.Join(target, "config.yaml"), data, 0o640)
+	}
+	// Deploy-Keys rekursiv kopieren
+	_ = filepath.Walk(cfg.KeysDir(), func(p string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		rel, _ := filepath.Rel(cfg.KeysDir(), p)
+		dst := filepath.Join(target, "keys", rel)
+		_ = os.MkdirAll(filepath.Dir(dst), 0o750)
+		copyFile(p, dst)
+		return nil
+	})
+	// CA-Dateien (Root/Intermediate inkl. Schlüssel) — vertraulich behandeln.
+	if entries, err := os.ReadDir(cfg.CADir); err == nil {
+		caDir := filepath.Join(target, "ca")
+		_ = os.MkdirAll(caDir, 0o750)
+		for _, en := range entries {
+			if !en.IsDir() {
+				copyFile(filepath.Join(cfg.CADir, en.Name()), filepath.Join(caDir, en.Name()))
+			}
+		}
+	}
+	fmt.Printf("State-Backup geschrieben nach %s\n", target)
+}

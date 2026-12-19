@@ -1,0 +1,9 @@
+services:
+  web:
+    image: nginx:alpine
+    deploy:
+      replicas: 2
+  db:
+    image: postgres:16
+    deploy:
+      replicas: 1

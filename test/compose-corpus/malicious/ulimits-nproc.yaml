@@ -1,0 +1,7 @@
+# erwartete Regel: ulimits
+
+services:
+  web:
+    image: nginx:alpine
+    ulimits:
+      nproc: 65535

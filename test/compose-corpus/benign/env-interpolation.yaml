@@ -1,0 +1,8 @@
+services:
+  web:
+    image: nginx:alpine
+    env_file:
+      - ./app.env
+    environment:
+      MODE: ${APP_MODE:-dev}
+      FEATURE_X: ${FEATURE_X:-0}

@@ -1,0 +1,7 @@
+# erwartete Regel: cap_add
+
+services:
+  web:
+    image: nginx:alpine
+    cap_add:
+      - SYS_ADMIN

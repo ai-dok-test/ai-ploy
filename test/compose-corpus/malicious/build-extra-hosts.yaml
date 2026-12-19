@@ -1,0 +1,8 @@
+# erwartete Regel: build_extra_hosts
+
+services:
+  web:
+    build:
+      context: .
+      extra_hosts:
+        host.docker.internal: 172.17.0.1

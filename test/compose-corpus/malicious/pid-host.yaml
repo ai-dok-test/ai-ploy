@@ -1,0 +1,6 @@
+# erwartete Regel: pid_host
+
+services:
+  web:
+    image: nginx:alpine
+    pid: host

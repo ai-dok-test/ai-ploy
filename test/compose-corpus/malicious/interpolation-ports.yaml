@@ -1,0 +1,7 @@
+# erwartete Regel: ports
+
+services:
+  web:
+    image: nginx:alpine
+    ports:
+      - "${HOST_PORT:-8080}:80"

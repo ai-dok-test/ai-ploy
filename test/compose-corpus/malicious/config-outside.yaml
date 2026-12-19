@@ -1,0 +1,11 @@
+# erwartete Regel: config_outside_repo
+
+services:
+  web:
+    image: nginx:alpine
+    configs:
+      - source: passwd
+        target: /tmp/passwd
+configs:
+  passwd:
+    file: /etc/passwd

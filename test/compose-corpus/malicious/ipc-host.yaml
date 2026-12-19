@@ -1,0 +1,6 @@
+# erwartete Regel: ipc_host
+
+services:
+  web:
+    image: nginx:alpine
+    ipc: host

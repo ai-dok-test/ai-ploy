@@ -1,0 +1,7 @@
+# erwartete Regel: security_opt
+
+services:
+  web:
+    image: nginx:alpine
+    security_opt:
+      - seccomp:unconfined

@@ -1,0 +1,7 @@
+# erwartete Regel: deploy_mode_global
+
+services:
+  web:
+    image: nginx:alpine
+    deploy:
+      mode: global

@@ -1,0 +1,9 @@
+# erwartete Regel: deploy_placement
+
+services:
+  web:
+    image: nginx:alpine
+    deploy:
+      placement:
+        constraints:
+          - "node.role == manager"

@@ -1,0 +1,4 @@
+# erwartete Regel: privileged
+
+include:
+  - ./included-privileged.yaml

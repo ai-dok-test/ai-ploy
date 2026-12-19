@@ -1,0 +1,6 @@
+# erwartete Regel: build_context_outside_repo
+
+services:
+  web:
+    build:
+      context: ../..

@@ -1,0 +1,7 @@
+# erwartete Regel: build_network_host
+
+services:
+  web:
+    build:
+      context: .
+      network: host

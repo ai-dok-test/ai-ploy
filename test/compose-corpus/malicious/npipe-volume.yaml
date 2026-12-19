@@ -1,0 +1,7 @@
+# erwartete Regel: npipe_volume
+
+services:
+  web:
+    image: nginx:alpine
+    volumes:
+      - "//./pipe/docker_engine:/var/run/docker.sock"

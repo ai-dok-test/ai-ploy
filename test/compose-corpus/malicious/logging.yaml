@@ -1,0 +1,9 @@
+# erwartete Regel: logging
+
+services:
+  web:
+    image: nginx:alpine
+    logging:
+      driver: syslog
+      options:
+        syslog-address: "udp://10.0.0.9:514"

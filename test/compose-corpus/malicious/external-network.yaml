@@ -1,0 +1,10 @@
+# erwartete Regel: external_network
+
+services:
+  web:
+    image: nginx:alpine
+    networks:
+      - shared
+networks:
+  shared:
+    external: true

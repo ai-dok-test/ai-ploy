@@ -1,0 +1,14 @@
+# erwartete Regel: volume_driver_opts
+
+services:
+  web:
+    image: nginx:alpine
+    volumes:
+      - data:/data
+volumes:
+  data:
+    driver: local
+    driver_opts:
+      type: ext4
+      device: /dev/sda1
+      o: bind

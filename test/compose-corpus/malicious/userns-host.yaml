@@ -1,0 +1,6 @@
+# erwartete Regel: userns_mode_host
+
+services:
+  web:
+    image: nginx:alpine
+    userns_mode: host

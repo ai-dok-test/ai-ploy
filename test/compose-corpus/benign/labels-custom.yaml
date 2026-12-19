@@ -1,0 +1,6 @@
+services:
+  web:
+    image: nginx:alpine
+    labels:
+      com.example.team: platform
+      org.opencontainers.image.title: demo

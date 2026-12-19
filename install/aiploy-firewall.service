@@ -1,0 +1,11 @@
+[Unit]
+Description=ai-ploy container network rules
+After=docker.service
+Wants=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/aiploy/firewall.env
+ExecStart=/etc/aiploy/firewall.sh

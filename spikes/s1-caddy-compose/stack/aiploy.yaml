@@ -1,0 +1,9 @@
+version: 1
+service: web
+port: 80
+health:
+  path: /healthz
+  interval: 2s
+  timeout: 2s
+  retries: 15
+  start_period: 5s

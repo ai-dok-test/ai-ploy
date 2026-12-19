@@ -1,0 +1,6 @@
+# erwartete Regel: stop_grace_period
+
+services:
+  web:
+    image: nginx:alpine
+    stop_grace_period: 10m

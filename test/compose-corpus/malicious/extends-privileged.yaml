@@ -1,0 +1,7 @@
+# erwartete Regel: privileged
+
+services:
+  web:
+    extends:
+      file: ./extends-base.yaml
+      service: base

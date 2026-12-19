@@ -1,0 +1,7 @@
+# erwartete Regel: bind_mount_outside_repo
+
+services:
+  web:
+    image: nginx:alpine
+    volumes:
+      - "../../../etc:/host:ro"

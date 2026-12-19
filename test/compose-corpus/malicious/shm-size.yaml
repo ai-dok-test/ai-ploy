@@ -1,0 +1,6 @@
+# erwartete Regel: shm_size
+
+services:
+  web:
+    image: nginx:alpine
+    shm_size: 1g

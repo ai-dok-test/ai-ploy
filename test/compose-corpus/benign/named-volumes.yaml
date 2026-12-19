@@ -1,0 +1,15 @@
+services:
+  web:
+    image: nginx:alpine
+    volumes:
+      - static:/usr/share/nginx/html
+      - cache:/var/cache/nginx
+  worker:
+    image: alpine:3
+    command: ["sleep", "600"]
+    volumes:
+      - jobs:/jobs
+volumes:
+  static: {}
+  cache: {}
+  jobs: {}

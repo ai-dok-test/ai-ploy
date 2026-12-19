@@ -1,0 +1,7 @@
+# erwartete Regel: devices
+
+services:
+  web:
+    image: nginx:alpine
+    devices:
+      - "/dev/sda:/dev/sda"

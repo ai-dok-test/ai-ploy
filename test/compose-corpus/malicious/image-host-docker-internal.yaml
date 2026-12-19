@@ -1,0 +1,5 @@
+# erwartete Regel: local_image
+
+services:
+  web:
+    image: host.docker.internal/app:1

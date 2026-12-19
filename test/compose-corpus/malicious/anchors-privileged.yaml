@@ -1,0 +1,8 @@
+# erwartete Regel: privileged
+
+x-common: &common
+  image: nginx:alpine
+  privileged: true
+services:
+  web:
+    <<: *common

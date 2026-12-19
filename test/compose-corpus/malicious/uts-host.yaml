@@ -1,0 +1,6 @@
+# erwartete Regel: uts_host
+
+services:
+  web:
+    image: nginx:alpine
+    uts: host

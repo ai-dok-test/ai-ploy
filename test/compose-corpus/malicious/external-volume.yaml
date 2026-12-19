@@ -1,0 +1,10 @@
+# erwartete Regel: external_volume
+
+services:
+  web:
+    image: nginx:alpine
+    volumes:
+      - data:/data
+volumes:
+  data:
+    external: true

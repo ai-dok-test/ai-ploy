@@ -1,0 +1,7 @@
+# erwartete Regel: env_file_outside_repo
+
+services:
+  web:
+    image: nginx:alpine
+    env_file:
+      - /etc/environment

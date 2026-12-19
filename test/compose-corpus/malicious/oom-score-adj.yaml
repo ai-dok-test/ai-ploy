@@ -1,0 +1,6 @@
+# erwartete Regel: oom_score_adj
+
+services:
+  web:
+    image: nginx:alpine
+    oom_score_adj: -1000

@@ -1,0 +1,6 @@
+# erwartete Regel: cap_add
+
+services:
+  web:
+    image: nginx:alpine
+    cap_add: !override ["SYS_ADMIN"]

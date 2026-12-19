@@ -1,0 +1,5 @@
+# erwartete Regel: local_image
+
+services:
+  web:
+    image: 10.0.0.5:5000/app:1

@@ -1,0 +1,6 @@
+# erwartete Regel: cgroup_host
+
+services:
+  web:
+    image: nginx:alpine
+    cgroup: host

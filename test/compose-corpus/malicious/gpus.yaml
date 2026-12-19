@@ -1,0 +1,6 @@
+# erwartete Regel: gpus
+
+services:
+  web:
+    image: nginx:alpine
+    gpus: all

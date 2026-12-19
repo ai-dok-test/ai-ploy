@@ -1,0 +1,6 @@
+# erwartete Regel: network_mode
+
+services:
+  web:
+    image: nginx:alpine
+    network_mode: host

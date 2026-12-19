@@ -1,0 +1,7 @@
+# erwartete Regel: sysctls
+
+services:
+  web:
+    image: nginx:alpine
+    sysctls:
+      net.ipv4.ip_forward: "1"

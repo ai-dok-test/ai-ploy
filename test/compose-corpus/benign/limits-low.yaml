@@ -1,0 +1,23 @@
+services:
+  web:
+    image: nginx:alpine
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+          cpus: 0.25
+  cache:
+    image: redis:7-alpine
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+          cpus: 0.25
+  worker:
+    image: alpine:3
+    command: ["sleep", "600"]
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+          cpus: 0.25

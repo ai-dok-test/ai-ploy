@@ -1,0 +1,7 @@
+# erwartete Regel: platform_label
+
+services:
+  web:
+    image: nginx:alpine
+    labels:
+      com.docker.compose.project: spoofed

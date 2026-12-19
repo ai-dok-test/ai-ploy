@@ -1,0 +1,7 @@
+# erwartete Regel: extra_hosts
+
+services:
+  web:
+    image: nginx:alpine
+    extra_hosts:
+      host.docker.internal: 172.17.0.1

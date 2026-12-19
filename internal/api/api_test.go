@@ -1,0 +1,167 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+
+	"aiploy/internal/config"
+	"aiploy/internal/deploy"
+	"aiploy/internal/store"
+)
+
+type testEnv struct {
+	srv    *httptest.Server
+	agent  string
+	oper   string
+	scoped string
+	st     *store.Store
+}
+
+func setup(t *testing.T) testEnv {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.Domain = "test-03.lan"
+	cfg.StateDir = dir
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"), filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	mgr := deploy.NewManager(cfg, st)
+	srv := NewServer(cfg, st, mgr)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	agent, _, _ := st.NewToken("agent", "agent", "")
+	oper, _, _ := st.NewToken("operator", "operator", "")
+	scoped, _, _ := st.NewToken("scoped", "agent", "shop")
+	return testEnv{srv: ts, agent: agent, oper: oper, scoped: scoped, st: st}
+}
+
+func (e testEnv) do(t *testing.T, method, path, token string, body any) (int, map[string]any) {
+	t.Helper()
+	var rdr *bytes.Reader
+	if body != nil {
+		data, _ := json.Marshal(body)
+		rdr = bytes.NewReader(data)
+	} else {
+		rdr = bytes.NewReader(nil)
+	}
+	req, _ := http.NewRequest(method, e.srv.URL+path, rdr)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var m map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&m)
+	return resp.StatusCode, m
+}
+
+func TestPingAndAuth(t *testing.T) {
+	e := setup(t)
+	code, _ := e.do(t, "GET", "/v1/ping", "", nil)
+	if code != 200 {
+		t.Fatalf("ping code=%d", code)
+	}
+	code, _ = e.do(t, "GET", "/v1/whoami", "", nil)
+	if code != 401 {
+		t.Fatalf("ohne Token code=%d, erwartet 401", code)
+	}
+	code, m := e.do(t, "GET", "/v1/whoami", e.agent, nil)
+	if code != 200 || m["role"] != "agent" {
+		t.Fatalf("whoami code=%d m=%v", code, m)
+	}
+}
+
+func TestProjectValidation(t *testing.T) {
+	e := setup(t)
+	code, _ := e.do(t, "POST", "/v1/projects", e.agent, map[string]any{"name": "CA", "repo_url": "https://x/y.git"})
+	if code != 400 {
+		t.Fatalf("invalid name code=%d, erwartet 400", code)
+	}
+	code, _ = e.do(t, "POST", "/v1/projects", e.agent, map[string]any{"name": "api", "repo_url": "https://x/y.git"})
+	if code != 409 {
+		t.Fatalf("reserved code=%d, erwartet 409", code)
+	}
+	code, m := e.do(t, "POST", "/v1/projects", e.agent, map[string]any{"name": "shop", "repo_url": "/tmp/shop"})
+	if code != 201 {
+		t.Fatalf("create code=%d m=%v", code, m)
+	}
+	code, _ = e.do(t, "POST", "/v1/projects", e.agent, map[string]any{"name": "shop", "repo_url": "/tmp/shop"})
+	if code != 409 {
+		t.Fatalf("dup code=%d, erwartet 409", code)
+	}
+}
+
+func TestScopedTokenAndSecrets(t *testing.T) {
+	e := setup(t)
+	if code, _ := e.do(t, "POST", "/v1/projects", e.agent, map[string]any{"name": "shop", "repo_url": "/tmp/shop"}); code != 201 {
+		t.Fatalf("create shop code=%d", code)
+	}
+	if code, _ := e.do(t, "POST", "/v1/projects", e.agent, map[string]any{"name": "blog", "repo_url": "/tmp/blog"}); code != 201 {
+		t.Fatalf("create blog code=%d", code)
+	}
+	// Scope shop: blog ist unsichtbar (404), shop sichtbar
+	if code, _ := e.do(t, "GET", "/v1/projects/blog", e.scoped, nil); code != 404 {
+		t.Fatalf("scoped fremd code=%d, erwartet 404", code)
+	}
+	if code, _ := e.do(t, "GET", "/v1/projects/shop", e.scoped, nil); code != 200 {
+		t.Fatalf("scoped eigen code=%d, erwartet 200", code)
+	}
+	// Umgebung + Secrets
+	if code, _ := e.do(t, "POST", "/v1/projects/shop/environments/dev", e.agent, map[string]any{}); code != 201 {
+		t.Fatalf("env dev code=%d", code)
+	}
+	if code, _ := e.do(t, "POST", "/v1/projects/shop/environments/beta", e.agent, map[string]any{}); code != 201 {
+		t.Fatalf("env beta code=%d", code)
+	}
+	code, m := e.do(t, "PUT", "/v1/projects/shop/environments/dev/secrets", e.agent, map[string]any{"secrets": map[string]any{"DB_PASS": "marker-wert"}})
+	if code != 200 {
+		t.Fatalf("secret set code=%d m=%v", code, m)
+	}
+	code, m = e.do(t, "GET", "/v1/projects/shop/environments/dev/secrets", e.agent, nil)
+	if code != 200 {
+		t.Fatalf("secret list code=%d", code)
+	}
+	keys, _ := m["keys"].([]any)
+	if len(keys) != 1 || keys[0] != "DB_PASS" {
+		t.Fatalf("keys=%v", m["keys"])
+	}
+	// beta-Secrets nur operator
+	code, _ = e.do(t, "PUT", "/v1/projects/shop/environments/beta/secrets", e.agent, map[string]any{"secrets": map[string]any{"X": "y"}})
+	if code != 403 {
+		t.Fatalf("beta secret agent code=%d, erwartet 403", code)
+	}
+	// beta zerstören nur operator
+	code, _ = e.do(t, "DELETE", "/v1/projects/shop/environments/beta", e.agent, nil)
+	if code != 403 {
+		t.Fatalf("beta destroy agent code=%d, erwartet 403", code)
+	}
+}
+
+func TestPreviewDeployPhase2(t *testing.T) {
+	e := setup(t)
+	e.do(t, "POST", "/v1/projects", e.agent, map[string]any{"name": "shop", "repo_url": "/tmp/shop"})
+	e.do(t, "POST", "/v1/projects/shop/environments/preview", e.agent, map[string]any{})
+	// Repo existiert nicht lokal: Soll-Stand nicht ermittelbar -> 424 (kein willkürlicher Ref).
+	code, m := e.do(t, "POST", "/v1/projects/shop/environments/preview/deployments", e.agent, map[string]any{"ref": "feature/x"})
+	if code != 424 && code != 409 {
+		t.Fatalf("preview deploy ohne Repo code=%d m=%v, erwartet 424 oder 409", code, m)
+	}
+	// dev-Reconcile gibt es nicht
+	code, _ = e.do(t, "POST", "/v1/projects/shop/environments/preview/reconcile", e.agent, map[string]any{})
+	if code != 200 && code != 424 {
+		t.Fatalf("preview reconcile code=%d, erwartet 200 oder 424", code)
+	}
+}

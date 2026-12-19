@@ -1,0 +1,9 @@
+# erwartete Regel: network_mode
+
+services:
+  other:
+    image: alpine:3
+    command: ["sleep", "600"]
+  web:
+    image: nginx:alpine
+    network_mode: "container:other"

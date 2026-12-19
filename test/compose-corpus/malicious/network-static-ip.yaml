@@ -1,0 +1,13 @@
+# erwartete Regel: network_ipam
+
+services:
+  web:
+    image: nginx:alpine
+    networks:
+      custom:
+        ipv4_address: 10.250.0.5
+networks:
+  custom:
+    ipam:
+      config:
+        - subnet: 10.250.0.0/24

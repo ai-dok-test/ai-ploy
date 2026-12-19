@@ -1,0 +1,6 @@
+# erwartete Regel: privileged
+
+services:
+  base:
+    image: nginx:alpine
+    privileged: true
