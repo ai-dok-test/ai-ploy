@@ -57,7 +57,7 @@ Aufwand in AI-Arbeitstagen (human+AI), grobe Größenordnung: S ≤ 0,5 · M 1�
 - **Schritte:** Pro Version eine frische VM/LXC (Proxmox-Host), beide Einzeiler ausführen,
   `aiploy doctor`, Mini-Deploy wie in `test/e2e/phase1-api.sh`. Abweichungen (Paketnamen,
   systemd-resolved-Rolle, Docker-Suite) fixen und im Installer abbilden.
-- **Abnahme:** Matrix-Tabelle in `docs/plan/verifikation.md` mit VI FABRICATION je Version = „ausgeführt“.
+- **Abnahme:** Matrix-Tabelle in `docs/plan/verifikation.md` mit Ergebnis je Version = „ausgeführt“.
 - **Hinweis:** In der aktuellen Umgebung mangels KVM/nspawn nicht möglich — braucht echte VM.
 
 ### A4. Provider-Auth auf der Agent-Maschine persistent machen (S)
