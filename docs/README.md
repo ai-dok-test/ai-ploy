@@ -12,6 +12,7 @@
 | [`spec/06-sicherheit.md`](spec/06-sicherheit.md) | Schutzgüter, Bedrohungen, Maßnahmen, Restrisiken |
 | [`plan/umsetzungsplan.md`](plan/umsetzungsplan.md) | Phasen, Spikes, Abhängigkeiten, Exit-Kriterien |
 | [`plan/verifikation.md`](plan/verifikation.md) | Nachweise für Machbarkeit, Sicherheit und Betrieb |
+| [`plan/fehlende-features.md`](plan/fehlende-features.md) | Plan der noch fehlenden Features (Prioritäten P0–P3, Abnahmekriterien) |
 | [`plan/phase0.md`](plan/phase0.md) | Spikes S1, S1b und S2: Befehle, erwartete Ausgaben, Logs bei Fehlschlag |
 | [`research/dokploy.md`](research/dokploy.md) | Recherche zu Dokploy |
 | [`research/paas-alternativen.md`](research/paas-alternativen.md) | Vergleich mit Coolify, CapRover, Portainer, Dokku, Kamal |
