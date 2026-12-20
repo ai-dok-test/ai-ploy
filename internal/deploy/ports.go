@@ -1,0 +1,217 @@
+package deploy
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"aiploy/internal/proxy"
+)
+
+// The web service is published on an ephemeral host port (the generated
+// override contains "127.0.0.1::<port>"). Docker assigns a new host port on
+// every container start, so after a restart (or a host reboot) the port stored
+// in the database is stale and the Caddy route points to a dead port.
+//
+// RefreshPorts re-reads the published port of every deployed environment and
+// writes it back to the database when it changed.
+
+// portRefreshInterval returns the interval of the periodic port refresh.
+// AIPLOY_PORT_REFRESH_INTERVAL_SEC overrides it, values below 10 seconds fall
+// back to 60 seconds.
+func portRefreshInterval() time.Duration {
+	secs := 60
+	if v := os.Getenv("AIPLOY_PORT_REFRESH_INTERVAL_SEC"); v != "" {
+		if n, err := fmt.Sscanf(v, "%d", &secs); err != nil || n != 1 || secs < 10 {
+			secs = 60
+		}
+	}
+	return time.Duration(secs) * time.Second
+}
+
+// portRefreshEligible reports whether the port of an environment is refreshed.
+// Environments that are currently deployed write their port themselves.
+func portRefreshEligible(state string) bool {
+	switch state {
+	case "ready", "failed":
+		return true
+	}
+	return false
+}
+
+// RefreshPorts compares the stored port of every deployed environment with the
+// port Docker currently publishes and updates the database when they differ.
+// It returns the number of updated environments.
+//
+// Environments that cannot be inspected (stack not running, service gone,
+// ambiguous published ports) are skipped silently. The proxy configuration is
+// reloaded when at least one port changed. The function does not log, the
+// caller does.
+func (m *Manager) RefreshPorts() (int, error) {
+	envs, err := m.st.ListEnvironments()
+	if err != nil {
+		return 0, err
+	}
+	updated := 0
+	for _, e := range envs {
+		if e.WebService == "" || !portRefreshEligible(e.State) {
+			continue
+		}
+		// The deployment pipeline holds this lock for a whole deployment and
+		// writes the port itself.
+		lock := m.envLock(e.Project + "/" + e.Kind)
+		lock.Lock()
+		n, err := m.refreshEnvPort(e.Project, e.Kind)
+		lock.Unlock()
+		if err != nil {
+			return updated, err
+		}
+		updated += n
+	}
+	if updated > 0 {
+		if err := proxy.ReloadFromStore(m.cfg, m.st); err != nil {
+			return updated, err
+		}
+	}
+	return updated, nil
+}
+
+// refreshEnvPort updates the stored port of one environment. The environment
+// is read again (it may have changed while we waited for the lock). It returns
+// 1 when the port was changed.
+func (m *Manager) refreshEnvPort(project, kind string) (int, error) {
+	e, ok := m.st.EnvironmentByKind(project, kind)
+	if !ok {
+		return 0, nil
+	}
+	if e.WebService == "" || !portRefreshEligible(e.State) {
+		return 0, nil
+	}
+	port, ok := m.publishedPort(project, kind, e.WebService)
+	if !ok {
+		// Stack not running or service gone: keep the stored port.
+		return 0, nil
+	}
+	if port == e.Port {
+		return 0, nil
+	}
+	e.Port = port
+	if err := m.st.UpdateEnvironment(e); err != nil {
+		return 0, err
+	}
+	return 1, nil
+}
+
+// portMapping is one published port of a container.
+type portMapping struct {
+	containerPort int
+	proto         string
+	hostPort      int
+}
+
+// portMappingRE matches a line of "docker port <id>":
+// "<containerPort>/<proto> -> <host>:<hostPort>".
+var portMappingRE = regexp.MustCompile(`^(\d+)/(\S+)\s*->\s*(.+)$`)
+
+// publishedPort reads the host port of the web service from the running
+// container. The container is found via its compose labels, so no checkout and
+// no compose file are needed.
+//
+// The second return value is false when the port cannot be determined (stack
+// not running, service gone, unparsable output, ambiguous mappings).
+func (m *Manager) publishedPort(project, kind, service string) (int, bool) {
+	id, ok := m.containerID(project, kind, service)
+	if !ok {
+		return 0, false
+	}
+	mappings, ok := m.containerPorts(id)
+	if !ok {
+		return 0, false
+	}
+	// The manifest knows the container port of the web service. It is only
+	// needed to pick the right mapping when several ports are published.
+	if mf, err := m.loadManifest(m.checkoutDir(project, kind)); err == nil {
+		for _, mp := range mappings {
+			if mp.containerPort == mf.Port && mp.proto == "tcp" {
+				return mp.hostPort, true
+			}
+		}
+		for _, mp := range mappings {
+			if mp.containerPort == mf.Port {
+				return mp.hostPort, true
+			}
+		}
+	}
+	if len(mappings) == 1 {
+		return mappings[0].hostPort, true
+	}
+	// Several published ports and no manifest to tell them apart.
+	return 0, false
+}
+
+// containerID returns the id of the running container of a service. The
+// containers carry the compose labels of the project and the service.
+func (m *Manager) containerID(project, kind, service string) (string, bool) {
+	args := []string{"ps", "-q",
+		"--filter", "label=com.docker.compose.project=aiploy-" + project + "-" + kind,
+		"--filter", "label=com.docker.compose.service=" + service}
+	out, err := exec.Command("docker", args...).Output()
+	if err != nil {
+		return "", false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if id := strings.TrimSpace(line); id != "" {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// containerPorts returns the published ports of a container.
+func (m *Manager) containerPorts(id string) ([]portMapping, bool) {
+	out, err := exec.Command("docker", "port", id).Output()
+	if err != nil {
+		return nil, false
+	}
+	mappings := parsePortMappings(string(out))
+	return mappings, len(mappings) > 0
+}
+
+// parsePortMappings parses the output of "docker port <id>": one mapping per
+// line, "<containerPort>/<proto> -> <host>:<hostPort>". The host port is the
+// text after the last colon. Lines that do not match are ignored.
+func parsePortMappings(out string) []portMapping {
+	var mappings []portMapping
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		mm := portMappingRE.FindStringSubmatch(line)
+		if mm == nil {
+			continue
+		}
+		containerPort, err := strconv.Atoi(mm[1])
+		if err != nil {
+			continue
+		}
+		idx := strings.LastIndex(mm[3], ":")
+		if idx < 0 {
+			continue
+		}
+		hostPort, err := strconv.Atoi(strings.TrimSpace(mm[3][idx+1:]))
+		if err != nil || hostPort <= 0 {
+			continue
+		}
+		mappings = append(mappings, portMapping{
+			containerPort: containerPort,
+			proto:         mm[2],
+			hostPort:      hostPort,
+		})
+	}
+	return mappings
+}

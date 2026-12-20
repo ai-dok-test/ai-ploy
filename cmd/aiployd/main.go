@@ -87,6 +87,17 @@ func main() {
 	// Laufende Deployments als failed markieren (Absturz-Neustart-Verhalten, Phase 1 minimal).
 	srv := api.NewServer(cfg, st, mgr)
 
+	// The published host port changes when a container is restarted (Docker
+	// assigns a new ephemeral port) — refresh the stored ports before the
+	// proxy configuration is rendered. A failure is not fatal.
+	refreshed, refreshErr := mgr.RefreshPorts()
+	if refreshed > 0 {
+		log.Printf("port refresh: %d environment(s) updated", refreshed)
+	}
+	if refreshErr != nil {
+		log.Printf("warn: port refresh on startup failed: %v", refreshErr)
+	}
+
 	// Load the Caddy configuration from the actual state (if Caddy is running).
 	if err := proxy.ReloadFromStore(cfg, st); err != nil {
 		log.Printf("warn: caddy reload on startup failed: %v", err)

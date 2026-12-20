@@ -108,6 +108,23 @@ func (m *Manager) StartLoops() {
 			m.BackupAllBeta()
 		}
 	}()
+	go func() {
+		// Docker assigns a new ephemeral host port on every container start;
+		// after a restart the stored port is stale and the route is dead.
+		// First run only after one interval.
+		interval := portRefreshInterval()
+		for {
+			time.Sleep(interval)
+			n, err := m.RefreshPorts()
+			if err != nil {
+				log.Printf("port refresh: %v", err)
+				continue
+			}
+			if n > 0 {
+				log.Printf("port refresh: %d environment(s) updated", n)
+			}
+		}
+	}()
 }
 
 func (m *Manager) BackupAllBeta() {

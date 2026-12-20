@@ -91,6 +91,12 @@ opencode auth list        # shows "OpenCode  aiploy  stored", also in a new shel
 Already running automatically: reconciler (120 s), TTL cleanup (dev 7 d, preview 14 d
 inactivity; daily), Docker prune, daily beta backups.
 
+Port refresh (at every start and every 60 s, `AIPLOY_PORT_REFRESH_INTERVAL_SEC`):
+aiployd compares the stored port of every ready or failed environment with the port
+Docker currently publishes and corrects database and Caddy routes when they differ.
+Docker assigns a new host port on every container start, so after a host reboot or a
+single container restart the stored port is stale without this refresh.
+
 ## Backup and Restoration
 
 Back up three things separately:
@@ -241,12 +247,16 @@ There is no revocation for a private root. Rotation means:
 7. Check beta backups from the restic repository (`restic check`), rotate
    passphrase if it was on the host.
 
-## Known Limits (as of v0.1.0)
+## Known Limits (as of v0.1.2)
 
 - production is not part of this platform (own server, later).
 - No dashboard; operations via API/CLI/MCP.
 - preview/beta deployments are not blue-green (brief interruption on switch).
 - ACME mode (`--tls acme`) uses HTTP-01; for domains not publicly reachable
   use internal mode.
+- One Docker network per environment: with Docker's default address pools a host runs
+  out of networks at roughly 30 environments (`all predefined address pools have been
+  fully subnetted`, observed on test-03 on 20.12.2026). Destroy unused environments or
+  configure larger `default-address-pools` in `/etc/docker/daemon.json`.
 - Ubuntu is provided for in the installer, but conclusively verified only on Debian 13 in
   LXC containers (see `docs/plan/verifikation.md`).
