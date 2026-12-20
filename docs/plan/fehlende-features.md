@@ -7,6 +7,13 @@ Prioritäten: **P0** = vor Produktivnutzung mit echter Domain/Produktivdaten,
 **P1** = spürbare Verbesserung im Alltag, **P2** = Härtung, **P3** = optional/später.
 Aufwand in AI-Arbeitstagen (human+AI), grobe Größenordnung: S ≤ 0,5 · M 1–2 · L 3–5.
 
+> **Betreiberentscheidung (20.12.2026):** Öffentliche Domains (A2, ACME live/DNS-01)
+> und ununterbrochene Releases (B1, Blue-Green) bleiben als Features im Plan
+> **enthalten**, werden aber vorerst **nicht weiter geplant oder getestet**.
+> Eine öffentliche Anbindung ist derzeit nicht nötig; der Betrieb läuft über
+> die lokale Domain mit eigener CA. A2/B1 sind daher aus der aktiven
+> Reihenfolge genommen und als „zurückgestellt“ markiert.
+
 ---
 
 ## Phase A — Produktivvorbereitung (P0)
@@ -33,7 +40,7 @@ Aufwand in AI-Arbeitstagen (human+AI), grobe Größenordnung: S ≤ 0,5 · M 1�
   `https://<projekt>.<domain>` gesund; alter Stand per Rollback erreichbar.
 - **Abhängigkeiten:** Langt A5 (CI/Release) für reproduzierbare Installationen auf Server 3.
 
-### A2. ACME live + DNS-01 (M)
+### A2. ACME live + DNS-01 (M) — ZURÜCKGESTELLT (siehe Hinweis oben)
 
 - **Ziel:** Echte, öffentlich vertraute Zertifikate für `<projekt>.<domain>` (und Subdomains)
   ohne installierte eigene CA — Voraussetzung für öffentliche Domains.
@@ -106,7 +113,7 @@ Aufwand in AI-Arbeitstagen (human+AI), grobe Größenordnung: S ≤ 0,5 · M 1�
 
 ## Phase B — Deployment- und Betriebsverbesserung (P1)
 
-### B1. Blue-Green-Deployments (L)
+### B1. Blue-Green-Deployments (L) — ZURÜCKGESTELLT (siehe Hinweis oben)
 
 - **Ziel:** Neue Version ohne Downtime ausspielen: erst neuen Stack auf Ersatz-Port starten,
   Health-Check, dann Route im Proxy atomar umschalten, alten Stack herunterfahren.
@@ -219,8 +226,12 @@ Aufwand in AI-Arbeitstagen (human+AI), grobe Größenordnung: S ≤ 0,5 · M 1�
 ## Empfohlene Reihenfolge
 
 1. **A5 (CI)** + **A6 (Migrationen)** — Fundament, klein und sofort machbar.
-2. **A2 (ACME live)** — entscheidet, ob öffentliche Domains realistisch sind.
-3. **A1 (Production)** auf separater Maschine — größter verbleibender Funktionsblock.
-4. **A3/A4/A7** — Matrix, Agenten-Auth, Off-Host-Backups (Betriebshygiene parallel).
-5. **B2 → B1 → B3** — Cancel, Blue-Green, Monitoring (Alltagserlebnis der Agenten).
-6. **B4/B5/B6**, danach **Phase C** nach Bedrohungsannahme.
+2. **A1 (Production)** auf separater Maschine — größter verbleibender Funktionsblock.
+3. **A3/A4/A7** — Matrix, Agenten-Auth, Off-Host-Backups (Betriebshygiene parallel).
+4. **B2 → B3** — Cancel, Laufzeit-Monitoring (Alltagserlebnis der Agenten).
+5. **B4/B5/B6**, danach **Phase C** nach Bedrohungsannahme.
+
+Zurückgestellt (nach Betreiberentscheidung vom 20.12.2026 nicht in der aktiven
+Reihenfolge): **A2** (ACME live/DNS-01, öffentliche Domains) und **B1**
+(Blue-Green/ununterbrochene Releases). Beide bleiben als Konzepte im Plan
+enthalten und werden erst auf ausdrücklichen Wunsch wieder aufgenommen.
