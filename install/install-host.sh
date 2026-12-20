@@ -252,12 +252,23 @@ DROPIN
 fi
 
 # --- Firewall (Container-Netzregeln) ---
+# Dateien kommen aus dem Repo-Verzeichnis oder (curl|bash-Betrieb) aus dem Release.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
+FW_SH=""; FW_SERVICE=""; FW_TIMER=""
 if [ -f "$SCRIPT_DIR/firewall.sh" ]; then
+  FW_SH="$SCRIPT_DIR/firewall.sh"; FW_SERVICE="$SCRIPT_DIR/aiploy-firewall.service"; FW_TIMER="$SCRIPT_DIR/aiploy-firewall.timer"
+elif [ -n "$RELEASE_URL" ]; then
+  mkdir -p /tmp/aiploy-fw
+  curl -fsSL "$RELEASE_URL/firewall.sh" -o /tmp/aiploy-fw/firewall.sh \
+    && curl -fsSL "$RELEASE_URL/aiploy-firewall.service" -o /tmp/aiploy-fw/aiploy-firewall.service \
+    && curl -fsSL "$RELEASE_URL/aiploy-firewall.timer" -o /tmp/aiploy-fw/aiploy-firewall.timer \
+    && { FW_SH=/tmp/aiploy-fw/firewall.sh; FW_SERVICE=/tmp/aiploy-fw/aiploy-firewall.service; FW_TIMER=/tmp/aiploy-fw/aiploy-firewall.timer; }
+fi
+if [ -n "$FW_SH" ]; then
   if plan "firewall units"; then
-    install -m 0755 "$SCRIPT_DIR/firewall.sh" /etc/aiploy/firewall.sh
-    install -m 0644 "$SCRIPT_DIR/aiploy-firewall.service" /etc/systemd/system/aiploy-firewall.service 2>/dev/null || true
-    install -m 0644 "$SCRIPT_DIR/aiploy-firewall.timer" /etc/systemd/system/aiploy-firewall.timer 2>/dev/null || true
+    install -m 0755 "$FW_SH" /etc/aiploy/firewall.sh
+    install -m 0644 "$FW_SERVICE" /etc/systemd/system/aiploy-firewall.service 2>/dev/null || true
+    install -m 0644 "$FW_TIMER" /etc/systemd/system/aiploy-firewall.timer 2>/dev/null || true
     # dns_addr in die Firewall-Env übernehmen
     DNS_NOW=$(awk -F': ' '/^dns_addr:/{print $2}' /etc/aiploy/config.yaml 2>/dev/null || true)
     [ -n "$DNS_NOW" ] && printf 'AIPLOY_DNS_ADDR=%s\n' "$DNS_NOW" > /etc/aiploy/firewall.env
@@ -265,7 +276,7 @@ if [ -f "$SCRIPT_DIR/firewall.sh" ]; then
     systemctl enable --now aiploy-firewall.service aiploy-firewall.timer >/dev/null 2>&1 || true
   fi
 else
-  info "firewall.sh nicht neben dem Skript gefunden — Firewall-Regeln werden übersprungen (für Produktion nachholen)"
+  info "firewall.sh weder neben dem Skript noch im Release gefunden — Firewall-Regeln werden übersprungen (für Produktion nachholen)"
 fi
 
 # --- DNS-Modus install (Phase 1 Basis; Details Spec 05) ---
