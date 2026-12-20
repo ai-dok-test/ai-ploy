@@ -89,7 +89,7 @@ A1–A3 are deferred.
   agent run without manual export works.
 - **Implemented (2026-12-20):** `install-agent.sh --provider-auth <file|->` imports the credential with `opencode auth import` (format of `opencode auth export`, file mode 600 or stricter, key never in an argument or in the output). Verified on test-04: malformed JSON, open permissions and `--skip-opencode` abort without import; after the import `opencode auth list` shows `OpenCode aiploy stored` in a fresh login shell; a second run is a no-op; an LLM run (mimo-v2.6-flash-free) without `OPENCODE_API_KEY` calls `aiploy_whoami` successfully.
 
-### A5. CI/CD for This Repo (M) — DONE (push to GitHub still open)
+### A5. CI/CD for This Repo (M) — DONE
 
 - **Goal:** Every push builds both binaries (amd64/arm64), runs Go tests + shell syntax checks,
   and tags (`v*`) automatically create the release with SHA256SUMS.
@@ -97,7 +97,7 @@ A1–A3 are deferred.
   policy corpus locally (`bun spikes/s2-policy/local-check.js` plus Python unit tests),
   on tag: `scripts/build-release.sh` + `gh release` with assets.
 - **Acceptance:** Push to `main` ⇒ green run; tag `v0.1.1` ⇒ release assets without manual work.
-- **Implemented (2026-12-20):** `.github/workflows/ci.yml` (go vet, go test, shell syntax, policy corpus with Bun and Python, release build for amd64 and arm64) and `.github/workflows/release.yml` (tag `v*` → CI checks via the reusable workflow → build → `gh release create` with `SHA256SUMS`; only the standard `GITHUB_TOKEN`). actionlint is clean and every step was executed locally with the same commands. The acceptance itself (green run on push, release on tag) requires the push to GitHub.
+- **Implemented (2026-12-20):** `.github/workflows/ci.yml` (go vet, go test, shell syntax, policy corpus with Bun and Python, release build for amd64 and arm64) and `.github/workflows/release.yml` (tag `v*` → CI checks via the reusable workflow → build → `gh release create` with `SHA256SUMS`; only the standard `GITHUB_TOKEN`). actionlint is clean and every step was executed locally with the same commands. Verified on GitHub: push to `main` → CI green; tag `v0.1.1` → Release workflow green, release with 20 assets (checksums verified).
 - **Dependency:** Needs no secrets in the repo (public release), only standard token of the action.
 
 ### A6. DB Migration Framework (S) — DONE
@@ -238,7 +238,7 @@ A1–A3 are deferred.
 
 ## Recommended Order
 
-**Done (2026-12-20):** A4, A5 (workflows; push open), A6, A7. **Deferred:** A1, A2, A3.
+**Done (2026-12-20):** A4, A5, A6, A7 (released as v0.1.1). **Deferred:** A1, A2, A3.
 
 1. **A5 (CI)** + **A6 (migrations)** — foundation, small and immediately doable.
 2. **A1 (Production)** on a separate machine — largest remaining feature block.
