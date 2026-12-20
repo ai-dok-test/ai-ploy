@@ -5,6 +5,7 @@
 # Result: dist-release/ with
 #   aiployd-amd64, aiployd-arm64, aiploy-amd64, aiploy-arm64 (jeweils + .sha256)
 #   install-host.sh, install-agent.sh, firewall.sh, aiploy-firewall.service/.timer
+#   aiploy-state-backup.sh, aiploy-state-backup.service/.timer
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -30,7 +31,9 @@ for arch in amd64 arm64; do
   GOOS=linux GOARCH="$arch" "$GO" build -trimpath -ldflags "-s -w" -o "$OUT/aiploy-$arch" ./cmd/aiploy
 done
 cp install/install-host.sh install/install-agent.sh install/firewall.sh \
-   install/aiploy-firewall.service install/aiploy-firewall.timer "$OUT/"
+   install/aiploy-firewall.service install/aiploy-firewall.timer \
+   install/aiploy-state-backup.sh install/aiploy-state-backup.service \
+   install/aiploy-state-backup.timer "$OUT/"
 cp install/agents-snippet.md "$OUT/agents-snippet.md"
 cp install/skills/aiploy/SKILL.md "$OUT/aiploy-skill.md"
 cp install/orchestrator-append.md "$OUT/orchestrator-append.md"

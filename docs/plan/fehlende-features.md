@@ -16,12 +16,18 @@ Effort in AI working days (human+AI), rough magnitude: S ≤ 0.5 · M 1–2 · L
 > - **Uninterrupted releases (B1, blue-green):** Remain **active in the plan —
 >   for local operation** (local domain, own CA). No public
 >   connection is needed for this; planning and tests continue locally.
+> - **A1, A2 and A3:** deferred for now (operator decision of 20.12.2026) — no third
+>   host, no public domain and no Ubuntu VMs are available. Phase A is implemented
+>   with **A4, A5, A6 and A7**.
+
+**Status 2026-12-20: A4, A5, A6 and A7 are implemented** (evidence under the items).
+A1–A3 are deferred.
 
 ---
 
 ## Phase A — Production Preparation (P0)
 
-### A1. Production Environment on Own Server (L)
+### A1. Production Environment on Own Server (L) — DEFERRED (operator decision)
 
 - **Goal:** `production` as the fourth rung of the ladder dev → preview → beta → production.
   URL `<project>.<domain>`, source is the newest **stable** release tag (`v*` without `-beta`),
@@ -60,7 +66,7 @@ Effort in AI working days (human+AI), rough magnitude: S ≤ 0.5 · M 1–2 · L
   publicly trusted certificate from an external client without CA import; renewal runs.
 - **Risk:** Rate limits of Let's Encrypt during tests — use staging CA first for this.
 
-### A3. Ubuntu Matrix Live (S)
+### A3. Ubuntu Matrix Live (S) — DEFERRED (operator decision)
 
 - **Goal:** Verify host and agent installers on Ubuntu 22.04 / 24.04 / 26.04 (amd64, optional arm64)
   against real or emulated machines instead of only statically.
@@ -70,7 +76,7 @@ Effort in AI working days (human+AI), rough magnitude: S ≤ 0.5 · M 1–2 · L
 - **Acceptance:** Matrix table in `docs/plan/verifikation.md` with result per version = "executed".
 - **Note:** Not possible in the current environment for lack of KVM/nspawn — needs a real VM.
 
-### A4. Make Provider Auth on the Agent Machine Persistent (S)
+### A4. Make Provider Auth on the Agent Machine Persistent (S) — DONE
 
 - **Goal:** Unattended agent runs without manual env setting per session.
 - **Status:** The OpenCode key is passed per session as `OPENCODE_API_KEY`;
@@ -81,8 +87,9 @@ Effort in AI working days (human+AI), rough magnitude: S ≤ 0.5 · M 1–2 · L
   Then a real LLM run (cheap model) against the MCP tools as a regression test.
 - **Acceptance:** `opencode auth list` shows the provider afterwards also in a fresh shell;
   agent run without manual export works.
+- **Implemented (2026-12-20):** `install-agent.sh --provider-auth <file|->` imports the credential with `opencode auth import` (format of `opencode auth export`, file mode 600 or stricter, key never in an argument or in the output). Verified on test-04: malformed JSON, open permissions and `--skip-opencode` abort without import; after the import `opencode auth list` shows `OpenCode aiploy stored` in a fresh login shell; a second run is a no-op; an LLM run (mimo-v2.6-flash-free) without `OPENCODE_API_KEY` calls `aiploy_whoami` successfully.
 
-### A5. CI/CD for This Repo (M)
+### A5. CI/CD for This Repo (M) — DONE (push to GitHub still open)
 
 - **Goal:** Every push builds both binaries (amd64/arm64), runs Go tests + shell syntax checks,
   and tags (`v*`) automatically create the release with SHA256SUMS.
@@ -90,9 +97,10 @@ Effort in AI working days (human+AI), rough magnitude: S ≤ 0.5 · M 1–2 · L
   policy corpus locally (`bun spikes/s2-policy/local-check.js` plus Python unit tests),
   on tag: `scripts/build-release.sh` + `gh release` with assets.
 - **Acceptance:** Push to `main` ⇒ green run; tag `v0.1.1` ⇒ release assets without manual work.
+- **Implemented (2026-12-20):** `.github/workflows/ci.yml` (go vet, go test, shell syntax, policy corpus with Bun and Python, release build for amd64 and arm64) and `.github/workflows/release.yml` (tag `v*` → CI checks via the reusable workflow → build → `gh release create` with `SHA256SUMS`; only the standard `GITHUB_TOKEN`). actionlint is clean and every step was executed locally with the same commands. The acceptance itself (green run on push, release on tag) requires the push to GitHub.
 - **Dependency:** Needs no secrets in the repo (public release), only standard token of the action.
 
-### A6. DB Migration Framework (S)
+### A6. DB Migration Framework (S) — DONE
 
 - **Goal:** Apply schema changes safely across versions.
 - **Status:** Currently `CREATE TABLE IF NOT EXISTS` (v1); a DB from v0.1.0 would not
@@ -101,8 +109,9 @@ Effort in AI working days (human+AI), rough magnitude: S ≤ 0.5 · M 1–2 · L
   as SQL strings in the binary, backup before each migration (`aiploy.db.bak-<version>`),
   abort on unknown higher version.
 - **Acceptance:** Test with v1 DB + code that migrates to v2: data remains, second start is a no-op.
+- **Implemented (2026-12-20):** `internal/store/migrations.go` with `schema_migrations`, numbered migrations in the binary, backup `aiploy.db.bak-<version>` (the version the backup contains) before each migration, abort on a newer schema. Tests: v1→v2 keeps data, second start is a no-op, newer schema is refused, a failed migration rolls back, concurrent starts. Verified against a copy of the live database of test-03: stamped as version 1, data intact, no backup, second start without writes.
 
-### A7. Off-Host Backups (S)
+### A7. Off-Host Backups (S) — DONE
 
 - **Goal:** State backup and restic repository are not only on the host itself.
 - **Steps:** Write `aiployd backup-state` to a target path that is synchronized
@@ -111,6 +120,7 @@ Effort in AI working days (human+AI), rough magnitude: S ≤ 0.5 · M 1–2 · L
   Store passphrase separately (already documented in `.secrets/`).
 - **Acceptance:** Backup directory present on the storage; restore comparison check
   (`restic check`, DB opens) documented.
+- **Implemented (2026-12-20):** `install/aiploy-state-backup.sh` with systemd timer (`--offhost-target`, `--offhost-ssh-key`) mirrors the state backup to `<target>/current` and `<target>/previous` and verifies the copy against a SHA-256 manifest; the restic passphrase stays on the host. `--restic-repo` accepts restic URLs (no local directory, `restic init`), `--restic-env-file` passes credentials to restic as environment. Verified live from test-01 to test-04: two runs, manifests verify, no passphrase in the target, remote repository initialized through aiployd, `restic check` without errors. The S3 credential path is covered by unit tests only (no S3 endpoint available); SFTP uses root's SSH configuration, because restic 0.18 has no `RESTIC_SFTP_COMMAND`. Runbook: `docs/runbook.md`, section "Off-Host Backups".
 
 ---
 
@@ -227,6 +237,8 @@ Effort in AI working days (human+AI), rough magnitude: S ≤ 0.5 · M 1–2 · L
 ---
 
 ## Recommended Order
+
+**Done (2026-12-20):** A4, A5 (workflows; push open), A6, A7. **Deferred:** A1, A2, A3.
 
 1. **A5 (CI)** + **A6 (migrations)** — foundation, small and immediately doable.
 2. **A1 (Production)** on a separate machine — largest remaining feature block.

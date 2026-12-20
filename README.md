@@ -23,6 +23,13 @@ REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.1.0
 curl -fsSL "$REL/install-host.sh" | bash -s -- --domain example.com --dns external --release "$REL"
 ```
 
+Off-host backups (optional, host installer): with `--offhost-target storage:/srv/aiploy/state`
+the platform state (database, master key, deploy keys, CA) is mirrored daily to
+`<target>/current` and `<target>/previous` (rsync over SSH, verified by SHA-256 manifest);
+the restic passphrase stays on the host. `--restic-repo sftp:storage:/srv/aiploy/restic`
+puts the beta volume backups on a remote restic repository (credentials in
+`/etc/aiploy/restic.env` for S3, root's SSH configuration for SFTP). Details: `docs/runbook.md`.
+
 Agent machine:
 
 ```bash
@@ -32,6 +39,21 @@ curl -fsSL "$REL/install-agent.sh" | bash -s -- \
   --ca-fingerprint sha256:<fingerprint-from-host-installation> \
   --token-file <agent-token-file> \
   --release "$REL"
+```
+
+Provider auth (optional): the installer stores the provider key in OpenCode's own
+credential store, so agent runs need no exported environment variable. The file has
+the format of `opencode auth export` and must be mode 600:
+
+```text
+[{"id":"cred_aiploy_opencode","integrationID":"opencode","label":"aiploy","active":true,"value":{"type":"key","key":"<API-KEY>"}}]
+```
+
+```bash
+# add to the agent one-liner above:
+#   --provider-auth auth.json
+shred -u auth.json
+opencode auth list    # shows the stored account, also in a new shell
 ```
 
 After that an agent can say, for example: "Create project shop, deploy branch feature/x

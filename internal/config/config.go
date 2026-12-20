@@ -21,7 +21,11 @@ type Config struct {
 	ACMEEmail       string `yaml:"acme_email"`
 	BackupRepo      string `yaml:"backup_repo"`
 	BackupPassFile  string `yaml:"backup_passphrase_file"`
-	AllowLocalRepos bool   `yaml:"allow_local_repos"`
+	// BackupResticEnvFile points to a root-only KEY=VALUE file whose entries
+	// are passed to every restic call (e.g. AWS_ACCESS_KEY_ID,
+	// AWS_SECRET_ACCESS_KEY, AWS_DEFAULT_REGION).
+	BackupResticEnvFile string `yaml:"backup_restic_env_file"`
+	AllowLocalRepos     bool   `yaml:"allow_local_repos"`
 }
 
 func Defaults() Config {
@@ -83,6 +87,8 @@ func Load(path string) (Config, error) {
 				cfg.BackupRepo = v
 			case "backup_passphrase_file":
 				cfg.BackupPassFile = v
+			case "backup_restic_env_file":
+				cfg.BackupResticEnvFile = v
 			case "allow_local_repos":
 				cfg.AllowLocalRepos = v == "true"
 			}

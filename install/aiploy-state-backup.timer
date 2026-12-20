@@ -1,0 +1,10 @@
+[Unit]
+Description=ai-ploy Off-Host State Backup (timer)
+
+[Timer]
+OnCalendar=*-*-* 03:23:00
+RandomizedDelaySec=20m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

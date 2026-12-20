@@ -13,13 +13,22 @@
 #   --binary PATH          copy the aiploy client locally instead of downloading the release
 #   --release URL          base URL of the release (default: $AIPLOY_RELEASE_URL)
 #   --preset NAME          OMOS preset (default: openai)
+#   --provider-auth PATH   provider credentials (JSON) to import into the OpenCode
+#                          credential store; '-' reads the JSON from stdin (only
+#                          when this script runs from a file, not via curl|bash)
+#                          (default: $AIPLOY_PROVIDER_AUTH)
 #   --skip-opencode        skip the OpenCode installation
 #   --skip-omos            skip the OMOS installation
 #   --insecure-ca          skip the fingerprint check (tests only)
+#
+# Provider auth file format (--provider-auth):
+#   [{"id":"cred_aiploy_1","integrationID":"opencode","label":"aiploy","active":true,"value":{"type":"key","key":"<API-KEY>"}}]
 set -euo pipefail
 
 API="" TOKEN="${AIPLOY_TOKEN:-}" CA_FP="" BINARY="${AIPLOY_BINARY:-}" RELEASE_URL="${AIPLOY_RELEASE_URL:-}"
 PRESET="openai" SKIP_OPENCODE=0 SKIP_OMOS=0 INSECURE_CA=0 BIN_DIR="${HOME}/.local/bin"
+PROVIDER_AUTH="${AIPLOY_PROVIDER_AUTH:-}" PROVIDER_AUTH_IMPORTED=0
+PROVIDER_AUTH_EXAMPLE='[{"id":"cred_aiploy_1","integrationID":"opencode","label":"aiploy","active":true,"value":{"type":"key","key":"<API-KEY>"}}]'
 while [ $# -gt 0 ]; do
   case "$1" in
     --api) API="$2"; shift 2 ;;
@@ -29,6 +38,7 @@ while [ $# -gt 0 ]; do
     --binary) BINARY="$2"; shift 2 ;;
     --release) RELEASE_URL="$2"; shift 2 ;;
     --preset) PRESET="$2"; shift 2 ;;
+    --provider-auth) PROVIDER_AUTH="$2"; shift 2 ;;
     --skip-opencode) SKIP_OPENCODE=1; shift ;;
     --skip-omos) SKIP_OMOS=1; shift ;;
     --insecure-ca) INSECURE_CA=1; shift ;;
@@ -40,6 +50,9 @@ done
 [ -n "$TOKEN" ] || { echo "--token-file or AIPLOY_TOKEN is required" >&2; exit 2; }
 if [ -z "$CA_FP" ] && [ "$INSECURE_CA" != 1 ]; then
   echo "--ca-fingerprint is required (or --insecure-ca for tests only)" >&2; exit 2
+fi
+if [ -n "$PROVIDER_AUTH" ] && [ "$SKIP_OPENCODE" = 1 ]; then
+  echo "--provider-auth cannot be combined with --skip-opencode" >&2; exit 2
 fi
 
 log()  { printf '\n== %s\n' "$*"; }
@@ -54,16 +67,58 @@ $SUDO apt-get update -qq
 $SUDO apt-get install -y -qq ca-certificates curl git jq openssl unzip >/dev/null
 
 # --- OpenCode ---
+export PATH="$HOME/.opencode/bin:$PATH"
 if [ "$SKIP_OPENCODE" != 1 ]; then
   log "OpenCode"
   if command -v opencode >/dev/null 2>&1; then
     info "already present: $(opencode --version 2>/dev/null | head -1)"
   else
     curl -fsSL https://opencode.ai/install | bash >/dev/null 2>&1 || curl -fsSL https://opencode.ai/install | bash
-    export PATH="$HOME/.opencode/bin:$PATH"
   fi
   command -v opencode >/dev/null || die "opencode is not on PATH after installation (open a new shell if needed)"
   info "$(opencode --version 2>/dev/null | head -1)"
+fi
+
+# --- Provider auth (persistent credential in the OpenCode credential store) ---
+if [ -n "$PROVIDER_AUTH" ]; then
+  log "Provider auth"
+  command -v opencode >/dev/null || die "opencode is not on PATH — cannot import the provider credentials"
+  AUTH_FILE=""
+  if [ "$PROVIDER_AUTH" = "-" ]; then
+    # The JSON arrives on stdin; keep it in a private file so the key never ends up
+    # in an argument or in an environment variable.
+    AUTH_FILE=$(mktemp "${TMPDIR:-/tmp}/aiploy-provider-auth.XXXXXX")
+    chmod 600 "$AUTH_FILE"
+    cat > "$AUTH_FILE"
+    info "provider credentials read from stdin"
+  else
+    AUTH_FILE="$PROVIDER_AUTH"
+    [ -e "$AUTH_FILE" ] || die "provider auth file not found: $AUTH_FILE"
+    [ -f "$AUTH_FILE" ] || die "provider auth path is not a regular file: $AUTH_FILE"
+    PERMS=$(stat -c '%a' "$AUTH_FILE") || die "could not read the permissions of $AUTH_FILE"
+    if [ $(( 8#$PERMS & 8#077 )) -ne 0 ]; then
+      die "provider auth file $AUTH_FILE is accessible for group/other (mode $PERMS) — fix it with: chmod 600 $AUTH_FILE"
+    fi
+  fi
+  if [ "$PROVIDER_AUTH" = "-" ]; then
+    IMPORT_OUT=$(opencode auth import < "$AUTH_FILE" 2>&1) || {
+      shred -u "$AUTH_FILE" 2>/dev/null || rm -f "$AUTH_FILE"
+      die "opencode auth import failed: $IMPORT_OUT"
+    }
+    shred -u "$AUTH_FILE" 2>/dev/null || rm -f "$AUTH_FILE"
+  else
+    IMPORT_OUT=$(opencode auth import "$AUTH_FILE" 2>&1) || die "opencode auth import failed: $IMPORT_OUT"
+  fi
+  info "$IMPORT_OUT"
+  PROVIDER_AUTH_IMPORTED=1
+  if AUTH_LIST=$(opencode auth list 2>&1); then
+    printf '%s\n' "$AUTH_LIST" | sed '/^[[:space:]]*$/d' | while IFS= read -r line; do info "$line"; done
+  else
+    info "opencode auth list failed: $AUTH_LIST"
+  fi
+  if [ "$PROVIDER_AUTH" != "-" ]; then
+    info "the credential file still holds the key — remove it with: shred -u $AUTH_FILE"
+  fi
 fi
 
 # --- Bun (only if needed) + OMOS ---
@@ -208,5 +263,9 @@ export PATH="$BIN_DIR:$PATH"
 
 echo
 echo "Done. Next steps:"
-echo "  1. Set a provider key (e.g. export ANTHROPIC_API_KEY=...) or run 'opencode auth login'"
+if [ "$PROVIDER_AUTH_IMPORTED" = 1 ]; then
+  echo "  1. Provider auth is stored in OpenCode (check it with: opencode auth list)"
+else
+  echo "  1. Store a provider key: re-run with --provider-auth <file> (JSON: $PROVIDER_AUTH_EXAMPLE) or run 'opencode auth login'"
+fi
 echo "  2. Start OpenCode; the agent can now use the aiploy_* tools."

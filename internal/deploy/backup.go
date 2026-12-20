@@ -20,32 +20,102 @@ type BackupInfo struct {
 	SizeBytes int64  `json:"size_bytes"`
 }
 
-func (m *Manager) resticEnv() []string {
+// resticRemotePrefixes are restic's remote backends. A repository that starts
+// with one of them (followed by ":") lives off-host and must not be created
+// as a local directory.
+var resticRemotePrefixes = []string{
+	"sftp:", "rest:", "s3:", "b2:", "azure:", "gs:", "rclone:", "swift:",
+}
+
+// isRemoteRepo reports whether the given restic repository is a remote URL.
+func isRemoteRepo(repo string) bool {
+	for _, p := range resticRemotePrefixes {
+		if strings.HasPrefix(repo, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseEnvFile reads a KEY=VALUE file (no "export", no quoting, no spaces
+// around "=") and returns the entries as environment variables. Blank lines
+// and lines starting with "#" are ignored. A malformed line is reported with
+// file and line number; values are never part of the message.
+func parseEnvFile(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("restic env file %s: %v", path, err)
+	}
+	var out []string
+	for i, line := range strings.Split(string(data), "\n") {
+		lineno := i + 1
+		line = strings.TrimSuffix(line, "\r")
+		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			return nil, fmt.Errorf("restic env file %s line %d: malformed entry (expected KEY=VALUE)", path, lineno)
+		}
+		if key == "" || strings.ContainsAny(key, " \t") {
+			return nil, fmt.Errorf("restic env file %s line %d: malformed key", path, lineno)
+		}
+		out = append(out, key+"="+value)
+	}
+	return out, nil
+}
+
+// resticEnv builds the environment for every restic call. The optional env
+// file (cfg.BackupResticEnvFile) is read on every call, so rotated
+// credentials take effect without a restart.
+func (m *Manager) resticEnv() ([]string, error) {
 	env := append([]string{}, os.Environ()...)
+	if path := strings.TrimSpace(m.cfg.BackupResticEnvFile); path != "" {
+		vars, err := parseEnvFile(path)
+		if err != nil {
+			return nil, err
+		}
+		env = append(env, vars...)
+	}
 	env = append(env, "RESTIC_REPOSITORY="+m.cfg.BackupRepo)
 	env = append(env, "RESTIC_PASSWORD_FILE="+m.cfg.BackupPassFile)
-	return env
+	return env, nil
 }
 
 func (m *Manager) ensureResticRepo() error {
+	env, err := m.resticEnv()
+	if err != nil {
+		return err
+	}
 	cmd := exec.Command("restic", "snapshots")
-	cmd.Env = m.resticEnv()
+	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		return nil
 	}
-	if strings.Contains(string(out), "repository does not exist") {
-		if err := os.MkdirAll(m.cfg.BackupRepo, 0o750); err != nil {
+	text := string(out)
+	// restic reports a missing repository either as "repository does not exist"
+	// or with the hint "Is there a repository at the following location".
+	if strings.Contains(text, "repository does not exist") ||
+		strings.Contains(text, "Is there a repository at the following location") {
+		if !isRemoteRepo(m.cfg.BackupRepo) {
+			// Only a local repository is a directory that we may create.
+			if err := os.MkdirAll(m.cfg.BackupRepo, 0o750); err != nil {
+				return err
+			}
+		}
+		initEnv, err := m.resticEnv()
+		if err != nil {
 			return err
 		}
 		init := exec.Command("restic", "init")
-		init.Env = m.resticEnv()
+		init.Env = initEnv
 		if out, err := init.CombinedOutput(); err != nil {
 			return fmt.Errorf("restic init: %v %s", err, string(out))
 		}
 		return nil
 	}
-	return fmt.Errorf("restic snapshots: %v %s", err, string(out))
+	return fmt.Errorf("restic snapshots: %v %s", err, text)
 }
 
 func (m *Manager) betaVolumes(project string) ([]string, error) {
@@ -78,8 +148,12 @@ func (m *Manager) listSnapshots(project string) ([]resticSnapshot, error) {
 	if err := m.ensureResticRepo(); err != nil {
 		return nil, err
 	}
+	env, err := m.resticEnv()
+	if err != nil {
+		return nil, err
+	}
 	cmd := exec.Command("restic", "snapshots", "--json", "--tag", "aiploy:"+project)
-	cmd.Env = m.resticEnv()
+	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("restic snapshots: %v", err)
@@ -133,8 +207,12 @@ func (m *Manager) CreateBackup(project string) ([]BackupInfo, error) {
 		}
 		var stderr bytes.Buffer
 		tarCmd.Stderr = &stderr
+		resticEnv, err := m.resticEnv()
+		if err != nil {
+			return nil, err
+		}
 		resticCmd := exec.Command("restic", "backup", "--stdin", "--stdin-filename", vol+".tar.gz", "--tag", "aiploy:"+project)
-		resticCmd.Env = m.resticEnv()
+		resticCmd.Env = resticEnv
 		resticCmd.Stdin = pipe
 		var rout bytes.Buffer
 		resticCmd.Stdout = &rout
@@ -186,8 +264,12 @@ func (m *Manager) RestoreBackup(project, snapshotID string) error {
 	_ = exec.Command("docker", append(args, "stop")...).Run()
 
 	// Unpack the snapshot into the volume: restic dump -> tar into container
+	resticEnv, err := m.resticEnv()
+	if err != nil {
+		return err
+	}
 	dump := exec.Command("restic", "dump", snap.ID, "/"+vol+".tar.gz")
-	dump.Env = m.resticEnv()
+	dump.Env = resticEnv
 	pipe, err := dump.StdoutPipe()
 	if err != nil {
 		return err

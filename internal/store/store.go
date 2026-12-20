@@ -87,11 +87,19 @@ type Deployment struct {
 }
 
 type Store struct {
-	db  *sql.DB
-	key []byte // 32 byte AES key
+	db     *sql.DB
+	key    []byte // 32 byte AES key
+	dbPath string // path of the database file (for migration backups)
 }
 
 func Open(dbPath, masterKeyPath string) (*Store, error) {
+	return openWith(dbPath, masterKeyPath, migrations)
+}
+
+// openWith opens the store and applies the given migration list. Production
+// always uses the migrations of this binary, tests use it to simulate a newer
+// binary.
+func openWith(dbPath, masterKeyPath string, list []migration) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o750); err != nil {
 		return nil, err
 	}
@@ -99,11 +107,13 @@ func Open(dbPath, masterKeyPath string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{db: db}
+	s := &Store{db: db, dbPath: dbPath}
 	if err := s.loadKey(masterKeyPath); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
-	if err := s.migrate(); err != nil {
+	if err := s.migrate(list); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 	return s, nil
@@ -130,23 +140,6 @@ func (s *Store) loadKey(path string) error {
 		return err
 	}
 	s.key = key
-	return nil
-}
-
-func (s *Store) migrate() error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS tokens(id TEXT PRIMARY KEY, name TEXT, hash TEXT, role TEXT, scope_project TEXT DEFAULT '', created_at TEXT, expires_at TEXT DEFAULT '', revoked_at TEXT DEFAULT '', last_used_at TEXT DEFAULT '')`,
-		`CREATE TABLE IF NOT EXISTS projects(name TEXT PRIMARY KEY, repo_url TEXT, default_branch TEXT, compose_path TEXT, state TEXT, deploy_key_pub TEXT DEFAULT '', created_at TEXT, deleted_at TEXT DEFAULT '')`,
-		`CREATE TABLE IF NOT EXISTS environments(id TEXT PRIMARY KEY, project TEXT, kind TEXT, state TEXT, current_deployment_id TEXT DEFAULT '', last_good_deployment_id TEXT DEFAULT '', desired_ref TEXT DEFAULT '', desired_sha TEXT DEFAULT '', pinned_sha TEXT DEFAULT '', port INTEGER DEFAULT 0, web_service TEXT DEFAULT '', access_mode TEXT DEFAULT 'lan', access_hash TEXT DEFAULT '', created_at TEXT, destroyed_at TEXT DEFAULT '', last_activity_at TEXT DEFAULT '', last_error_code TEXT DEFAULT '', last_error_message TEXT DEFAULT '', UNIQUE(project, kind))`,
-		`CREATE TABLE IF NOT EXISTS deployments(id TEXT PRIMARY KEY, project TEXT, env TEXT, ref TEXT, sha TEXT DEFAULT '', source TEXT, state TEXT, phase TEXT DEFAULT '', error_code TEXT DEFAULT '', error_message TEXT DEFAULT '', error_details TEXT DEFAULT '', build_log_path TEXT DEFAULT '', image_refs TEXT DEFAULT '', triggered_by TEXT DEFAULT '', started_at TEXT, finished_at TEXT DEFAULT '')`,
-		`CREATE TABLE IF NOT EXISTS secrets(environment_id TEXT, key TEXT, value_enc BLOB, PRIMARY KEY(environment_id, key))`,
-		`CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, token_id TEXT, action TEXT, resource TEXT, status INTEGER, ip TEXT)`,
-	}
-	for _, q := range stmts {
-		if _, err := s.db.Exec(q); err != nil {
-			return fmt.Errorf("migration: %w", err)
-		}
-	}
 	return nil
 }
 

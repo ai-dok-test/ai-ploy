@@ -1,0 +1,504 @@
+package store
+
+import (
+	"crypto/rand"
+	"database/sql"
+	"encoding/base64"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// testDSN is the DSN of the store, so that fixtures live in the same journal
+// mode as a real database.
+const testDSN = "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+
+// testTokenFull is the plaintext of the token in the v1 fixture.
+const testTokenFull = "aip_abc123_d0odbeef"
+
+// testMigration2 is a test-only migration that really changes the schema.
+var testMigration2 = migration{
+	Version: 2,
+	Name:    "test-project-notes",
+	Stmts: []string{
+		`ALTER TABLE projects ADD COLUMN notes TEXT DEFAULT ''`,
+		`CREATE TABLE IF NOT EXISTS project_notes(id INTEGER PRIMARY KEY, note TEXT NOT NULL DEFAULT '')`,
+	},
+}
+
+// extendedMigrations is the production list plus the test-only version 2.
+func extendedMigrations() []migration {
+	return []migration{migrations[0], testMigration2}
+}
+
+type versionRow struct {
+	version   int
+	appliedAt string
+}
+
+// versionRows reads the applied schema versions of a database.
+func versionRows(t *testing.T, dbPath string) []versionRow {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath+testDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.Query(`SELECT version, applied_at FROM schema_migrations ORDER BY version`)
+	if err != nil {
+		t.Fatalf("read schema_migrations: %v", err)
+	}
+	defer rows.Close()
+	var out []versionRow
+	for rows.Next() {
+		var v versionRow
+		if err := rows.Scan(&v.version, &v.appliedAt); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// backups returns the migration backup files of a directory.
+func backups(t *testing.T, dir string) []string {
+	t.Helper()
+	m, err := filepath.Glob(filepath.Join(dir, "*.bak-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// hasTable reports whether a table exists in a database.
+func hasTable(t *testing.T, dbPath, table string) bool {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath+testDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n > 0
+}
+
+// hasColumn reports whether a column exists in a table of a database.
+func hasColumn(t *testing.T, dbPath, table, column string) bool {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath+testDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt any
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			t.Fatal(err)
+		}
+		if name == column {
+			return true
+		}
+	}
+	return rows.Err() != nil
+}
+
+// writeMasterKey writes a master key file and returns the raw key.
+func writeMasterKey(t *testing.T, path string) []byte {
+	t.Helper()
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(base64.StdEncoding.EncodeToString(key)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+// v1Fixture creates a database as a binary without the migration framework
+// would have left it: the six baseline tables, no schema_migrations, with rows
+// in projects, environments, deployments, tokens and secrets.
+func v1Fixture(t *testing.T, dbPath, keyPath string) []byte {
+	t.Helper()
+	key := writeMasterKey(t, keyPath)
+
+	db, err := sql.Open("sqlite", dbPath+testDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, q := range migrations[0].Stmts {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("fixture ddl: %v", err)
+		}
+	}
+	ts := "2026-01-01T00:00:00Z"
+	if _, err := db.Exec(`INSERT INTO projects(name,repo_url,default_branch,compose_path,state,deploy_key_pub,created_at,deleted_at) VALUES('shop','/tmp/shop','main','compose.yaml','ready','',?,'')`, ts); err != nil {
+		t.Fatalf("fixture projects: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO environments(id,project,kind,state,current_deployment_id,last_good_deployment_id,desired_ref,desired_sha,pinned_sha,port,web_service,access_mode,access_hash,created_at,destroyed_at,last_activity_at,last_error_code,last_error_message) VALUES('env_1','shop','dev','ready','dep_1','dep_1','main','sha1','',8080,'web','token','',?,'',?,'','')`, ts, ts); err != nil {
+		t.Fatalf("fixture environments: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO deployments(id,project,env,ref,sha,source,state,phase,error_code,error_message,error_details,build_log_path,image_refs,triggered_by,started_at,finished_at) VALUES('dep_1','shop','dev','main','sha1','agent','succeeded','','','','','','','tok_abc123',?,?)`, ts, ts); err != nil {
+		t.Fatalf("fixture deployments: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO tokens(id,name,hash,role,scope_project,created_at,expires_at,revoked_at,last_used_at) VALUES('tok_abc123','agent',?,'agent','',?,'','','')`, HashToken(testTokenFull), ts); err != nil {
+		t.Fatalf("fixture tokens: %v", err)
+	}
+	enc, err := (&Store{key: key}).encrypt("s3cr3t-marker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO secrets(environment_id,key,value_enc) VALUES('env_1','DB_PASS',?)`, enc); err != nil {
+		t.Fatalf("fixture secrets: %v", err)
+	}
+	return key
+}
+
+// checkFixtureData verifies that the rows of the v1 fixture are readable
+// through the store API.
+func checkFixtureData(t *testing.T, st *Store) {
+	t.Helper()
+	p, ok := st.ProjectByName("shop")
+	if !ok || p.RepoURL != "/tmp/shop" || p.State != "ready" {
+		t.Fatalf("project lost: %+v ok=%v", p, ok)
+	}
+	e, ok := st.EnvironmentByKind("shop", "dev")
+	if !ok || e.ID != "env_1" || e.Port != 8080 || e.CurrentDeploymentID != "dep_1" {
+		t.Fatalf("environment lost: %+v ok=%v", e, ok)
+	}
+	d, ok := st.DeploymentByID("dep_1")
+	if !ok || d.SHA != "sha1" || d.State != "succeeded" {
+		t.Fatalf("deployment lost: %+v ok=%v", d, ok)
+	}
+	if _, ok := st.TokenByFull(testTokenFull); !ok {
+		t.Fatal("token lost")
+	}
+	m, err := st.SecretsMap("env_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m["DB_PASS"] != "s3cr3t-marker" {
+		t.Fatalf("secret lost: %v", m)
+	}
+}
+
+func copyFile(t *testing.T, src, dst string) {
+	t.Helper()
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestMigrationV1ToV2KeepsData: a v1 database opened by a binary that knows
+// version 2 keeps its data, records version 2 and leaves a backup of the v1
+// state behind.
+func TestMigrationV1ToV2KeepsData(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "aiploy.db")
+	keyPath := filepath.Join(dir, "master.key")
+	v1Fixture(t, dbPath, keyPath)
+
+	st, err := openWith(dbPath, keyPath, extendedMigrations())
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+
+	checkFixtureData(t, st)
+
+	// version 2 is recorded, version 1 (the legacy stamp) as well
+	rows := versionRows(t, dbPath)
+	if len(rows) != 2 || rows[0].version != 1 || rows[1].version != 2 {
+		t.Fatalf("unexpected version rows: %+v", rows)
+	}
+	if rows[0].appliedAt == "" || rows[1].appliedAt == "" {
+		t.Fatalf("missing applied_at: %+v", rows)
+	}
+
+	// the schema change of version 2 is visible
+	if !hasColumn(t, dbPath, "projects", "notes") {
+		t.Fatal("column notes of migration 2 is missing")
+	}
+	if !hasTable(t, dbPath, "project_notes") {
+		t.Fatal("table project_notes of migration 2 is missing")
+	}
+
+	// the backup holds the state before the migration
+	bakPath := dbPath + ".bak-1"
+	if _, err := os.Stat(bakPath); err != nil {
+		t.Fatalf("backup missing: %v", err)
+	}
+	copyPath := filepath.Join(dir, "backup-copy.db")
+	copyFile(t, bakPath, copyPath)
+	bak, err := openWith(copyPath, keyPath, migrations)
+	if err != nil {
+		t.Fatalf("open backup: %v", err)
+	}
+	defer bak.Close()
+	bakRows := versionRows(t, copyPath)
+	if len(bakRows) != 1 || bakRows[0].version != 1 {
+		t.Fatalf("backup has unexpected version rows: %+v", bakRows)
+	}
+	checkFixtureData(t, bak)
+}
+
+// TestMigrationSecondStartIsNoop: a second start with the same binary changes
+// nothing: no new backup, same version rows (including applied_at).
+func TestMigrationSecondStartIsNoop(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "aiploy.db")
+	keyPath := filepath.Join(dir, "master.key")
+	v1Fixture(t, dbPath, keyPath)
+
+	st, err := openWith(dbPath, keyPath, extendedMigrations())
+	if err != nil {
+		t.Fatalf("first open: %v", err)
+	}
+	st.Close()
+
+	before := backups(t, dir)
+	rowsBefore := versionRows(t, dbPath)
+	if len(before) != 1 {
+		t.Fatalf("expected exactly one backup, got %v", before)
+	}
+
+	st2, err := openWith(dbPath, keyPath, extendedMigrations())
+	if err != nil {
+		t.Fatalf("second open: %v", err)
+	}
+	defer st2.Close()
+
+	after := backups(t, dir)
+	if len(after) != len(before) {
+		t.Fatalf("second start created a backup: %v -> %v", before, after)
+	}
+	for i := range before {
+		if before[i] != after[i] {
+			t.Fatalf("backup set changed: %v -> %v", before, after)
+		}
+	}
+	rowsAfter := versionRows(t, dbPath)
+	if len(rowsAfter) != len(rowsBefore) {
+		t.Fatalf("version rows changed: %+v -> %+v", rowsBefore, rowsAfter)
+	}
+	for i := range rowsBefore {
+		if rowsBefore[i] != rowsAfter[i] {
+			t.Fatalf("version row changed: %+v -> %+v", rowsBefore[i], rowsAfter[i])
+		}
+	}
+}
+
+// TestMigrationRefusesNewerSchema: a database of a newer binary is refused
+// without any write and without a backup.
+func TestMigrationRefusesNewerSchema(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "aiploy.db")
+	keyPath := filepath.Join(dir, "master.key")
+	writeMasterKey(t, keyPath)
+
+	db, err := sql.Open("sqlite", dbPath+testDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(schemaMigrationsDDL); err != nil {
+		t.Fatal(err)
+	}
+	for v := 1; v <= 3; v++ {
+		if _, err := db.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)`, v, "2026-01-01T00:00:00Z"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+
+	before := versionRows(t, dbPath)
+
+	st, err := openWith(dbPath, keyPath, extendedMigrations())
+	if err == nil {
+		st.Close()
+		t.Fatal("expected an error for a newer schema")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "version 3") || !strings.Contains(msg, "version 2") {
+		t.Fatalf("error does not name both versions: %v", err)
+	}
+	if !strings.Contains(msg, "too old") {
+		t.Fatalf("error does not say that the binary is too old: %v", err)
+	}
+
+	after := versionRows(t, dbPath)
+	if len(after) != len(before) {
+		t.Fatalf("version rows changed: %+v -> %+v", before, after)
+	}
+	for i := range before {
+		if before[i] != after[i] {
+			t.Fatalf("version row changed: %+v -> %+v", before[i], after[i])
+		}
+	}
+	if b := backups(t, dir); len(b) != 0 {
+		t.Fatalf("a backup was created: %v", b)
+	}
+}
+
+// TestMigrationFreshDatabase: a fresh database gets version 1 and no backup.
+func TestMigrationFreshDatabase(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "aiploy.db")
+	keyPath := filepath.Join(dir, "master.key")
+
+	st, err := openWith(dbPath, keyPath, migrations)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+
+	rows := versionRows(t, dbPath)
+	if len(rows) != 1 || rows[0].version != 1 {
+		t.Fatalf("unexpected version rows: %+v", rows)
+	}
+	if rows[0].appliedAt == "" {
+		t.Fatalf("missing applied_at: %+v", rows)
+	}
+	if b := backups(t, dir); len(b) != 0 {
+		t.Fatalf("a fresh database must not create a backup: %v", b)
+	}
+	if _, err := os.Stat(dbPath + ".bak-0"); !os.IsNotExist(err) {
+		t.Fatalf("bak-0 exists: %v", err)
+	}
+	// the bookkeeping table has exactly the expected shape
+	var ddl string
+	if err := st.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='schema_migrations'`).Scan(&ddl); err != nil {
+		t.Fatal(err)
+	}
+	if ddl != "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)" {
+		t.Fatalf("unexpected schema_migrations DDL: %q", ddl)
+	}
+}
+
+// TestMigrationFailureRollsBack: a failing statement rolls the whole
+// migration back, the version stays and the backup stays.
+func TestMigrationFailureRollsBack(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "aiploy.db")
+	keyPath := filepath.Join(dir, "master.key")
+	v1Fixture(t, dbPath, keyPath)
+
+	broken := []migration{migrations[0], {
+		Version: 2,
+		Name:    "broken",
+		Stmts: []string{
+			`ALTER TABLE projects ADD COLUMN notes TEXT DEFAULT ''`,
+			`THIS IS NOT VALID SQL`,
+		},
+	}}
+	st, err := openWith(dbPath, keyPath, broken)
+	if err == nil {
+		st.Close()
+		t.Fatal("expected an error for the broken migration")
+	}
+
+	rows := versionRows(t, dbPath)
+	if len(rows) != 1 || rows[0].version != 1 {
+		t.Fatalf("version changed: %+v", rows)
+	}
+	if hasColumn(t, dbPath, "projects", "notes") {
+		t.Fatal("the first statement of the broken migration was not rolled back")
+	}
+	if _, err := os.Stat(dbPath + ".bak-1"); err != nil {
+		t.Fatalf("backup missing after the failed migration: %v", err)
+	}
+}
+
+// TestMigrationConcurrentOpen: two starts at the same time apply a pending
+// migration exactly once.
+func TestMigrationConcurrentOpen(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "aiploy.db")
+	keyPath := filepath.Join(dir, "master.key")
+	v1Fixture(t, dbPath, keyPath)
+
+	var wg sync.WaitGroup
+	errs := make([]error, 3)
+	for i := range errs {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			st, err := openWith(dbPath, keyPath, extendedMigrations())
+			if err == nil {
+				st.Close()
+			}
+			errs[i] = err
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("start %d failed: %v", i, err)
+		}
+	}
+	rows := versionRows(t, dbPath)
+	if len(rows) != 2 || rows[0].version != 1 || rows[1].version != 2 {
+		t.Fatalf("unexpected version rows: %+v", rows)
+	}
+	if b := backups(t, dir); len(b) != 1 {
+		t.Fatalf("unexpected backups: %v", b)
+	}
+}
+
+// TestLegacyDatabaseStampedWithoutBackup: a database without
+// schema_migrations is stamped as version 1 without a backup and keeps its
+// data; a second start is a no-op.
+func TestLegacyDatabaseStampedWithoutBackup(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "aiploy.db")
+	keyPath := filepath.Join(dir, "master.key")
+	v1Fixture(t, dbPath, keyPath)
+
+	st, err := openWith(dbPath, keyPath, migrations)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	rows := versionRows(t, dbPath)
+	if len(rows) != 1 || rows[0].version != 1 {
+		t.Fatalf("legacy database not stamped: %+v", rows)
+	}
+	if b := backups(t, dir); len(b) != 0 {
+		t.Fatalf("the legacy stamp must not create a backup: %v", b)
+	}
+	checkFixtureData(t, st)
+	st.Close()
+
+	st2, err := openWith(dbPath, keyPath, migrations)
+	if err != nil {
+		t.Fatalf("second open: %v", err)
+	}
+	defer st2.Close()
+	rows2 := versionRows(t, dbPath)
+	if len(rows2) != len(rows) || rows2[0] != rows[0] {
+		t.Fatalf("second start changed the version rows: %+v -> %+v", rows, rows2)
+	}
+	if b := backups(t, dir); len(b) != 0 {
+		t.Fatalf("the second start created a backup: %v", b)
+	}
+}

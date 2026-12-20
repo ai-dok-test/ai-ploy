@@ -17,6 +17,28 @@ AIPLOY_BINARY=/path/aiployd bash install/install-host.sh --domain example.com --
 curl -fsSL <release-url>/install-host.sh | bash -s -- --domain example.com --release <release-url>
 ```
 
+### Schema Migrations
+
+`aiployd` records the applied schema version in the table `schema_migrations`
+(`version`, `applied_at`) of the state database. At every start the binary compares
+that version with the migrations compiled into it; if the database is up to date,
+nothing is written. A database from before the migration framework is stamped as
+version 1 (baseline) at the first start.
+
+- Before a pending migration is applied, a consistent snapshot of the database is
+  written next to it as `/var/lib/aiploy/aiploy.db.bak-<version>` (e.g.
+  `aiploy.db.bak-1`). The number is the schema version the backup still contains,
+  i.e. the state before the change. A fresh database is created without a backup.
+- If the database reports a higher version than the binary knows, the start is
+  aborted with `database schema version N is newer than this binary supports
+  (version M): binary too old` — nothing is written and no backup is made. Install
+  a newer `aiployd`.
+- If a migration fails, its transaction is rolled back completely (including the
+  version row); the version stays unchanged and the backup remains.
+- Rollback to the previous binary: `systemctl stop aiployd`, copy
+  `aiploy.db.bak-<version>` over `aiploy.db`, remove `aiploy.db-wal` and
+  `aiploy.db-shm`, then start the old binary.
+
 Agent machine:
 
 ```bash
@@ -25,6 +47,36 @@ curl -fsSL <release-url>/install-agent.sh | bash -s -- \
   --ca-fingerprint sha256:<from-host-installer> \
   --token-file /path/agent-token
 ```
+
+### Provider Auth on the Agent Machine
+
+Agent runs need a provider credential. The installer stores it in OpenCode's own
+credential store with `opencode auth import` (non-interactive); `opencode auth login`
+is interactive and is not used.
+
+```bash
+# on the agent machine: credential file in the format of `opencode auth export`
+cat > auth.json <<'JSON'
+[{"id":"cred_aiploy_opencode","integrationID":"opencode","label":"aiploy","active":true,"value":{"type":"key","key":"<API-KEY>"}}]
+JSON
+chmod 600 auth.json
+bash install-agent.sh --api https://api.example.com --ca-fingerprint sha256:<hex> \
+  --token-file /path/agent-token --provider-auth auth.json
+shred -u auth.json
+opencode auth list        # shows "OpenCode  aiploy  stored", also in a new shell
+```
+
+- The file must be mode 600 or stricter; the installer refuses group/other access and
+  never prints the key or puts it into an argument.
+- The import is idempotent: the same `id` is skipped on a second run. To rotate a key,
+  remove the stored account first (`opencode auth logout opencode aiploy`) or use a new
+  `id`, then import again.
+- A saved account takes precedence over an environment variable of the same provider;
+  `OPENCODE_API_KEY` in the shell is no longer needed.
+- Storage: OpenCode's SQLite database (`opencode debug paths db`) of the user who ran
+  the installer. It is not part of the aiploy state backup.
+- `--provider-auth -` reads the JSON from stdin; that only works when the installer
+  runs from a file, not via `curl | bash`.
 
 ## Daily Operations
 
@@ -70,6 +122,82 @@ Restoration on a new host:
 5. `systemctl start aiployd caddy` — routes are regenerated from the DB.
 6. beta volumes: restore restic repository and passphrase, then via
    API `POST …/backups/{id}/restore` (operator) for each beta environment.
+
+### Off-Host Backups
+
+Optional; configured in the host installer:
+
+```bash
+bash install/install-host.sh --domain example.com \
+  --restic-repo sftp:storage:/srv/aiploy/restic \
+  --offhost-target storage:/srv/aiploy/state \
+  --offhost-ssh-key /root/.ssh/id_ed25519_backup
+```
+
+**State backup** (`aiployd backup-state`, mirrored by rsync over SSH):
+
+- Script `/etc/aiploy/aiploy-state-backup.sh`, timer `aiploy-state-backup.timer`
+  (daily 03:23, up to 20 minutes jitter), configuration `/etc/aiploy/offhost-backup.env`
+  (0600, `AIPLOY_OFFHOST_TARGET`, optional `AIPLOY_OFFHOST_SSH_KEY`).
+- Local: `/var/lib/aiploy/backups/state/{current,previous}` and
+  `restic-passphrase` (0600, host only).
+- Target: `<target>/current` (latest run) and `<target>/previous` (run before), each
+  with a `SHA256SUMS` manifest; the copy is verified against it after every rsync.
+  The restic passphrase is moved out of the backup before the sync and is never copied.
+- The target needs SSH, rsync and coreutils. The script uses
+  `-o BatchMode=yes -o StrictHostKeyChecking=accept-new`: the first contact trusts the
+  host key once, a changed key aborts the run.
+- Manual run: `sudo /etc/aiploy/aiploy-state-backup.sh` — exit 0 means created,
+  copied and verified.
+
+**Restic repository off-host:**
+
+- `backup_repo` may be a restic URL (`sftp:…`, `s3:…`, `rest:…`). aiployd never creates
+  a local directory for it and initializes it with `restic init` on first use. The host
+  installer aborts if the repository can neither be opened nor initialized.
+- Credentials come from `/etc/aiploy/restic.env` (0600, one `KEY=VALUE` per line,
+  parsed and never sourced, passed to restic as environment and never as arguments),
+  e.g. `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION` for S3. A
+  malformed line aborts the backup and names file and line number.
+- SFTP uses the SSH configuration of root — OpenSSH reads the home directory of the
+  passwd entry (`/root/.ssh/config`), not `$HOME`. restic 0.18 has no environment
+  variable for the SFTP command; use a host alias:
+
+  ```bash
+  cat >> /root/.ssh/config <<'EOF'
+  Host storage
+    HostName storage.example.com
+    User backup
+    IdentityFile /root/.ssh/id_ed25519_restic
+    BatchMode yes
+    StrictHostKeyChecking yes
+  EOF
+  ssh-keyscan -H storage.example.com >> /root/.ssh/known_hosts
+  ssh storage true          # once, to confirm the login
+  # installer: --restic-repo sftp:storage:/srv/aiploy/restic
+  ```
+
+- Check: `RESTIC_REPOSITORY=<repo> RESTIC_PASSWORD_FILE=/etc/aiploy/restic-passphrase
+  restic check` (plus the variables from `restic.env`), then `restic snapshots`.
+
+**Restore from the off-host copy:**
+
+1. `systemctl stop aiployd`.
+2. Copy `<target>/current/aiploy.db` and `master.key` to `/var/lib/aiploy/`
+   (remove `aiploy.db-wal` and `aiploy.db-shm` of the fresh installation first),
+   `keys/` to `/var/lib/aiploy/keys/`, `config.yaml` to `/etc/aiploy/config.yaml`,
+   `ca/` to the CA directory if the CA is to be kept.
+3. Restore the restic passphrase from the host copy
+   `/var/lib/aiploy/backups/state/restic-passphrase` (or from the separate operator
+   record) to `/etc/aiploy/restic-passphrase`.
+4. `systemctl start aiployd caddy`.
+5. Comparison check: open both databases and compare, for example
+   `python3 -c "import sqlite3;print(sqlite3.connect('/var/lib/aiploy/aiploy.db').execute('select count(*) from projects').fetchone())"`
+   against the same query on `<target>/current/aiploy.db`; `restic check` for the
+   volume repository.
+
+`install-host.sh --uninstall` removes the units and the script; `offhost-backup.env`
+and `restic.env` are kept (removed with `--purge`).
 
 ## Token Rotation
 

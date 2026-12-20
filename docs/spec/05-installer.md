@@ -25,6 +25,10 @@ curl -fsSL https://github.com/<org>/ai-ploy/releases/download/<version>/install-
 | `--allow-public-internal-ca` | – | off | allows `public` with internal CA |
 | `--backup-passphrase-file` | – | generated | Passphrase for restic |
 | `--backup-repo` | `AIPLOY_BACKUP_REPO` | local | restic repository |
+| `--restic-repo` | – | `/var/lib/aiploy/backups/restic` | restic repository: local path or restic URL (`sftp:…`, `s3:…`, `rest:…`); a remote URL is initialized with `restic init` and never created as a local directory |
+| `--restic-env-file` | – | – | root-only `KEY=VALUE` file with the credentials of a remote restic repository (e.g. `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`); installed as `/etc/aiploy/restic.env` (0600), parsed and passed to restic as environment, never as arguments |
+| `--offhost-target` | – | – | `[user@]host:/path` (rsync over SSH) or a local path for the state backup; enables the `aiploy-state-backup.timer` |
+| `--offhost-ssh-key` | – | – | identity file for the off-host SSH transport |
 | `--unattended` | – | off | automatic security updates, basic firewall rules |
 | `--non-interactive` | – | automatic without TTY | no prompts |
 | `--dry-run` | – | – | print plan, change nothing |
@@ -42,16 +46,17 @@ Rules: `--exposure public` requires `--tls acme` or explicitly `--allow-public-i
 5. **DNS.** With `install`: install dnsmasq, disable the systemd-resolved stub listener, write `/etc/dnsmasq.d/aiploy.conf` (`address=/<domain>/<ip>`, `address=/dev.<domain>/<ip>`, `address=/prev.<domain>/<ip>`, `address=/beta.<domain>/<ip>`, `local-service`, upstream servers), open port 53 only for the LAN. With `external`: output records.
 6. **aiployd.** Create directories, download release archive and checksum, verify, install to `/usr/local/bin/aiployd`, write `/etc/aiploy/config.yaml`, enable systemd unit with hardening.
 7. **Firewall.** Apply rules for `DOCKER-USER` and `INPUT` from `/etc/aiploy/firewall.sh`; a systemd unit applies them again after every Docker start. SSH remains untouched.
-8. **Initialization.** aiployd creates database, master key, `operator` and `agent` tokens; Caddy generates the internal CA on first start; the restic repository is initialized.
-9. **Self-test.** `aiploy selfcheck` deploys the built-in project `aiploy-selfcheck`, checks the HTTPS URL against its own CA and destroys it again. If the test fails, the installer ends with an error and a pointer to `/var/log/aiploy/install.log`.
-10. **Output.** API URL, `operator` and `agent` tokens (one-time), SHA-256 fingerprint of the root CA, DNS records for router and clients, the finished command for the agent machine.
+8. **Initialization.** aiployd creates database, master key, `operator` and `agent` tokens; Caddy generates the internal CA on first start; the restic repository is opened or initialized (a local directory is created, a remote URL is initialized with `restic init`). If the repository can neither be opened nor initialized, the installer aborts — a silent failure would mean that all backups are broken.
+9. **Off-host state backup (optional).** Only with `--offhost-target`: install `rsync`, write `/etc/aiploy/offhost-backup.env` (0600), install `aiploy-state-backup.sh` and its systemd units, enable the timer. The script runs `aiployd backup-state`, moves the restic passphrase out of the backup (it stays on the host), writes a SHA-256 manifest, keeps `current` and `previous` locally and on the target, mirrors both with `rsync -a --delete` and verifies the copy against the manifest. Without `--offhost-target` nothing of it is installed or enabled.
+10. **Self-test.** `aiploy selfcheck` deploys the built-in project `aiploy-selfcheck`, checks the HTTPS URL against its own CA and destroys it again. If the test fails, the installer ends with an error and a pointer to `/var/log/aiploy/install.log`.
+11. **Output.** API URL, `operator` and `agent` tokens (one-time), SHA-256 fingerprint of the root CA, DNS records for router and clients, the finished command for the agent machine.
 
 ### Idempotency, Upgrade, Uninstall
 
 - Every step checks the current state. A repeated run with the same configuration changes nothing.
 - A run with a different domain or different modes aborts as long as `/etc/aiploy/config.yaml` exists, unless `--force` is given.
 - `--upgrade`: back up database, install new binary, run migrations, restart service. Tokens and CA are preserved.
-- `--uninstall`: stop services, remove units, binary, configuration, firewall rules and dnsmasq configuration. `/var/lib/aiploy`, Docker volumes and the CA are preserved, unless `--purge` is given.
+- `--uninstall`: stop services, remove units, binary, configuration, firewall rules and dnsmasq configuration. `/var/lib/aiploy`, Docker volumes and the CA are preserved, unless `--purge` is given. The off-host state backup units and script are removed as well; `/etc/aiploy/offhost-backup.env` and `/etc/aiploy/restic.env` are kept as configuration and credentials (removed with `--purge`).
 
 ## Agent Machine
 
@@ -70,6 +75,7 @@ The token is not passed as a flag, but via the environment variable `AIPLOY_TOKE
 | `--ca-fingerprint` | SHA-256 of the root CA; required unless the API uses a publicly trusted certificate |
 | `--token-file` | File with the agent token |
 | `--preset` | OMOS preset, default `openai` |
+| `--provider-auth` | File with provider credentials in the format of `opencode auth export` (mode 600); imported with `opencode auth import`, so that agent runs need no exported key. `-` reads from stdin (only when the script runs from a file, not via `curl \| bash`). Cannot be combined with `--skip-opencode` |
 | `--omos-config` | Path or URL of a ready-made `oh-my-opencode-slim.json`; skips the OMOS installer |
 | `--opencode-version` | Version that `opencode upgrade` moves to after installation |
 | `--no-omos`, `--no-trust` | skip OMOS installation or entry of the CA in the system trust store |
@@ -79,14 +85,15 @@ The token is not passed as a flag, but via the environment variable `AIPLOY_TOKE
 
 1. **Precheck.** Non-root user with sudo; `curl`, `ca-certificates`; network.
 2. **OpenCode.** Official installation script; `opencode --version` must be at least 2.4.3 (lower bound of OMOS); with `--opencode-version`, run `opencode upgrade <version>` afterwards.
-3. **Bun.** Only if neither `bunx` nor `npx` is present; official installation script.
-4. **OMOS.** `bunx oh-my-opencode-slim@latest install --no-tui --preset=<preset>`. If an `oh-my-opencode-slim.json` already exists, it is preserved; the installer reports this instead of overwriting. With `--omos-config`, the file is set and the OMOS installer is skipped.
-5. **aiploy client.** Download release archive and checksum, verify, install to `~/.local/bin/aiploy`.
-6. **Fetch CA.** Download `http://ca.<domain>/root.crt` over plain HTTP, verify SHA-256 against `--ca-fingerprint`. On mismatch, abort with a warning that the connection could be tampered with. Then add to the system trust store (`/usr/local/share/ca-certificates/aiploy.crt`, `update-ca-certificates`) and, if `libnss3-tools` is present, to the Firefox NSS database.
-7. **Configuration.** `~/.config/aiploy/config.json` with API URL, token, CA path and fingerprint, mode 0600.
-8. **MCP.** Register `aiploy mcp` in the OpenCode configuration; a second run does not overwrite a foreign entry.
-9. **Check.** `aiploy ping` and `aiploy whoami`; output result.
-10. **Output.** Next steps: set provider key as environment variable or run `opencode auth login`; then the first agent can start.
+3. **Provider auth (optional).** With `--provider-auth`, the file is checked (regular file, no group/other permissions) and imported with `opencode auth import`; the key is never printed and never passed as an argument or environment variable. Afterwards `opencode auth list` is output. A second run with the same credential `id` skips the import. The file is not deleted; the installer points to `shred -u`.
+4. **Bun.** Only if neither `bunx` nor `npx` is present; official installation script.
+5. **OMOS.** `bunx oh-my-opencode-slim@latest install --no-tui --preset=<preset>`. If an `oh-my-opencode-slim.json` already exists, it is preserved; the installer reports this instead of overwriting. With `--omos-config`, the file is set and the OMOS installer is skipped.
+6. **aiploy client.** Download release archive and checksum, verify, install to `~/.local/bin/aiploy`.
+7. **Fetch CA.** Download `http://ca.<domain>/root.crt` over plain HTTP, verify SHA-256 against `--ca-fingerprint`. On mismatch, abort with a warning that the connection could be tampered with. Then add to the system trust store (`/usr/local/share/ca-certificates/aiploy.crt`, `update-ca-certificates`) and, if `libnss3-tools` is present, to the Firefox NSS database.
+8. **Configuration.** `~/.config/aiploy/config.json` with API URL, token, CA path and fingerprint, mode 0600.
+9. **MCP.** Register `aiploy mcp` in the OpenCode configuration; a second run does not overwrite a foreign entry.
+10. **Check.** `aiploy ping` and `aiploy whoami`; output result.
+11. **Output.** Next steps: without `--provider-auth`, set the provider key as environment variable or run `opencode auth login`; then the first agent can start.
 
 ## Trust Anchor on First Contact
 

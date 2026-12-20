@@ -1,0 +1,249 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+)
+
+// migration is a single, numbered schema change.
+//
+// Every schema change that ships with a new binary gets the next free version
+// number. Existing entries must never be modified: databases in the field have
+// already applied them.
+type migration struct {
+	Version int
+	Name    string
+	Stmts   []string
+}
+
+// migrations is the ordered list of schema migrations contained in this
+// binary. Version 1 is the baseline schema (the tables of the first release),
+// the next schema change must be appended as version 2.
+var migrations = []migration{
+	{
+		Version: 1,
+		Name:    "baseline",
+		Stmts: []string{
+			`CREATE TABLE IF NOT EXISTS tokens(id TEXT PRIMARY KEY, name TEXT, hash TEXT, role TEXT, scope_project TEXT DEFAULT '', created_at TEXT, expires_at TEXT DEFAULT '', revoked_at TEXT DEFAULT '', last_used_at TEXT DEFAULT '')`,
+			`CREATE TABLE IF NOT EXISTS projects(name TEXT PRIMARY KEY, repo_url TEXT, default_branch TEXT, compose_path TEXT, state TEXT, deploy_key_pub TEXT DEFAULT '', created_at TEXT, deleted_at TEXT DEFAULT '')`,
+			`CREATE TABLE IF NOT EXISTS environments(id TEXT PRIMARY KEY, project TEXT, kind TEXT, state TEXT, current_deployment_id TEXT DEFAULT '', last_good_deployment_id TEXT DEFAULT '', desired_ref TEXT DEFAULT '', desired_sha TEXT DEFAULT '', pinned_sha TEXT DEFAULT '', port INTEGER DEFAULT 0, web_service TEXT DEFAULT '', access_mode TEXT DEFAULT 'lan', access_hash TEXT DEFAULT '', created_at TEXT, destroyed_at TEXT DEFAULT '', last_activity_at TEXT DEFAULT '', last_error_code TEXT DEFAULT '', last_error_message TEXT DEFAULT '', UNIQUE(project, kind))`,
+			`CREATE TABLE IF NOT EXISTS deployments(id TEXT PRIMARY KEY, project TEXT, env TEXT, ref TEXT, sha TEXT DEFAULT '', source TEXT, state TEXT, phase TEXT DEFAULT '', error_code TEXT DEFAULT '', error_message TEXT DEFAULT '', error_details TEXT DEFAULT '', build_log_path TEXT DEFAULT '', image_refs TEXT DEFAULT '', triggered_by TEXT DEFAULT '', started_at TEXT, finished_at TEXT DEFAULT '')`,
+			`CREATE TABLE IF NOT EXISTS secrets(environment_id TEXT, key TEXT, value_enc BLOB, PRIMARY KEY(environment_id, key))`,
+			`CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, token_id TEXT, action TEXT, resource TEXT, status INTEGER, ip TEXT)`,
+		},
+	},
+}
+
+// schemaMigrationsDDL creates the bookkeeping table that records which
+// migration versions have been applied to a database.
+const schemaMigrationsDDL = `CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`
+
+// legacyTables are the tables of schema version 1. A database that has at
+// least one of them but no schema_migrations table comes from a binary without
+// the migration framework and is stamped as version 1.
+var legacyTables = []string{"tokens", "projects", "environments", "deployments", "secrets", "audit"}
+
+// migrate brings the database up to the newest schema version of list.
+//
+// The rules are:
+//
+//   - The current version is MAX(version) of schema_migrations (0 if the
+//     table is empty or does not exist).
+//   - A database without schema_migrations but with at least one legacy table
+//     is a database from before the migration framework: it is stamped as
+//     version 1 (baseline) without running the baseline DDL again.
+//   - A database whose version is higher than the newest migration of this
+//     binary is refused ("binary too old"): nothing is written and no backup
+//     is taken.
+//   - Every pending migration first writes a backup of the current state to
+//     <dbPath>.bak-<version> (the version the backup contains) and is then
+//     applied in a single transaction that holds the write lock from the
+//     start.
+func (s *Store) migrate(list []migration) error {
+	ctx := context.Background()
+
+	// One dedicated connection for the whole run: the migration transaction
+	// must not be interleaved with other statements of the pool.
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("migration: %w", err)
+	}
+	defer conn.Close()
+
+	current, tracked, err := schemaVersion(ctx, conn)
+	if err != nil {
+		return fmt.Errorf("migration: %w", err)
+	}
+	if !tracked {
+		legacy, err := hasLegacyTables(ctx, conn)
+		if err != nil {
+			return fmt.Errorf("migration: %w", err)
+		}
+		if legacy {
+			// The tables of the database are the baseline schema, only the
+			// bookkeeping table is missing.
+			current = 1
+		}
+	}
+
+	// The versions of list are 1..len(list); a database above that was
+	// written by a newer binary. Nothing may be written in this case.
+	if current > len(list) {
+		return fmt.Errorf("migration: database schema version %d is newer than this binary supports (version %d): binary too old, upgrade aiployd", current, len(list))
+	}
+
+	if !tracked {
+		if _, err := conn.ExecContext(ctx, schemaMigrationsDDL); err != nil {
+			return fmt.Errorf("migration: %w", err)
+		}
+		if current == 1 {
+			// Legacy database: record the baseline version, the DDL of the
+			// baseline migration is not needed, the tables are already there.
+			// The stamp goes through applyMigration, so that a concurrent
+			// start does not stamp the version twice.
+			if _, err := applyMigration(ctx, conn, migration{Version: 1, Name: "baseline-stamp"}); err != nil {
+				return err
+			}
+		}
+	}
+
+	for _, m := range list {
+		if m.Version <= current {
+			continue
+		}
+		if current >= 1 {
+			// The backup contains the schema version the database has right
+			// now, i.e. the version before this migration.
+			if err := s.backupBeforeMigration(current); err != nil {
+				return err
+			}
+		}
+		applied, err := applyMigration(ctx, conn, m)
+		if err != nil {
+			return err
+		}
+		if applied || m.Version > current {
+			current = m.Version
+		}
+	}
+	return nil
+}
+
+// backupBeforeMigration writes a consistent copy of the current database to
+// <dbPath>.bak-<version>.
+//
+// VACUUM INTO fails if its target exists, so the copy is written to a
+// temporary file first and then moved into place. That replaces a backup of
+// an earlier run and does not collide with a second process that writes a
+// backup of the same version at the same time.
+func (s *Store) backupBeforeMigration(version int) error {
+	dest := fmt.Sprintf("%s.bak-%d", s.dbPath, version)
+	tmp := fmt.Sprintf("%s.tmp-bak-%d-%d-%s", s.dbPath, version, os.Getpid(), uniqueSuffix())
+	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("migration backup %s: %w", dest, err)
+	}
+	if err := s.BackupTo(tmp); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("migration backup %s: %w", dest, err)
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("migration backup %s: %w", dest, err)
+	}
+	return nil
+}
+
+// uniqueSuffix returns a short random suffix for temporary file names.
+func uniqueSuffix() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 10)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// applyMigration applies one migration in a single transaction that takes the
+// write lock up front (BEGIN IMMEDIATE). If another process applied the same
+// migration in the meantime, it is skipped.
+func applyMigration(ctx context.Context, conn *sql.Conn, m migration) (bool, error) {
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return false, fmt.Errorf("migration %d (%s): %w", m.Version, m.Name, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			// A failed statement rolls back the whole migration, including
+			// the version row. The backup taken before stays on disk.
+			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		}
+	}()
+
+	// Re-read the version inside the transaction: another process may have
+	// applied this migration while we waited for the write lock.
+	var v sql.NullInt64
+	if err := conn.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&v); err != nil {
+		return false, fmt.Errorf("migration %d (%s): %w", m.Version, m.Name, err)
+	}
+	if v.Valid && int(v.Int64) >= m.Version {
+		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+			return false, fmt.Errorf("migration %d (%s): %w", m.Version, m.Name, err)
+		}
+		committed = true
+		return false, nil
+	}
+
+	for _, q := range m.Stmts {
+		if _, err := conn.ExecContext(ctx, q); err != nil {
+			return false, fmt.Errorf("migration %d (%s): %w", m.Version, m.Name, err)
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)`, m.Version, now()); err != nil {
+		return false, fmt.Errorf("migration %d (%s): %w", m.Version, m.Name, err)
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return false, fmt.Errorf("migration %d (%s): %w", m.Version, m.Name, err)
+	}
+	committed = true
+	return true, nil
+}
+
+// schemaVersion returns the current schema version of the database and
+// whether it is tracked at all (i.e. whether schema_migrations exists).
+func schemaVersion(ctx context.Context, conn *sql.Conn) (int, bool, error) {
+	var n int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'`).Scan(&n); err != nil {
+		return 0, false, err
+	}
+	if n == 0 {
+		return 0, false, nil
+	}
+	var v sql.NullInt64
+	if err := conn.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&v); err != nil {
+		return 0, true, err
+	}
+	if !v.Valid {
+		return 0, true, nil
+	}
+	return int(v.Int64), true, nil
+}
+
+// hasLegacyTables reports whether the database contains at least one table of
+// the baseline schema.
+func hasLegacyTables(ctx context.Context, conn *sql.Conn) (bool, error) {
+	for _, t := range legacyTables {
+		var n int
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, t).Scan(&n); err != nil {
+			return false, err
+		}
+		if n > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
