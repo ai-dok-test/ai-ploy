@@ -79,8 +79,8 @@ A1–A3 are deferred.
 ### A4. Make Provider Auth on the Agent Machine Persistent (S) — DONE
 
 - **Goal:** Unattended agent runs without manual env setting per session.
-- **Status:** The OpenCode key is passed per session as `OPENCODE_API_KEY`;
-  v2 auth is in the SQLite DB (`opencode auth login` is interactive).
+- **Status (before the implementation):** The OpenCode key was passed per session as
+  `OPENCODE_API_KEY`; v2 auth is in the SQLite DB (`opencode auth login` is interactive).
 - **Steps:** Set the auth entry via the supported surface
   (`opencode auth` non-interactively or documented import), alternatively a
   systemd user service of the agent sessions with a fixed env file (chmod 0600).
@@ -103,8 +103,8 @@ A1–A3 are deferred.
 ### A6. DB Migration Framework (S) — DONE
 
 - **Goal:** Apply schema changes safely across versions.
-- **Status:** Currently `CREATE TABLE IF NOT EXISTS` (v1); a DB from v0.1.0 would not
-  automatically get new columns/tables.
+- **Status (before the implementation):** `CREATE TABLE IF NOT EXISTS` (v1) only; a DB
+  from v0.1.0 did not automatically get new columns/tables.
 - **Steps:** `schema_migrations` table (version, applied at), numbered migrations
   as SQL strings in the binary, backup before each migration (`aiploy.db.bak-<version>`),
   abort on unknown higher version.
