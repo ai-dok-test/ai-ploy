@@ -4,7 +4,7 @@ API=http://127.0.0.1:8080/v1
 AGENT=$(awk '/^agent:/{print $2}' /var/lib/aiploy/bootstrap-tokens.txt)
 H="Authorization: Bearer $AGENT"
 
-echo "== Testrepo anlegen (falls nötig)"
+echo "== Creating the test repo (if needed)"
 REPO=/srv/aiploy-test/shop
 if [ ! -d "$REPO/.git" ]; then
   mkdir -p "$REPO"
@@ -49,7 +49,7 @@ done
 echo "== Umgebungsstatus"
 curl -fsS -H "$H" "$API/projects/shop/environments/dev" | python3 -m json.tool
 
-echo "== HTTPS über die ausgelieferte CA"
+echo "== HTTPS via the issued CA"
 CA=/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt
 echo "-- healthz:"
 curl -fsS --cacert "$CA" --capath /tmp --resolve shop.dev.test-03.lan:443:127.0.0.1 https://shop.dev.test-03.lan/healthz || echo "HTTPS healthz FAIL"

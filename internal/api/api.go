@@ -111,20 +111,20 @@ func (s *Server) auth(next http.HandlerFunc, write bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		h := r.Header.Get("Authorization")
 		if !strings.HasPrefix(h, "Bearer ") {
-			writeErr(w, 401, "unauthorized", "Token fehlt", " Authorization: Bearer <token> senden", nil)
+			writeErr(w, 401, "unauthorized", "Token is missing", " Authorization: Bearer <token>", nil)
 			return
 		}
 		full := strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
 		tok, ok := s.st.TokenByFull(full)
 		if !ok {
-			writeErr(w, 401, "unauthorized", "Token ungültig oder widerrufen", "", nil)
+			writeErr(w, 401, "unauthorized", "Token invalid or revoked", "", nil)
 			return
 		}
 		if tok.Role == "agent" && tok.ScopeProject != "" {
-			// Scope-Prüfung erfolgt in den Handlern über {p}.
+			// scope check happens in the handlers via {p}.
 		}
 		if !s.rateOK(tok, write) {
-			writeErr(w, 429, "rate_limited", "Rate-Limit erreicht", "kurz warten", nil)
+			writeErr(w, 429, "rate_limited", "Rate limit reached", "wait briefly", nil)
 			return
 		}
 		r = r.WithContext(reqWithToken(r, tok))
@@ -132,11 +132,11 @@ func (s *Server) auth(next http.HandlerFunc, write bool) http.HandlerFunc {
 	}
 }
 
-// scopeOK prüft ein Projekt-Token gegen den Pfadparameter.
+// scopeOK checks a project token against the path parameter.
 func scopeOK(w http.ResponseWriter, r *http.Request, project string) bool {
 	tok, _ := tokenFrom(r)
 	if tok.Role == "agent" && tok.ScopeProject != "" && tok.ScopeProject != project {
-		writeErr(w, 404, "not_found", "Projekt nicht gefunden", "", nil)
+		writeErr(w, 404, "not_found", "Project not found", "", nil)
 		return false
 	}
 	return true
@@ -145,7 +145,7 @@ func scopeOK(w http.ResponseWriter, r *http.Request, project string) bool {
 func requireOperator(w http.ResponseWriter, r *http.Request) bool {
 	tok, _ := tokenFrom(r)
 	if tok.Role != "operator" {
-		writeErr(w, 403, "forbidden", "Nur operator darf das", "", nil)
+		writeErr(w, 403, "forbidden", "Only the operator may do this", "", nil)
 		return false
 	}
 	return true
@@ -278,7 +278,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, map[string]any{"ok": status == 200, "checks": checks})
 }
 
-// validRepoURL begrenzt Repository-URLs: keine Option-Injection (führendes -),
+// validRepoURL restricts repository URLs: no option injection (leading -),
 // keine lokalen Pfade ohne Freigabe, keine Loopback-/privaten IP-Literale als Host.
 func validRepoURL(raw string, allowLocal bool) bool {
 	if raw == "" || strings.HasPrefix(raw, "-") {
@@ -315,7 +315,7 @@ func validRepoURL(raw string, allowLocal bool) bool {
 func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	tok, _ := tokenFrom(r)
 	if tok.Role == "agent" && tok.ScopeProject != "" {
-		writeErr(w, 403, "forbidden", "Projekt-Token darf keine Projekte anlegen", "", nil)
+		writeErr(w, 403, "forbidden", "Project-scoped tokens must not create projects", "", nil)
 		return
 	}
 	var body struct {
@@ -325,35 +325,35 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		ComposePath   string `json:"compose_path"`
 	}
 	if err := readJSON(r, &body); err != nil || body.Name == "" || body.RepoURL == "" {
-		writeErr(w, 400, "invalid_request", "name und repo_url sind Pflicht", "", nil)
+		writeErr(w, 400, "invalid_request", "name and repo_url are required", "", nil)
 		return
 	}
 	if strings.HasPrefix(body.RepoURL, "-") {
-		writeErr(w, 400, "invalid_request", "repo_url darf nicht mit - beginnen", "", nil)
+		writeErr(w, 400, "invalid_request", "repo_url must not start with -", "", nil)
 		return
 	}
 	if !validRepoURL(body.RepoURL, s.cfg.AllowLocalRepos) {
-		writeErr(w, 400, "invalid_request", "repo_url ist nicht erlaubt (nur ssh/https, keine lokalen Pfade/IPs ohne Freigabe)", "", nil)
+		writeErr(w, 400, "invalid_request", "repo_url is not allowed (ssh/https only, no local paths/IPs without explicit allowance)", "", nil)
 		return
 	}
 	if body.ComposePath != "" {
 		clean := path.Clean(body.ComposePath)
 		if strings.HasPrefix(clean, "/") || clean == ".." || strings.HasPrefix(clean, "../") || strings.Contains(clean, "\\") {
-			writeErr(w, 400, "invalid_request", "compose_path muss relativ innerhalb des Repositorys liegen", "", nil)
+			writeErr(w, 400, "invalid_request", "compose_path must be relative and inside the repository", "", nil)
 			return
 		}
 		body.ComposePath = clean
 	}
 	if !deploy.ValidName(body.Name) {
-		writeErr(w, 400, "invalid_name", "Name muss RFC1123 entsprechen (a-z,0-9,-)", "", nil)
+		writeErr(w, 400, "invalid_name", "Name must comply with RFC1123 (a-z,0-9,-)", "", nil)
 		return
 	}
 	if deploy.ReservedNames[body.Name] {
-		writeErr(w, 409, "reserved_name", "Name ist reserviert", "anderen Namen wählen", nil)
+		writeErr(w, 409, "reserved_name", "Name is reserved", "choose another name", nil)
 		return
 	}
 	if _, exists := s.st.ProjectByName(body.Name); exists {
-		writeErr(w, 409, "project_exists", "Projekt existiert bereits", "", nil)
+		writeErr(w, 409, "project_exists", "Project already exists", "", nil)
 		return
 	}
 	p := store.Project{Name: body.Name, RepoURL: body.RepoURL, DefaultBranch: body.DefaultBranch, ComposePath: body.ComposePath}
@@ -367,7 +367,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	if pub != "" && (IsScpLikeURL(body.RepoURL) || strings.Contains(body.RepoURL, "ssh://")) {
 		resp["deploy_key"] = map[string]any{
 			"public_key": pub,
-			"hint":       "Als (read-only) Deploy-Key im Repository hinterlegen, danach POST /verify aufrufen.",
+			"hint":       "Register it as a (read-only) deploy key in the repository, then call POST /verify.",
 		}
 	}
 	s.audit(r, tok, "project.create", body.Name, 201)
@@ -397,7 +397,7 @@ func (s *Server) getProject(w http.ResponseWriter, r *http.Request) {
 	}
 	p, ok := s.st.ProjectByName(name)
 	if !ok || p.DeletedAt != "" {
-		writeErr(w, 404, "not_found", "Projekt nicht gefunden", "", nil)
+		writeErr(w, 404, "not_found", "Project not found", "", nil)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"project": s.projectJSON(p)})
@@ -410,10 +410,10 @@ func (s *Server) verifyProject(w http.ResponseWriter, r *http.Request) {
 	}
 	p, ok := s.st.ProjectByName(name)
 	if !ok {
-		writeErr(w, 404, "not_found", "Projekt nicht gefunden", "", nil)
+		writeErr(w, 404, "not_found", "Project not found", "", nil)
 		return
 	}
-	// ls-remote mit Deploy-Key (falls SSH) oder anonym (HTTPS).
+	// ls-remote with deploy key (for SSH) or anonymously (HTTPS).
 	work := filepath.Join(s.cfg.WorkDir(), name)
 	_ = os.MkdirAll(work, 0o750)
 	args := []string{"ls-remote", p.RepoURL, "HEAD"}
@@ -428,7 +428,7 @@ func (s *Server) verifyProject(w http.ResponseWriter, r *http.Request) {
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		writeErr(w, 424, "repo_unreadable", "Repository ist nicht lesbar", "Deploy-Key hinterlegen oder URL prüfen", map[string]any{"details": strings.TrimSpace(string(out))})
+		writeErr(w, 424, "repo_unreadable", "Repository is not readable", "Register the deploy key or check the URL", map[string]any{"details": strings.TrimSpace(string(out))})
 		return
 	}
 	_ = s.st.UpdateProjectState(name, "active")
@@ -442,11 +442,11 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	if !scopeOK(w, r, name) {
 		return
 	}
-	// beta schützt vor Löschung durch Agenten
+	// beta protects against deletion by agents
 	envs, _ := s.st.ListEnvironments()
 	for _, e := range envs {
 		if e.Project == name && e.Kind == "beta" && e.DestroyedAt == "" && tok.Role != "operator" {
-			writeErr(w, 403, "forbidden", "Projekt mit beta darf nur der operator löschen", "", nil)
+			writeErr(w, 403, "forbidden", "Only the operator may delete a project that has a beta environment", "", nil)
 			return
 		}
 	}
@@ -468,19 +468,19 @@ func (s *Server) createEnv(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !validEnvKinds[kind] {
-		writeErr(w, 400, "invalid_env", "Umgebung muss dev, preview oder beta sein", "", nil)
+		writeErr(w, 400, "invalid_env", "Environment must be dev, preview or beta", "", nil)
 		return
 	}
 	if _, ok := s.st.ProjectByName(projName); !ok {
-		writeErr(w, 404, "not_found", "Projekt nicht gefunden", "", nil)
+		writeErr(w, 404, "not_found", "Project not found", "", nil)
 		return
 	}
 	if kind == "beta" && tok.Role != "operator" {
-		// Agenten dürfen beta-Umgebung anlegen? Spec: beta nicht frei verwalten —
-		// anlegen erlauben, zerstören/Secrets nur operator. Anlegen ist nur Setzen des Ziels.
+		// Agents may create a beta environment? Spec: beta is not freely managed —
+		// creating is allowed, destroying/secrets are operator-only. Creating only sets the target.
 	}
 	if _, exists := s.st.EnvironmentByKind(projName, kind); exists {
-		writeErr(w, 409, "conflict", "Umgebung existiert bereits", "", nil)
+		writeErr(w, 409, "conflict", "Environment already exists", "", nil)
 		return
 	}
 	var body struct {
@@ -490,15 +490,15 @@ func (s *Server) createEnv(w http.ResponseWriter, r *http.Request) {
 	_ = readJSON(r, &body)
 	accessMode := body.AccessMode
 	if accessMode != "" && accessMode != "lan" && accessMode != "token" {
-		writeErr(w, 400, "invalid_request", "access_mode muss lan oder token sein", "", nil)
+		writeErr(w, 400, "invalid_request", "access_mode must be lan or token", "", nil)
 		return
 	}
-	// Öffentliche Instanz: Zugangsschutz ist Pflicht und kann nicht per
-	// access_mode:"lan" umgangen werden (Review-Befund).
+	// Public instance: access protection is mandatory and cannot be bypassed via
+	// access_mode:"lan" (review finding).
 	if s.cfg.Exposure == "public" {
 		accessMode = "token"
 		if body.AccessPassword == "" && false {
-			// Passwort wird unten erzeugt.
+			// Password is generated below.
 		}
 	} else if accessMode == "" {
 		accessMode = "lan"
@@ -517,7 +517,7 @@ func (s *Server) createEnv(w http.ResponseWriter, r *http.Request) {
 		_ = s.st.UpdateEnvironment(env)
 	}
 	if accessMode == "token" && body.AccessPassword == "" {
-		// Zufallspasswort erzeugen und einmalig zurückgeben
+		// generate a random password and return it once
 		pwBytes := make([]byte, 12)
 		_, _ = rand.Read(pwBytes)
 		pw := hex.EncodeToString(pwBytes)
@@ -540,7 +540,7 @@ func (s *Server) getEnv(w http.ResponseWriter, r *http.Request) {
 	}
 	env, ok := s.st.EnvironmentByKind(projName, envKindFromPath(r))
 	if !ok {
-		writeErr(w, 404, "not_found", "Umgebung nicht gefunden", "", nil)
+		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"environment": s.envJSON(env)})
@@ -555,11 +555,11 @@ func (s *Server) deleteEnv(w http.ResponseWriter, r *http.Request) {
 	}
 	env, ok := s.st.EnvironmentByKind(projName, kind)
 	if !ok {
-		writeErr(w, 404, "not_found", "Umgebung nicht gefunden", "", nil)
+		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return
 	}
 	if kind == "beta" && tok.Role != "operator" {
-		writeErr(w, 403, "forbidden", "beta darf nur der operator zerstören", "", nil)
+		writeErr(w, 403, "forbidden", "Only the operator may destroy beta", "", nil)
 		return
 	}
 	if err := s.mgr.DestroyEnvironment(projName, kind); err != nil {
@@ -571,8 +571,8 @@ func (s *Server) deleteEnv(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// quotaOK prüft Platten- und Tageslimits (Spec 02). Gibt false zurück und hat
-// bereits eine Fehlantwort geschrieben, wenn ein Limit erreicht ist.
+// quotaOK checks disk and daily limits (spec 02). Returns false and has
+// already written an error response when a limit is reached.
 func (s *Server) quotaOK(w http.ResponseWriter, project string) bool {
 	if out, err := exec.Command("df", "--output=pcent", s.cfg.StateDir).CombinedOutput(); err == nil {
 		fields := strings.Fields(string(out))
@@ -580,13 +580,13 @@ func (s *Server) quotaOK(w http.ResponseWriter, project string) bool {
 			pctStr := strings.TrimSuffix(fields[len(fields)-1], "%")
 			var pct int
 			if _, err := fmt.Sscanf(pctStr, "%d", &pct); err == nil && pct >= 92 {
-				writeErr(w, 429, "quota_exceeded", "Platte ist zu über 92% voll", "alte Images/Logs aufräumen (cleanup läuft täglich)", nil)
+				writeErr(w, 429, "quota_exceeded", "Disk is more than 92% full", "clean up old images/logs (cleanup runs daily)", nil)
 				return false
 			}
 		}
 	}
 	if s.st.CountDeploymentsToday(project) >= 50 {
-		writeErr(w, 429, "quota_exceeded", "Tageslimit von 50 Deployments erreicht", "morgen erneut versuchen", nil)
+		writeErr(w, 429, "quota_exceeded", "Daily limit of 50 deployments reached", "try again tomorrow", nil)
 		return false
 	}
 	return true
@@ -601,7 +601,7 @@ func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 	}
 	env, ok := s.st.EnvironmentByKind(projName, kind)
 	if !ok {
-		writeErr(w, 404, "not_found", "Umgebung nicht gefunden", "", nil)
+		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return
 	}
 	if !s.quotaOK(w, projName) {
@@ -612,16 +612,16 @@ func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = readJSON(r, &body)
 	if kind != "dev" {
-		// preview/beta: Der Agent stößt nur an; der Ref kommt aus dem Reconciler.
+		// preview/beta: the agent only triggers; the ref comes from the reconciler.
 		if body.Ref != "" {
 			if desiredRef, _, derr := s.mgr.DesiredFor(projName, kind); derr == nil && body.Ref != desiredRef {
-				writeErr(w, 409, "ref_not_allowed", "In dieser Umgebung darf der Agent den Ref nicht wählen", "Soll-Ref ist "+desiredRef, nil)
+				writeErr(w, 409, "ref_not_allowed", "In this environment the agent must not choose the ref", "Soll-Ref ist "+desiredRef, nil)
 				return
 			}
 		}
 		depID, created, rerr := s.mgr.ReconcileEnv(projName, kind)
 		if rerr != nil {
-			writeErr(w, 424, "repo_unreadable", "Soll-Stand konnte nicht ermittelt werden", rerr.Error(), nil)
+			writeErr(w, 424, "repo_unreadable", "Target state could not be determined", rerr.Error(), nil)
 			return
 		}
 		if !created {
@@ -671,16 +671,16 @@ func (s *Server) reconcile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if kind == "dev" {
-		writeErr(w, 409, "ref_not_allowed", "dev wird nicht abgeglichen (Agent deployt explizit)", "", nil)
+		writeErr(w, 409, "ref_not_allowed", "dev is not reconciled (the agent deploys explicitly)", "", nil)
 		return
 	}
 	if _, ok := s.st.EnvironmentByKind(projName, kind); !ok {
-		writeErr(w, 404, "not_found", "Umgebung nicht gefunden", "", nil)
+		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return
 	}
 	depID, created, err := s.mgr.ReconcileEnv(projName, kind)
 	if err != nil {
-		writeErr(w, 424, "repo_unreadable", "Soll-Stand konnte nicht ermittelt werden", err.Error(), nil)
+		writeErr(w, 424, "repo_unreadable", "Target state could not be determined", err.Error(), nil)
 		return
 	}
 	cur, _ := s.st.EnvironmentByKind(projName, kind)
@@ -714,12 +714,12 @@ func (s *Server) getDeployment(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	d, ok := s.st.DeploymentByID(id)
 	if !ok {
-		writeErr(w, 404, "not_found", "Deployment nicht gefunden", "", nil)
+		writeErr(w, 404, "not_found", "Deployment not found", "", nil)
 		return
 	}
 	tok, _ := tokenFrom(r)
 	if tok.Role == "agent" && tok.ScopeProject != "" && tok.ScopeProject != d.Project {
-		writeErr(w, 404, "not_found", "Deployment nicht gefunden", "", nil)
+		writeErr(w, 404, "not_found", "Deployment not found", "", nil)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"deployment": s.depJSON(d)})
@@ -729,12 +729,12 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	d, ok := s.st.DeploymentByID(id)
 	if !ok {
-		writeErr(w, 404, "not_found", "Deployment nicht gefunden", "", nil)
+		writeErr(w, 404, "not_found", "Deployment not found", "", nil)
 		return
 	}
 	tok, _ := tokenFrom(r)
 	if tok.Role == "agent" && tok.ScopeProject != "" && tok.ScopeProject != d.Project {
-		writeErr(w, 404, "not_found", "Deployment nicht gefunden", "", nil)
+		writeErr(w, 404, "not_found", "Deployment not found", "", nil)
 		return
 	}
 	stream := r.URL.Query().Get("stream")
@@ -789,7 +789,7 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 	}
 	env, ok := s.st.EnvironmentByKind(projName, kind)
 	if !ok {
-		writeErr(w, 404, "not_found", "Umgebung nicht gefunden", "", nil)
+		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return
 	}
 	var body struct {
@@ -808,7 +808,7 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !found {
-			writeErr(w, 409, "conflict", "Kein früherer erfolgreicher Stand vorhanden", "", nil)
+			writeErr(w, 409, "conflict", "No earlier successful state exists", "", nil)
 			return
 		}
 	} else {
@@ -816,7 +816,7 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 		if ok2 && d.State == "succeeded" {
 			// Ein fremdes Deployment darf nie als Rollback-Ziel dienen.
 			if d.Project != projName || d.Env != kind {
-				writeErr(w, 404, "not_found", "Deployment gehört nicht zu dieser Umgebung", "", nil)
+				writeErr(w, 404, "not_found", "Deployment does not belong to this environment", "", nil)
 				return
 			}
 			prev = d
@@ -824,7 +824,7 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 		} else {
 			// Freies Ziel nur als hex-SHA (7–64 Zeichen), sonst Injection-Gefahr.
 			if !rollbackSHARX.MatchString(target) {
-				writeErr(w, 400, "invalid_sha", "Ziel muss eine Deployment-ID oder eine hex-SHA sein", "", nil)
+				writeErr(w, 400, "invalid_sha", "Target must be a deployment ID or a hex SHA", "", nil)
 				return
 			}
 			prev = store.Deployment{Project: projName, Env: kind, Ref: target, SHA: target, ImageRefs: envImageRefsFallback(s.st, projName, kind, target)}
@@ -840,8 +840,8 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal", err.Error(), "", nil)
 		return
 	}
-	// Pinning: In preview/beta bleibt die Umgebung auf dem Zielstand, bis sich
-	// der Soll-Stand ändert (Phase 2).
+	// Pinning: In preview/beta bleibt die Environment auf dem Zielstand, bis sich
+	// the target state changes (phase 2).
 	if kind == "preview" || kind == "beta" {
 		env.PinnedSHA = prev.SHA
 		if dRef, dSHA, derr := s.mgr.DesiredFor(projName, kind); derr == nil {
@@ -873,7 +873,7 @@ var rollbackSHARX = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
 // scpLikeRE erkennt SCP-URLs wie git@github.com:org/repo.git oder root@host:/srv/repo.git.
 var scpLikeRE = regexp.MustCompile(`^[^/@\s]+@[^/:\s]+:.+$`)
 
-// IsScpLikeURL ist für andere Pakete sichtbar (Deploy-Key-Nutzung in deploy).
+// IsScpLikeURL is exported for other packages (deploy-key use in deploy).
 func IsScpLikeURL(raw string) bool { return scpLikeRE.MatchString(raw) }
 
 func (s *Server) putSecrets(w http.ResponseWriter, r *http.Request) {
@@ -884,31 +884,31 @@ func (s *Server) putSecrets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if kind == "beta" && tok.Role != "operator" {
-		writeErr(w, 403, "forbidden", "beta-Secrets darf nur der operator setzen", "", nil)
+		writeErr(w, 403, "forbidden", "Only the operator may set beta secrets", "", nil)
 		return
 	}
 	env, ok := s.st.EnvironmentByKind(projName, kind)
 	if !ok {
-		writeErr(w, 404, "not_found", "Umgebung nicht gefunden", "", nil)
+		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return
 	}
 	var body struct {
 		Secrets map[string]*string `json:"secrets"`
 	}
 	if err := readJSON(r, &body); err != nil {
-		writeErr(w, 400, "invalid_request", "Ungültiges JSON", "", nil)
+		writeErr(w, 400, "invalid_request", "Invalid JSON", "", nil)
 		return
 	}
 	for k, v := range body.Secrets {
 		if !secretKeyRE.MatchString(k) || strings.HasPrefix(k, "AIPLOY_") || strings.HasPrefix(k, "DOCKER_") || strings.HasPrefix(k, "COMPOSE_") || k == "PATH" || k == "HOME" || k == "USER" {
-			writeErr(w, 400, "invalid_secret_key", "Schlüssel ungültig oder reserviert: "+k, "", nil)
+			writeErr(w, 400, "invalid_secret_key", "Key invalid or reserved: "+k, "", nil)
 			return
 		}
 		if v == nil {
 			_ = s.st.DeleteSecret(env.ID, k)
 		} else {
 			if strings.Contains(*v, "\n") {
-				writeErr(w, 400, "invalid_secret_value", "Werte dürfen keine Zeilenumbrüche enthalten", "", nil)
+				writeErr(w, 400, "invalid_secret_value", "Values must not contain line breaks", "", nil)
 				return
 			}
 			if err := s.st.SetSecret(env.ID, k, *v); err != nil {
@@ -929,7 +929,7 @@ func (s *Server) listSecrets(w http.ResponseWriter, r *http.Request) {
 	}
 	env, ok := s.st.EnvironmentByKind(projName, envKindFromPath(r))
 	if !ok {
-		writeErr(w, 404, "not_found", "Umgebung nicht gefunden", "", nil)
+		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return
 	}
 	names, _ := s.st.SecretNames(env.ID)
@@ -1006,11 +1006,11 @@ func (s *Server) backupProject(w http.ResponseWriter, r *http.Request) (string, 
 		return "", false
 	}
 	if kind != "beta" {
-		writeErr(w, 404, "not_found", "Backups gibt es nur für beta", "", nil)
+		writeErr(w, 404, "not_found", "Backups exist only for beta", "", nil)
 		return "", false
 	}
 	if _, ok := s.st.EnvironmentByKind(projName, kind); !ok {
-		writeErr(w, 404, "not_found", "Umgebung nicht gefunden", "", nil)
+		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return "", false
 	}
 	return projName, true
@@ -1023,7 +1023,7 @@ func (s *Server) listBackups(w http.ResponseWriter, r *http.Request) {
 	}
 	backups, err := s.mgr.ListBackups(projName)
 	if err != nil {
-		writeErr(w, 500, "internal", "Backups auflisten fehlgeschlagen", err.Error(), nil)
+		writeErr(w, 500, "internal", "Listing backups failed", err.Error(), nil)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"backups": backups})
@@ -1040,7 +1040,7 @@ func (s *Server) createBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	backups, err := s.mgr.CreateBackup(projName)
 	if err != nil {
-		writeErr(w, 500, "backup_failed", "Backup fehlgeschlagen", err.Error(), nil)
+		writeErr(w, 500, "backup_failed", "Backup failed", err.Error(), nil)
 		return
 	}
 	s.audit(r, tok, "backup.create", projName+"/beta", 201)
@@ -1057,7 +1057,7 @@ func (s *Server) restoreBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.mgr.RestoreBackup(projName, r.PathValue("id")); err != nil {
-		writeErr(w, 500, "restore_failed", "Wiederherstellung fehlgeschlagen", err.Error(), nil)
+		writeErr(w, 500, "restore_failed", "Restore failed", err.Error(), nil)
 		return
 	}
 	s.audit(r, tok, "backup.restore", projName+"/beta", 202)

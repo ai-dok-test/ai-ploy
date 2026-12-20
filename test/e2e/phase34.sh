@@ -41,7 +41,7 @@ wait_state(){ # $1 env $2 wanted $3 timeout
   done
   return 1
 }
-wait_state beta ready 120 && ok "beta bereit" || bad "beta nicht bereit"
+wait_state beta ready 120 && ok "beta ready" || bad "beta not ready"
 
 WORKER=$(docker ps -q --filter label=com.docker.compose.project=aiploy-p9shop-beta --filter label=com.docker.compose.service=worker | head -1)
 echo "   worker=$WORKER"
@@ -55,7 +55,7 @@ echo "== Backup als operator"
 RESP=$(api POST /projects/p9shop/environments/beta/backups '{}' "$OPER")
 echo "   $RESP" | head -c 400; echo
 BID=$(printf '%s' "$RESP" | python3 -c "import json,sys; b=json.load(sys.stdin).get('backups') or []; print(b[0]['id'] if b else '')" 2>/dev/null || true)
-[ -n "$BID" ] && ok "Backup erstellt id=${BID:0:12}" || bad "kein Backup in Antwort"
+[ -n "$BID" ] && ok "backup created id=${BID:0:12}" || bad "no backup in response"
 
 docker exec "$WORKER" sh -c 'echo MARKER2 > /state/marker'
 echo "   marker jetzt: $(docker exec "$WORKER" cat /state/marker)"
@@ -63,7 +63,7 @@ echo "   marker jetzt: $(docker exec "$WORKER" cat /state/marker)"
 echo "== Restore als operator"
 CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $OPER" -H 'Content-Type: application/json' -d '{}' "$API/projects/p9shop/environments/beta/backups/$BID/restore")
 [ "$CODE" = 202 ] && ok "Restore angenommen (202)" || bad "Restore code=$CODE"
-wait_state beta ready 150 && ok "beta nach Restore bereit" || bad "beta nach Restore nicht bereit"
+wait_state beta ready 150 && ok "beta ready after restore" || bad "beta not ready after restore"
 WORKER=$(docker ps -q --filter label=com.docker.compose.project=aiploy-p9shop-beta --filter label=com.docker.compose.service=worker | head -1)
 MARKER=$(docker exec "$WORKER" cat /state/marker 2>/dev/null || echo "?")
 [ "$MARKER" = MARKER1 ] && ok "Marker nach Restore = MARKER1" || bad "Marker nach Restore = $MARKER"
@@ -72,14 +72,14 @@ echo "== backup-state"
 rm -rf /root/state-backup-test
 /usr/local/bin/aiployd backup-state /root/state-backup-test >/dev/null 2>&1
 for f in aiploy.db master.key config.yaml; do
-  [ -f "/root/state-backup-test/$f" ] && ok "backup-state enthält $f" || bad "backup-state fehlt $f"
+  [ -f "/root/state-backup-test/$f" ] && ok "backup-state contains $f" || bad "backup-state missing $f"
 done
-[ -d /root/state-backup-test/keys ] && ok "backup-state enthält keys/" || bad "backup-state fehlt keys/"
+[ -d /root/state-backup-test/keys ] && ok "backup-state contains keys/" || bad "backup-state missing keys/"
 
 echo "== TTL-Cleanup: dev-Umgebung alt machen, aiployd-Neustart"
 api POST /projects/p9shop/environments/dev '{}' >/dev/null
 api POST /projects/p9shop/environments/dev/deployments '{"ref":"main"}' >/dev/null
-wait_state dev ready 120 && ok "dev bereit" || bad "dev nicht bereit"
+wait_state dev ready 120 && ok "dev ready" || bad "dev not ready"
 python3 - <<'PY'
 import sqlite3, datetime
 db = sqlite3.connect("/var/lib/aiploy/aiploy.db")
@@ -94,10 +94,10 @@ CODE=200; for _ in $(seq 1 20); do
   CODE=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $AGENT" "$API/projects/p9shop/environments/dev")
   [ "$CODE" = 404 ] && break
 done
-[ "$CODE" = 404 ] && ok "alte dev-Umgebung vom Cleanup zerstört (404)" || bad "dev nach Cleanup code=$CODE (erwartet 404)"
+[ "$CODE" = 404 ] && ok "old dev environment destroyed by cleanup (404)" || bad "dev after cleanup code=$CODE (expected 404)"
 CODE=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $AGENT" "$API/projects/p9shop/environments/beta")
-[ "$CODE" = 200 ] && ok "beta bleibt vom Cleanup unberührt" || bad "beta code=$CODE"
+[ "$CODE" = 200 ] && ok "beta untouched by cleanup" || bad "beta code=$CODE"
 
 echo
-echo "Phase34-E2E: $PASS bestanden, $FAIL fehlgeschlagen"
+echo "Phase34 E2E: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

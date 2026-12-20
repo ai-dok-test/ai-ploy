@@ -15,8 +15,8 @@ import (
 
 func randFloat() float64 { return mrand.Float64() }
 
-// Phase 2: Reconciliation für preview (HEAD des Default-Branch) und beta
-// (neuester Tag auf dem Muster v*-beta.*, nach Erstellungsdatum).
+// Phase 2: reconciliation for preview (HEAD of the default branch) and beta
+// (newest tag matching v*-beta.*, by creation date).
 
 func globPattern(pat string) *regexp.Regexp {
 	parts := strings.Split(pat, "*")
@@ -35,11 +35,11 @@ func (m *Manager) betaPattern(project, kind string) string {
 	return "v*-beta.*"
 }
 
-// DesiredFor ermittelt Soll-Ref und Soll-SHA für preview/beta.
+// DesiredFor determines the target ref and target SHA for preview/beta.
 func (m *Manager) DesiredFor(project, kind string) (string, string, error) {
 	proj, ok := m.st.ProjectByName(project)
 	if !ok {
-		return "", "", fmt.Errorf("projekt nicht gefunden")
+		return "", "", fmt.Errorf("project not found")
 	}
 	if err := m.ensureCheckout(project, kind, proj.RepoURL); err != nil {
 		return "", "", err
@@ -85,12 +85,12 @@ func (m *Manager) DesiredFor(project, kind string) (string, string, error) {
 			cands = append(cands, cand{ref: f[0], sha: sha, created: ts})
 		}
 		if len(cands) == 0 {
-			return "", "", fmt.Errorf("kein Tag auf dem Beta-Muster")
+			return "", "", fmt.Errorf("no tag matching the beta pattern")
 		}
 		sort.Slice(cands, func(i, j int) bool { return cands[i].created > cands[j].created })
 		return cands[0].ref, cands[0].sha, nil
 	}
-	return "", "", fmt.Errorf("kein Soll-Stand für %s", kind)
+	return "", "", fmt.Errorf("no target state for %s", kind)
 }
 
 func (m *Manager) attemptsKey(envID, sha string) string { return envID + ":" + sha }
@@ -114,21 +114,21 @@ func (m *Manager) attemptCount(envID, sha string) int {
 	return m.attempts[m.attemptsKey(envID, sha)]
 }
 
-// ReconcileEnv gleicht eine preview- oder beta-Umgebung ab.
+// ReconcileEnv reconciles a preview or beta environment.
 // Liefert (deploymentID, erstellt, fehler).
 func (m *Manager) ReconcileEnv(project, kind string) (string, bool, error) {
 	env, ok := m.st.EnvironmentByKind(project, kind)
 	if !ok {
-		return "", false, fmt.Errorf("umgebung nicht gefunden")
+		return "", false, fmt.Errorf("environment not found")
 	}
 	if kind == "dev" {
-		return "", false, fmt.Errorf("dev wird nicht abgeglichen")
+		return "", false, fmt.Errorf("dev is not reconciled")
 	}
 	desiredRef, desiredSHA, err := m.DesiredFor(project, kind)
 	if err != nil {
 		return "", false, err
 	}
-	// Pin: unveränderter Soll-Stand lässt die Umgebung gepinnt.
+	// Pin: an unchanged target state keeps the environment pinned.
 	if env.PinnedSHA != "" {
 		if desiredSHA == env.DesiredSHA {
 			env.DesiredRef = desiredRef
@@ -142,18 +142,18 @@ func (m *Manager) ReconcileEnv(project, kind string) (string, bool, error) {
 	env.DesiredSHA = desiredSHA
 	_ = m.st.UpdateEnvironment(env)
 
-	// Bereits auf dem Soll-Stand?
+	// Bereits auf dem target state?
 	if env.CurrentDeploymentID != "" {
 		if cur, ok := m.st.DeploymentByID(env.CurrentDeploymentID); ok && cur.SHA == desiredSHA && env.State == "ready" {
 			return "", false, nil
 		}
 	}
-	// Blockiert: drei Fehlversuche für denselben SHA.
+	// Blocked: three failed attempts for the same SHA.
 	if m.attemptCount(env.ID, desiredSHA) >= 3 {
-		log.Printf("reconcile %s/%s: blockiert für sha %s (3 Fehlversuche)", project, kind, desiredSHA)
+		log.Printf("reconcile %s/%s: blocked for sha %s (3 failed attempts)", project, kind, desiredSHA)
 		return "", false, nil
 	}
-	// Läuft bereits ein Deployment für diese Umgebung?
+	// Is a deployment already running for this environment?
 	deps, _ := m.st.ListDeployments(project, kind, 5)
 	for _, d := range deps {
 		if d.State == "queued" || d.State == "running" {
@@ -171,7 +171,7 @@ func (m *Manager) ReconcileEnv(project, kind string) (string, bool, error) {
 	return dep.ID, true, nil
 }
 
-// ReconcileAll gleicht alle preview/beta-Umgebungen ab (ein Durchlauf).
+// ReconcileAll gleicht alle preview/beta-Environmenten ab (ein Durchlauf).
 func (m *Manager) ReconcileAll() {
 	envs, err := m.st.ListEnvironments()
 	if err != nil {
@@ -188,7 +188,7 @@ func (m *Manager) ReconcileAll() {
 	}
 }
 
-// StartReconciler startet die periodische Prüfung (Intervall mit Jitter ±20 %).
+// StartReconciler starts the periodic check (interval with ±20% jitter).
 func (m *Manager) StartReconciler(interval time.Duration) {
 	go func() {
 		for {

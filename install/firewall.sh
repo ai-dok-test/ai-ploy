@@ -1,14 +1,14 @@
 #!/bin/sh
-# Container-Netzregeln für aiploy.
+# Container network rules for aiploy.
 #
-# Ziel: Container erreichen weder den Host noch das LAN noch die Cloud-Metadaten.
-# Internet-Zugriff bleibt erlaubt. SSH und der Zugriff vom Host auf Container bleiben unberührt.
+# Goal: containers must not reach the host, the LAN or cloud metadata.
+# Internet access stays allowed. SSH and host-to-container access are untouched.
 #
-# Umgebungsvariablen:
-#   AIPLOY_DNS_ADDR  Adresse des DNS-Resolvers, den Container erreichen dürfen (Port 53).
-#                    Host-IP bei mitinstalliertem dnsmasq, sonst der externe Resolver.
+# Environmentsvariablen:
+#   AIPLOY_DNS_ADDR  address of the DNS resolver containers may reach (port 53).
+#                    host IP with bundled dnsmasq, otherwise the external resolver.
 #
-# Idempotent: mehrfaches Ausführen erzeugt keine doppelten Regeln.
+# Idempotent: running it repeatedly creates no duplicate rules.
 set -eu
 
 DOCKER_NETS="172.16.0.0/12"
@@ -17,8 +17,8 @@ DNS_ADDR="${AIPLOY_DNS_ADDR:-}"
 
 ipt() { iptables -w "$@"; }
 
-# INPUT: Verkehr von Containern zum Host. Der Host ist über die Bridge-Gateway-Adresse
-# und über seine LAN-Adresse erreichbar; beides wird bis auf DNS verworfen.
+# INPUT: traffic from containers to the host. The host is reachable via the bridge gateway address
+# and via its LAN address; both are dropped except for DNS.
 ipt -N AIPLOY-INPUT 2>/dev/null || ipt -F AIPLOY-INPUT
 ipt -A AIPLOY-INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 if [ -n "$DNS_ADDR" ]; then
@@ -28,9 +28,9 @@ fi
 ipt -A AIPLOY-INPUT -j DROP
 ipt -C INPUT -s "$DOCKER_NETS" -j AIPLOY-INPUT 2>/dev/null || ipt -I INPUT 1 -s "$DOCKER_NETS" -j AIPLOY-INPUT
 
-# FORWARD (DOCKER-USER): Verkehr von Containern in private Netze und Metadaten.
-# Docker isoliert verschiedene Bridge-Netze bereits selbst (DOCKER-ISOLATION); deshalb
-# steht hier keine Regel gegen andere Docker-Netze.
+# FORWARD (DOCKER-USER): traffic from containers into private networks and metadata.
+# Docker already isolates separate bridge networks itself (DOCKER-ISOLATION); therefore
+# there is no rule against other Docker networks here.
 ipt -N AIPLOY-FWD 2>/dev/null || ipt -F AIPLOY-FWD
 if [ -n "$DNS_ADDR" ]; then
   ipt -A AIPLOY-FWD -d "$DNS_ADDR" -p udp --dport 53 -j ACCEPT

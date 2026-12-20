@@ -1,4 +1,4 @@
-"""Unit-Tests für den Policy-Validator (Spike S2).
+"""Unit tests for the policy validator (spike S2).
 
 Aufruf:  python3 -m unittest spikes/s2-policy/test_policycheck.py
 """

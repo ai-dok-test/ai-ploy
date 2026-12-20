@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Spike S2: Policy-Validator gegen die echte Compose-Auflösung prüfen.
+# Spike S2: check the policy validator against real compose resolution.
 #
-# Auf einer frischen Debian-13-VM als root ausführen:
+# Run on a fresh Debian 13 VM as root:
 #   sudo bash spikes/s2-policy/run.sh
 #
-# Der lokale Teil (ohne Docker) läuft mit:
+# The local part (without Docker) runs with:
 #   bun spikes/s2-policy/local-check.js
 #   python3 -m unittest spikes/s2-policy/test_policycheck.py
 set -euo pipefail
@@ -31,7 +31,7 @@ require_root
 install_base_packages
 install_docker
 
-log "Korpus gegen die echte Compose-Auflösung prüfen"
+log "Checking the corpus against real compose resolution"
 mapfile -t malicious_names < <(python3 -c "
 import json,sys
 m=json.load(open('$CORPUS/manifest.json'))
@@ -41,14 +41,14 @@ for entry in "${malicious_names[@]}"; do
   name="${entry%%$'\t'*}"; rule="${entry##*$'\t'}"
   dir="$CORPUS/malicious"
   if out="$(resolve_and_check "$dir/$name" "$dir")"; then
-    bad "malicious/${name}: erwartet ${rule}, erhalten sauber"
+    bad "malicious/${name}: expected ${rule}, got clean"
   elif [ "${out%%$'\n'*}" = "compose-config-failed" ]; then
-    bad "malicious/${name}: docker compose config ist fehlgeschlagen"
+    bad "malicious/${name}: docker compose config failed"
     printf '%s\n' "$out"
   elif printf '%s' "$out" | grep -q "\"rule\": \"${rule}\""; then
     ok "malicious/${name} → ${rule}"
   else
-    bad "malicious/${name}: erwartet ${rule}, erhalten: $(printf '%s' "$out" | head -3 | tr '\n' ' ')"
+    bad "malicious/${name}: expected ${rule}, got: $(printf '%s' "$out" | head -3 | tr '\n' ' ')"
   fi
 done
 mapfile -t benign_names < <(python3 -c "
@@ -65,7 +65,7 @@ for name in "${benign_names[@]}"; do
   fi
 done
 
-log "Override neutralisiert gefährliche Felder auch ohne Validator"
+log "Override neutralizes dangerous fields even without the validator"
 NEUTRAL_DIR="$WORKDIR/neutralize"
 mkdir -p "$NEUTRAL_DIR"
 cat > "$NEUTRAL_DIR/compose.yaml" <<'YAML'
@@ -120,7 +120,7 @@ if svc.get("extra_hosts"):
     problems.append(f"extra_hosts={svc['extra_hosts']}")
 sec = svc.get("security_opt") or []
 if "seccomp:unconfined" in sec:
-    problems.append(f"security_opt enthält seccomp:unconfined: {sec}")
+    problems.append(f"security_opt still contains seccomp:unconfined: {sec}")
 ports = svc.get("ports") or []
 if len(ports) != 1 or "host_ip" not in ports[0] or ports[0].get("host_ip") != "127.0.0.1":
     problems.append(f"ports={ports}")
@@ -130,12 +130,12 @@ if problems:
     sys.exit(1)
 PY
   then
-    ok "Override setzt gefährliche Felder zurück, genau ein Loopback-Port bleibt"
+    ok "override resets dangerous fields, exactly one loopback port remains"
   else
-    bad "Override neutralisiert alle gefährlichen Felder"
+    bad "override neutralizes all dangerous fields"
   fi
 else
-  bad "Override-Datei lässt sich auflösen"
+  bad "override file resolves"
   sed 's/^/      /' "$WORKDIR/neutralized.err"
 fi
 

@@ -1,39 +1,39 @@
 ---
 name: aiploy
-description: WebApps über die ai-ploy-Plattform deployen (MCP-Werkzeuge aiploy_*). Verwenden, wenn ein Projekt angelegt, eine Umgebung (dev/preview/beta) erstellt, deployed, der Status oder Logs gelesen, ein Rollback gemacht oder Secrets gesetzt werden sollen.
+description: Deploy web apps via the ai-ploy platform (MCP tools aiploy_*). Use when a project should be created, an environment (dev/preview/beta) created, deployed, status or logs read, a rollback performed, or secrets set.
 ---
 
-# ai-ploy bedienen
+# Operating ai-ploy
 
-Die Plattform wird vollständig über die MCP-Werkzeuge `aiploy_*` bedient
-(kein Dashboard, kein SSH auf den Hosting-Host).
+The platform is operated entirely via the MCP tools `aiploy_*`
+(no dashboard, no SSH to the hosting machine).
 
-## Werkzeuge
+## Tools
 
-| Werkzeug | Zweck |
+| Tool | Purpose |
 |---|---|
-| `aiploy_whoami` | Identität/Rechte des Tokens prüfen |
-| `aiploy_project_create` | Projekt anlegen (liefert ggf. Deploy-Key) |
-| `aiploy_project_verify` | Repo-Lesbarkeit prüfen |
-| `aiploy_project_list` | Projekte listen |
-| `aiploy_env_create` | Umgebung anlegen (`dev`/`preview`/`beta`) |
-| `aiploy_env_deploy` | Deployment starten (dev: mit `ref`; preview/beta: nur Anstoß) |
-| `aiploy_env_status` | URL, SHA, Drift/Pin, letzter Fehler |
-| `aiploy_deployment_status` | Status eines Deployments pollen |
+| `aiploy_whoami` | Check identity/rights of the token |
+| `aiploy_project_create` | Create a project (returns deploy key if private) |
+| `aiploy_project_verify` | Check repo readability |
+| `aiploy_project_list` | List projects |
+| `aiploy_env_create` | Create an environment (`dev`/`preview`/`beta`) |
+| `aiploy_env_deploy` | Start a deployment (dev: with `ref`; preview/beta: trigger only) |
+| `aiploy_env_status` | URL, SHA, drift/pin, last error |
+| `aiploy_deployment_status` | Poll a deployment |
 | `aiploy_env_logs` | Logs (`stream`: `build`/`run`, `tail`, optional `service`) |
-| `aiploy_env_rollback` | Auf `previous` oder eine SHA zurückrollen (pinnt in preview/beta) |
-| `aiploy_env_destroy` | Umgebung zerstören (beta: nur operator) |
-| `aiploy_secret_set` | Secrets setzen/löschen (Wert `null` löscht; Werte werden nie ausgelesen) |
+| `aiploy_env_rollback` | Roll back to `previous` or a SHA (pins in preview/beta) |
+| `aiploy_env_destroy` | Destroy an environment (beta: operator only) |
+| `aiploy_secret_set` | Set/delete secrets (value `null` deletes; values are never read back) |
 
-## URL-Schema
+## URL scheme
 
-- dev: `https://<projekt>.dev.<domain>`
-- preview: `https://<projekt>.prev.<domain>`
-- beta: `https://<projekt>.beta.<domain>`
+- dev: `https://<project>.dev.<domain>`
+- preview: `https://<project>.prev.<domain>`
+- beta: `https://<project>.beta.<domain>`
 
-Domain + CA-Datei: `~/.config/aiploy/config.json` (`ca_file` für curl-Checks).
+Domain + CA file: `~/.config/aiploy/config.json` (`ca_file` for curl checks).
 
-## Repo-Vertrag
+## Repo contract
 
 ```yaml
 # aiploy.yaml
@@ -48,72 +48,75 @@ health:
 # optional: beta_tag_pattern: "v*-beta.*"
 ```
 
-- Genau ein Web-Service nimmt HTTP-Verkehr an (`service`); er muss unter
-  `port` antworten. Die Plattform veröffentlicht ihn nur auf Loopback und
-  legt die Route im Reverse Proxy an — keine `ports:` in der Compose-Datei.
-- Verboten (Policy, `policy_violation` mit Begründung): `privileged`,
+- Exactly one web service takes HTTP traffic (`service`); it must answer
+  on `port`. The platform publishes it on loopback only and creates the
+  route in the reverse proxy — no `ports:` in the compose file.
+- Forbidden (policy, `policy_violation` with reason): `privileged`,
   `network_mode`, `cap_add`, `security_opt`, `devices`, `sysctls`,
-  `extra_hosts`, `pid/ipc/uts: host`, `ports`, externe Volumes/Netze,
-  Bind-Mounts außerhalb des Repos, Images von localhost/privaten IPs,
-  Plattform-Labels (`aiploy.*`), `env_file` außerhalb des Repos.
-- Erlaubt: `build:` (mit Dockerfile), `expose`, `depends_on`,
-  `healthcheck`, `environment`, `read_only`, benannte Volumes,
-  `tmpfs`, Labels ohne Plattform-Präfix.
-- Ressourcen: Limits kommen aus `deploy.resources.limits` (gedeckelt:
-  4 GB/4 CPU je Service, 6 GB/4 CPU je Stack, `pids_limit` 256).
-- Secrets nur über `aiploy_secret_set`, Referenz `${NAME}` in Compose.
-  Niemals ins Repo committen. Die Plattform injiziert zusätzlich
+  `extra_hosts`, `pid/ipc/uts: host`, `ports`, external volumes/networks,
+  bind mounts outside the repo, images from localhost/private IPs,
+  platform labels (`aiploy.*`), `env_file` outside the repo.
+- Allowed: `build:` (with Dockerfile), `expose`, `depends_on`,
+  `healthcheck`, `environment`, `read_only`, named volumes,
+  `tmpfs`, labels without the platform prefix.
+- Resources: limits come from `deploy.resources.limits` (capped:
+  4 GB/4 CPU per service, 6 GB/4 CPU per stack, `pids_limit` 256).
+- Secrets only via `aiploy_secret_set`, referenced as `${NAME}` in
+  Compose. Never commit them. The platform also injects
   `AIPLOY_PROJECT`, `AIPLOY_ENV`, `AIPLOY_URL`, `AIPLOY_COMMIT`.
 
-## Ablauf
+## Workflow
 
-1. App bauen, `compose.yaml` + `aiploy.yaml` schreiben, committen, pushen.
-2. `aiploy_project_create` → Deploy-Key (falls privat) read-only im Repo
-   hinterlegen bzw. in `authorized_keys` des Git-Users anhängen.
-3. `aiploy_project_verify` → `ok:true` abwarten.
+1. Build the app, write `compose.yaml` + `aiploy.yaml`, commit, push.
+2. `aiploy_project_create` → register the deploy key (if private) as
+   read-only in the repo, or append it to the git user's `authorized_keys`.
+3. `aiploy_project_verify` → wait for `ok:true`.
 4. `aiploy_env_create`.
 5. Deploy:
-   - dev: `ref` = Branch/Tag/SHA deiner Wahl.
-   - preview: ohne Ref oder `ref` = Default-Branch; der Reconciler deployt
-     den HEAD von `main` (auch automatisch alle ~2 min). Fremder Ref → `409`.
-   - beta: wie preview, Soll-Stand ist der neueste Tag auf `v*-beta.*`
-     (Erstellungsdatum, nicht Semver-Sortierung).
-6. `aiploy_deployment_status` pollen bis `succeeded`/`failed` (alle paar
-   Sekunden). Bei `failed`: `aiploy_env_logs` lesen, Ursache fixen,
-   committen, neu deployen (max. ~3 Versuche, dann berichten).
-7. `aiploy_env_status` → URL. Prüfen:
+   - dev: `ref` = branch/tag/SHA of your choice.
+   - preview: without ref, or `ref` = default branch; the reconciler
+     deploys the HEAD of `main` (also automatically about every 2 min).
+     Foreign ref → `409`.
+   - beta: same as preview, target state is the newest tag matching
+     `v*-beta.*` (by creation date, not semver sorting).
+6. Poll `aiploy_deployment_status` until `succeeded`/`failed` (every few
+   seconds). On `failed`: read `aiploy_env_logs`, fix the cause, commit,
+   redeploy (max. ~3 attempts, then report).
+7. `aiploy_env_status` → URL. Verify:
    `curl -fsS --cacert <ca_file> <url>/healthz`
 
-## Verhalten der Plattform (wichtig für Entscheidungen)
+## Platform behaviour (important for decisions)
 
-- preview/beta: Ein fehlerhafter neuer Stand wird **automatisch** auf den
-  letzten guten Stand zurückgerollt; die Umgebung bleibt `ready`, zeigt aber
-  `last_error`. Nach 3 Fehlversuchen für dieselbe SHA stoppt der Reconciler.
-- Manueller Rollback in preview/beta **pinnt**: Der Reconciler deployt
-  weiter nur, wenn sich der Soll-Stand (main-HEAD bzw. neuester Beta-Tag)
-  ändert. `drift: true` in `aiploy_env_status` heißt: läuft nicht auf Soll.
-- dev wird nie automatisch geändert; ein Fehlerstand bleibt stehen, damit
-  du Logs lesen kannst.
-- beta hat Zustand (Volumes): Backups und Restore sind operator-Sache.
-- Tageslimit: 50 Deployments pro Projekt; Platte ≥92 % → `quota_exceeded`.
+- preview/beta: a broken new state is **automatically** rolled back to
+  the last good state; the environment stays `ready` but shows
+  `last_error`. After 3 failed attempts for the same SHA the reconciler
+  stops.
+- A manual rollback in preview/beta **pins**: the reconciler only
+  deploys again once the target state (main HEAD or newest beta tag)
+  changes. `drift: true` in `aiploy_env_status` means: not running on
+  target state.
+- dev is never changed automatically; a failed state stays put so you
+  can read logs.
+- beta has state (volumes): backups and restore are operator matters.
+- Daily limit: 50 deployments per project; disk ≥92% → `quota_exceeded`.
 
-## Fehlercodes
+## Error codes
 
-| Code | Bedeutung / Aktion |
+| Code | Meaning / action |
 |---|---|
-| `repo_unreadable` | Deploy-Key/URL prüfen, `verify` erneut |
-| `ref_not_found` | Ref existiert im Repo nicht |
-| `invalid_manifest` | `aiploy.yaml` prüfen (service/port/health) |
-| `policy_violation` | `details.violations` lesen, Compose anpassen |
-| `build_failed` | Build-Log lesen (`stream=build`) |
-| `start_failed` | Start-Log lesen (`stream=build` enthält up-Ausgabe) |
-| `health_check_failed` | Health-Pfad/-Zeiten in `aiploy.yaml`, Run-Logs |
-| `ref_not_allowed` | In preview/beta keinen eigenen Ref wählen |
-| `forbidden` | Aktion ist operator vorbehalten (z. B. beta zerstören) |
-| `quota_exceeded` / `rate_limited` | Warten, nicht weiter pollen |
+| `repo_unreadable` | Check deploy key/URL, run `verify` again |
+| `ref_not_found` | Ref does not exist in the repo |
+| `invalid_manifest` | Check `aiploy.yaml` (service/port/health) |
+| `policy_violation` | Read `details.violations`, fix Compose |
+| `build_failed` | Read build log (`stream=build`) |
+| `start_failed` | Read startup output (`stream=build` contains up output) |
+| `health_check_failed` | Health path/timing in `aiploy.yaml`, run logs |
+| `ref_not_allowed` | Do not choose your own ref in preview/beta |
+| `forbidden` | Action is operator-only (e.g. destroy beta) |
+| `quota_exceeded` / `rate_limited` | Wait, do not keep polling |
 
-## Direkt-API (falls MCP fehlt)
+## Direct API (if MCP is missing)
 
-Basis: `https://api.<domain>/v1`, Header `Authorization: Bearer <token>`
-(Token und CA-Datei aus `~/.config/aiploy/config.json`). Endpunkte wie die
-Werkzeuge; Deployment-Antwort ist `202` und wird gepollt.
+Base: `https://api.<domain>/v1`, header `Authorization: Bearer <token>`
+(token and CA file from `~/.config/aiploy/config.json`). Endpoints mirror
+the tools; deployment responses are `202` and are polled.

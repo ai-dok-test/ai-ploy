@@ -23,23 +23,23 @@ func TestTokenLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, ok := st.TokenByFull(full); !ok {
-		t.Fatal("gültiges Token abgelehnt")
+		t.Fatal("valid token rejected")
 	}
 	if _, ok := st.TokenByFull(full + "x"); ok {
-		t.Fatal("manipuliertes Token akzeptiert")
+		t.Fatal("tampered token accepted")
 	}
 	if _, ok := st.TokenByFull("aip_fremd_123"); ok {
-		t.Fatal("fremdes Token akzeptiert")
+		t.Fatal("foreign token accepted")
 	}
 	got, ok := st.TokenByFull(full)
 	if !ok || got.Role != "agent" {
-		t.Fatalf("unerwartetes Token: %+v ok=%v", got, ok)
+		t.Fatalf("unexpected token: %+v ok=%v", got, ok)
 	}
 	if err := st.RevokeToken(tok.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := st.TokenByFull(full); ok {
-		t.Fatal("widerrufenes Token akzeptiert")
+		t.Fatal("revoked token accepted")
 	}
 }
 
@@ -66,14 +66,14 @@ func TestSecretsRoundTrip(t *testing.T) {
 	if len(names) != 1 || names[0] != "DB_PASS" {
 		t.Fatalf("names: %v", names)
 	}
-	// Klartext darf nicht in der DB-Datei stehen? (Prüfung über Map genügt hier;
-	// die Verschlüsselung ist per Konstruktion AES-GCM.)
+	// Plaintext must not appear in the DB file? (checking via the map suffices here;
+	// encryption is AES-GCM by construction.)
 	if err := st.DeleteSecret(env.ID, "DB_PASS"); err != nil {
 		t.Fatal(err)
 	}
 	m, _ = st.SecretsMap(env.ID)
 	if len(m) != 0 {
-		t.Fatalf("nach Löschen noch Secrets: %v", m)
+		t.Fatalf("secrets still present after deletion: %v", m)
 	}
 }
 
@@ -97,20 +97,20 @@ func TestEnvironmentReviveAfterDestroy(t *testing.T) {
 	}
 	env2, err := st.CreateEnvironment("shop", "dev", "lan")
 	if err != nil {
-		t.Fatalf("revive fehlgeschlagen: %v", err)
+		t.Fatalf("revive failed: %v", err)
 	}
 	if env2.ID != env1.ID {
 		t.Fatalf("revive hat neue ID %s statt %s (Secrets gingen verloren)", env2.ID, env1.ID)
 	}
 	if env2.State != "creating" || env2.Port != 0 {
-		t.Fatalf("revive Zustand falsch: %+v", env2)
+		t.Fatalf("revive state wrong: %+v", env2)
 	}
 	m, _ := st.SecretsMap(env2.ID)
 	if m["KEY1"] != "wert" {
-		t.Fatalf("Secret nach Revive verloren: %v", m)
+		t.Fatalf("secret lost after revive: %v", m)
 	}
 	if _, ok := st.EnvironmentByKind("shop", "dev"); !ok {
-		t.Fatal("revivierte Umgebung nicht findbar")
+		t.Fatal("revived environment not found")
 	}
 }
 

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # S1, Caddy-Teil: lokaler Rauchtest ohne Docker und ohne root.
 #
-# Prüft: interne CA, Auslieferung der Root-CA über HTTP und HTTPS, kein Zugriff auf
-# den privaten Schlüssel, HTTPS-Route mit eigener CA, HTTP-Redirect, Zertifikat pro Host,
-# dynamisches Neuladen über die Admin-API.
+# Checks: internal CA, delivery of the root CA via HTTP and HTTPS, no access to
+# the private key, HTTPS route with own CA, HTTP redirect, per-host certificate,
+# dynamic reload via the admin API.
 #
-# Voraussetzungen: curl, openssl, python3, tar. Caddy wird bei Bedarf in ein
-# temporäres Verzeichnis geladen. Es wird nichts am System verändert.
+# Prerequisites: curl, openssl, python3, tar. Caddy is downloaded into a
+# downloaded into a temporary directory. Nothing on the system is changed.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -53,8 +53,8 @@ CADDY_ADMIN="unix//${WORK}/admin.sock"
 CA_DIR="${WORK}/data/caddy/pki/authorities/local"
 mkdir -p "$WORK/emptycap"
 
-# Der Test darf den Trust-Store des Systems nicht verändern (Caddy installiert sonst
-# seine Root-CA, wenn die Konfiguration nicht stimmt). Zustand vorher merken.
+# The test must not modify the system trust store (otherwise Caddy installs
+# its root CA if the configuration is wrong). Remember the state beforehand.
 trust_state() { ls /usr/local/share/ca-certificates/ 2>/dev/null; ls /etc/ssl/certs 2>/dev/null | grep -i caddy || true; }
 TRUST_BEFORE="$(trust_state)"
 
@@ -71,50 +71,50 @@ PIDS+=($!)
 
 render "127.0.0.1:${UP1}"
 "$CADDY" validate --config "$WORK/Caddyfile" --adapter caddyfile >"$WORK/validate.log" 2>&1 \
-  && ok "Caddyfile ist gültig" || { bad "Caddyfile ist gültig"; cat "$WORK/validate.log"; }
+  && ok "Caddyfile is valid" || { bad "Caddyfile is valid"; cat "$WORK/validate.log"; }
 
 "$CADDY" run --config "$WORK/Caddyfile" >"$WORK/caddy.log" 2>&1 &
 PIDS+=($!)
 for _ in $(seq 1 75); do [ -S "$WORK/admin.sock" ] && break; sleep 0.2; done
-[ -S "$WORK/admin.sock" ] && ok "Admin-Socket vorhanden" || { bad "Admin-Socket vorhanden"; cat "$WORK/caddy.log"; exit 1; }
+[ -S "$WORK/admin.sock" ] && ok "admin socket present" || { bad "admin socket present"; cat "$WORK/caddy.log"; exit 1; }
 
 curl -fsS --unix-socket "$WORK/admin.sock" http://localhost/config/ 2>/dev/null | grep -q '"apps"' \
   && ok "Admin-API liefert die Konfiguration" || bad "Admin-API liefert die Konfiguration"
 
-# Root-CA über HTTP
+# Root CA via HTTP
 code=$(curl -s -o "$WORK/root.crt" -w '%{http_code}' --resolve "ca.${DOMAIN}:${HTTP_PORT}:127.0.0.1" "http://ca.${DOMAIN}:${HTTP_PORT}/root.crt")
-[ "$code" = "200" ] && ok "Root-CA über HTTP erreichbar" || bad "Root-CA über HTTP erreichbar (HTTP $code)"
+[ "$code" = "200" ] && ok "root CA reachable via HTTP" || bad "root CA reachable via HTTP (HTTP $code)"
 openssl x509 -in "$WORK/root.crt" -noout -subject >/dev/null 2>&1 \
-  && ok "Root-CA ist ein gültiges Zertifikat" || bad "Root-CA ist ein gültiges Zertifikat"
+  && ok "root CA is a valid certificate" || bad "root CA is a valid certificate"
 subj=$(openssl x509 -in "$WORK/root.crt" -noout -subject 2>/dev/null || true)
-case "$subj" in *"ai-ploy Local Authority"*) ok "Root-CA trägt den Namen der Plattform" ;; *) bad "Root-CA trägt den Namen der Plattform ($subj)" ;; esac
+case "$subj" in *"ai-ploy Local Authority"*) ok "root CA carries the platform name" ;; *) bad "root CA carries the platform name ($subj)" ;; esac
 ct=$(curl -s -o /dev/null -w '%{content_type}' --resolve "ca.${DOMAIN}:${HTTP_PORT}:127.0.0.1" "http://ca.${DOMAIN}:${HTTP_PORT}/root.crt")
 [ "$ct" = "application/x-x509-ca-cert" ] && ok "Content-Type der CA stimmt" || bad "Content-Type der CA stimmt ($ct)"
 code=$(curl -s -o /dev/null -w '%{http_code}' --resolve "ca.${DOMAIN}:${HTTP_PORT}:127.0.0.1" "http://ca.${DOMAIN}:${HTTP_PORT}/root.key")
-[ "$code" = "404" ] && ok "privater Schlüssel ist nicht abrufbar" || bad "privater Schlüssel ist nicht abrufbar (HTTP $code)"
+[ "$code" = "404" ] && ok "private key is not fetchable" || bad "private key is not fetchable (HTTP $code)"
 
 # HTTPS mit und ohne CA. --capath auf ein leeres Verzeichnis stellt sicher, dass nur die
-# angegebene CA-Datei (bzw. gar keine) für die Prüfung verwendet wird, nicht der System-Store.
+# specified CA file (or none at all) is used for verification, not the system store.
 body=$(curl -fsS --cacert "$WORK/root.crt" --capath "$WORK/emptycap" --resolve "${HOST}:${HTTPS_PORT}:127.0.0.1" "https://${HOST}:${HTTPS_PORT}/healthz" 2>/dev/null || true)
-[ "$body" = "ok" ] && ok "Umgebung ist mit der CA über HTTPS erreichbar" || bad "Umgebung ist mit der CA über HTTPS erreichbar ($body)"
+[ "$body" = "ok" ] && ok "environment reachable via HTTPS with the CA" || bad "environment reachable via HTTPS with the CA ($body)"
 if curl -fsS --capath "$WORK/emptycap" --resolve "${HOST}:${HTTPS_PORT}:127.0.0.1" "https://${HOST}:${HTTPS_PORT}/healthz" >/dev/null 2>&1; then
-  bad "ohne CA wird die Verbindung abgelehnt"
+  bad "without CA the connection is rejected"
 else
-  ok "ohne CA wird die Verbindung abgelehnt"
+  ok "without CA the connection is rejected"
 fi
 
 # Redirect
 code=$(curl -s -o /dev/null -w '%{http_code}' --resolve "${HOST}:${HTTP_PORT}:127.0.0.1" "http://${HOST}:${HTTP_PORT}/")
-[ "$code" = "308" ] && ok "HTTP leitet auf HTTPS weiter" || bad "HTTP leitet auf HTTPS weiter (HTTP $code)"
+[ "$code" = "308" ] && ok "HTTP redirects to HTTPS" || bad "HTTP redirects to HTTPS (HTTP $code)"
 
-# CA über HTTPS
+# CA via HTTPS
 code=$(curl -s -o /dev/null -w '%{http_code}' --cacert "$WORK/root.crt" --capath "$WORK/emptycap" --resolve "ca.${DOMAIN}:${HTTPS_PORT}:127.0.0.1" "https://ca.${DOMAIN}:${HTTPS_PORT}/root.crt")
-[ "$code" = "200" ] && ok "Root-CA über HTTPS erreichbar" || bad "Root-CA über HTTPS erreichbar (HTTP $code)"
+[ "$code" = "200" ] && ok "root CA reachable via HTTPS" || bad "root CA reachable via HTTPS (HTTP $code)"
 
 # Zertifikat pro Host
 san=$(openssl s_client -connect "127.0.0.1:${HTTPS_PORT}" -servername "$HOST" </dev/null 2>/dev/null | openssl x509 -noout -ext subjectAltName 2>/dev/null || true)
-case "$san" in *"$HOST"*) ok "Blattzertifikat enthält den Host" ;; *) bad "Blattzertifikat enthält den Host ($san)" ;; esac
-# Kette prüfen: Blatt -> Intermediate -> ausgelieferte Root-CA
+case "$san" in *"$HOST"*) ok "leaf certificate contains the host" ;; *) bad "leaf certificate contains the host ($san)" ;; esac
+# Verify chain: leaf -> intermediate -> issued root CA
 openssl s_client -connect "127.0.0.1:${HTTPS_PORT}" -servername "$HOST" -showcerts </dev/null >"$WORK/chain.pem" 2>/dev/null || true
 python3 - "$WORK/chain.pem" "$WORK/leaf.pem" "$WORK/inter.pem" <<'PY'
 import sys
@@ -131,9 +131,9 @@ open(sys.argv[2], "w").write(blocks[0] if blocks else "")
 open(sys.argv[3], "w").write("".join(blocks[1:]))
 PY
 if openssl verify -CAfile "$WORK/root.crt" -untrusted "$WORK/inter.pem" "$WORK/leaf.pem" >"$WORK/verify.log" 2>&1; then
-  ok "Blattzertifikat stammt aus der ausgelieferten CA"
+  ok "leaf certificate stems from the issued CA"
 else
-  bad "Blattzertifikat stammt aus der ausgelieferten CA"
+  bad "leaf certificate stems from the issued CA"
   sed 's/^/      /' "$WORK/verify.log"
 fi
 
@@ -142,20 +142,20 @@ render "127.0.0.1:${UP2}"
 if curl -fsS --unix-socket "$WORK/admin.sock" -H 'Content-Type: text/caddyfile' -H 'Cache-Control: must-revalidate' \
     --data-binary @"$WORK/Caddyfile" http://localhost/load >/dev/null 2>&1; then
   body=$(curl -fsS --cacert "$WORK/root.crt" --capath "$WORK/emptycap" --resolve "${HOST}:${HTTPS_PORT}:127.0.0.1" "https://${HOST}:${HTTPS_PORT}/" 2>/dev/null || true)
-  [ "$body" = "v2" ] && ok "Route nach dem Neuladen zeigt auf den neuen Upstream" || bad "Route nach dem Neuladen zeigt auf den neuen Upstream ($body)"
+  [ "$body" = "v2" ] && ok "route after reload points to the new upstream" || bad "route after reload points to the new upstream ($body)"
 else
-  bad "Neuladen über die Admin-API"
+  bad "reload via the admin API"
 fi
 
-# Der Trust-Store des Systems muss unverändert sein
+# The system trust store must be unchanged
 if [ "$(trust_state)" = "$TRUST_BEFORE" ]; then
-  ok "Trust-Store des Systems unverändert"
+  ok "system trust store unchanged"
 else
-  bad "Trust-Store des Systems verändert"
+  bad "system trust store changed"
   echo "      Caddy hat eine Root-CA installiert. Entfernen mit:"
   echo "      rm -f /usr/local/share/ca-certificates/Caddy_*.crt /etc/ssl/certs/Caddy_*.pem && update-ca-certificates"
 fi
 
 echo
-echo "S1-Caddy-Rauchtest: ${pass} bestanden, ${fail} fehlgeschlagen"
+echo "S1 Caddy smoke test: ${pass} passed, ${fail} failed"
 [ "$fail" -eq 0 ]

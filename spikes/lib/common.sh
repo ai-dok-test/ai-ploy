@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Gemeinsame Funktionen für die Spikes. Wird per `source` geladen.
+# Shared helpers for the spikes. Loaded via `source`.
 set -euo pipefail
 
 PASS_COUNT="${PASS_COUNT:-0}"
@@ -13,12 +13,12 @@ bad()  { printf 'FAIL  %s\n' "$*"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
 skip() { printf 'SKIP  %s\n' "$*"; SKIP_COUNT=$((SKIP_COUNT + 1)); }
 
 summary() {
-  printf '\n%s: %d bestanden, %d fehlgeschlagen, %d übersprungen\n' "$1" "$PASS_COUNT" "$FAIL_COUNT" "$SKIP_COUNT"
+  printf '\n%s: %d passed, %d failed, %d skipped\n' "$1" "$PASS_COUNT" "$FAIL_COUNT" "$SKIP_COUNT"
   [ "$FAIL_COUNT" -eq 0 ]
 }
 
 require_root() {
-  [ "$(id -u)" -eq 0 ] || { echo "Bitte als root ausführen: sudo bash $0" >&2; exit 2; }
+  [ "$(id -u)" -eq 0 ] || { echo "Please run as root: sudo bash $0" >&2; exit 2; }
 }
 
 install_base_packages() {
@@ -32,7 +32,7 @@ install_base_packages() {
 install_docker() {
   log "Docker installieren"
   if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-    info "bereits vorhanden: $(docker --version), $(docker compose version)"
+    info "already present: $(docker --version), $(docker compose version)"
     return 0
   fi
   local repo_id="" codename=""
@@ -42,7 +42,7 @@ install_docker() {
   case "${ID:-}" in
     debian) repo_id=debian ;;
     ubuntu) repo_id=ubuntu ;;
-    *) echo "Nicht unterstützte Distribution: ${ID:-unbekannt}" >&2; exit 2 ;;
+    *) echo "Unsupported distribution: ${ID:-unknown}" >&2; exit 2 ;;
   esac
   install -m 0755 -d /etc/apt/keyrings
   curl -fsSL "https://download.docker.com/linux/${repo_id}/gpg" -o /etc/apt/keyrings/docker.asc
@@ -61,11 +61,11 @@ EOF
   info "$(docker --version), $(docker compose version)"
 }
 
-# Caddy aus dem offiziellen Cloudsmith-Repository.
+# Caddy from the official Cloudsmith repository.
 install_caddy() {
   log "Caddy installieren"
   if command -v caddy >/dev/null 2>&1; then
-    info "bereits vorhanden: $(caddy version)"
+    info "already present: $(caddy version)"
     return 0
   fi
   local list_file="/etc/apt/sources.list.d/caddy-stable.list"

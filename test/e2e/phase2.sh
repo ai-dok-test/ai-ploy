@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Phase-2-E2E auf dem Hosting-Host (läuft auf .31, API direkt auf 127.0.0.1:8080).
+# Phase-2 E2E on the hosting host (runs on .31, API directly on 127.0.0.1:8080).
 set -uo pipefail
 API=http://127.0.0.1:8080/v1
 AGENT=$(awk '/^agent:/{print $2}' /var/lib/aiploy/bootstrap-tokens.txt)
@@ -46,11 +46,11 @@ echo "== Projekt + preview"
 api POST /projects '{"name":"p7shop","repo_url":"/srv/aiploy-test/p7shop"}' >/dev/null
 api POST /projects/p7shop/verify '{}' >/dev/null
 api POST /projects/p7shop/environments/preview '{}' >/dev/null
-if SHA1=$(wait_ready preview 120); then ok "preview bereit, sha=${SHA1:0:8}"; else bad "preview nicht bereit"; fi
+if SHA1=$(wait_ready preview 120); then ok "preview ready, sha=${SHA1:0:8}"; else bad "preview not ready"; fi
 BODY=$(curl -fsS --cacert "$CA" --resolve p7shop.prev.test-03.lan:443:127.0.0.1 https://p7shop.prev.test-03.lan/healthz 2>/dev/null || true)
 [ "$BODY" = ok ] && ok "preview HTTPS healthz ok" || bad "preview HTTPS healthz ($BODY)"
 
-echo "== Agent darf Ref in preview nicht wählen"
+echo "== Agent must not choose a ref in preview"
 CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$H" -H 'Content-Type: application/json' -d '{"ref":"feature/x"}' "$API/projects/p7shop/environments/preview/deployments")
 [ "$CODE" = 409 ] && ok "fremder Ref abgelehnt (409)" || bad "fremder Ref code=$CODE (erwartet 409)"
 
@@ -62,7 +62,7 @@ DEADLINE=$((SECONDS+180)); SEEN_FAIL=0
 while [ $SECONDS -lt $DEADLINE ]; do
   DEP=$(api GET /projects/p7shop/environments/preview/deployments)
   if printf '%s' "$DEP" | grep -q '"code": "build_failed"\|"code": *"build_failed"\|build_failed'; then SEEN_FAIL=1; fi
-  # alternative Erkennung über python
+  # alternative detection via python
   if python3 -c "
 import json,sys
 d=json.loads(sys.argv[1])
@@ -73,7 +73,7 @@ srcs=[x.get('source') for x in ds]
 ok_rb=any(s=='succeeded' and src=='rollback' for s,src in zip(states,srcs))
 print('RB_OK' if ok_rb else '')
 " "$DEP" | grep -q RB_OK; then
-    # Umgebungsstatus kann dem Deployment-Status kurz hinterherhinken: bereit abwarten.
+    # The environment status can lag the deployment status briefly: wait until ready.
     RB_OK=0; RBDL=$((SECONDS+60))
     while [ $SECONDS -lt $RBDL ]; do
       read -r SST SSHA <<< "$(api GET /projects/p7shop/environments/preview | env_state)"
@@ -97,12 +97,12 @@ while [ $SECONDS -lt $DEADLINE ]; do
   if [ "$SST" = ready ] && [ -n "$SSHA" ] && [ "$SSHA" != "$SHA1" ]; then SHA2=$SSHA; break; fi
   sleep 5
 done
-[ -n "$SHA2" ] && ok "preview auf neuer SHA ${SHA2:0:8}" || bad "preview SHA unverändert"
+[ -n "$SHA2" ] && ok "preview on new SHA ${SHA2:0:8}" || bad "preview SHA unchanged"
 
 echo "== Beta: Tag v1.0.0-beta.1 -> beta-Umgebung"
 git tag v1.0.0-beta.1
 api POST /projects/p7shop/environments/beta '{}' >/dev/null
-if BSHA1=$(wait_ready beta 120); then ok "beta bereit sha=${BSHA1:0:8}"; else bad "beta nicht bereit"; fi
+if BSHA1=$(wait_ready beta 120); then ok "beta ready sha=${BSHA1:0:8}"; else bad "beta not ready"; fi
 BODY=$(curl -fsS --cacert "$CA" --resolve p7shop.beta.test-03.lan:443:127.0.0.1 https://p7shop.beta.test-03.lan/healthz 2>/dev/null || true)
 [ "$BODY" = ok ] && ok "beta HTTPS healthz ok" || bad "beta HTTPS healthz ($BODY)"
 
@@ -114,9 +114,9 @@ while [ $SECONDS -lt $DEADLINE ]; do
   if [ "$SST" = ready ] && [ -n "$SSHA" ] && [ "$SSHA" != "$BSHA1" ]; then BSHA2=$SSHA; break; fi
   sleep 5
 done
-[ -n "$BSHA2" ] && ok "beta auf neuer SHA ${BSHA2:0:8}" || bad "beta SHA unverändert"
+[ -n "$BSHA2" ] && ok "beta on new SHA ${BSHA2:0:8}" || bad "beta SHA unchanged"
 
-echo "== Manueller Rollback in beta (pinnt) und Stabilität über 2 Zyklen"
+echo "== Manual rollback in beta (pins) and stability over 2 cycles"
 api POST /projects/p7shop/environments/beta/rollback '{"to":"previous"}' >/dev/null
 DEADLINE=$((SECONDS+120)); PINNED_SHA=""
 while [ $SECONDS -lt $DEADLINE ]; do
@@ -124,10 +124,10 @@ while [ $SECONDS -lt $DEADLINE ]; do
   if [ "$SST" = ready ] && [ "$SSHA" = "$BSHA1" ]; then PINNED_SHA=$SSHA; break; fi
   sleep 5
 done
-[ -n "$PINNED_SHA" ] && ok "beta nach Rollback auf ${PINNED_SHA:0:8}" || bad "beta Rollback nicht auf vorheriger SHA"
+[ -n "$PINNED_SHA" ] && ok "beta after rollback on ${PINNED_SHA:0:8}" || bad "beta rollback not on previous SHA"
 sleep 25
 read -r SST SSHA <<< "$(api GET /projects/p7shop/environments/beta | env_state)"
-[ "$SSHA" = "$BSHA1" ] && ok "Pin hält über Reconciler-Zyklen" || bad "Pin hält nicht ($SST $SSHA)"
+[ "$SSHA" = "$BSHA1" ] && ok "pin holds over reconciler cycles" || bad "pin does not hold ($SST $SSHA)"
 
 echo "== Neuer Beta-Tag hebt Pin auf"
 printf '<!-- beta3 -->\n' >> index.html; git add -A; git commit -qm "beta3 marker"; git tag v1.2.0-beta.1
@@ -137,8 +137,8 @@ while [ $SECONDS -lt $DEADLINE ]; do
   if [ "$SST" = ready ] && [ "$SSHA" != "$BSHA1" ]; then BSHA3=$SSHA; break; fi
   sleep 5
 done
-[ -n "$BSHA3" ] && ok "Pin aufgehoben, beta auf ${BSHA3:0:8}" || bad "Pin wurde nicht aufgehoben"
+[ -n "$BSHA3" ] && ok "pin released, beta on ${BSHA3:0:8}" || bad "pin was not released"
 
 echo
-echo "Phase2-E2E: $PASS bestanden, $FAIL fehlgeschlagen"
+echo "Phase2 E2E: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

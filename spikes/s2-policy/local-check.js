@@ -1,9 +1,9 @@
-// Lokale Näherung für den Policy-Validator (Spike S2).
+// Local approximation for the policy validator (spike S2).
 //
-// Parst den YAML-Korpus mit Bun, normalisiert die Kurzformen für Volumes und ruft
-// policycheck.py auf. Die echte Auflösung durch `docker compose config` ersetzt dieser
-// Test nicht; sie läuft mit spikes/s2-policy/run.sh auf einer VM mit Docker.
-// Fälle mit `extends` und `include` werden lokal übersprungen.
+// Parses the YAML corpus with Bun, normalizes the short volume forms and calls
+// policycheck.py. This test does not replace real resolution via `docker compose config`;
+// that runs with spikes/s2-policy/run.sh on a VM with Docker.
+// Cases using `extends` and `include` are skipped locally.
 
 import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -64,7 +64,7 @@ const skipSet = new Set(manifest.local_skip);
 
 for (const [name, rule] of Object.entries(manifest.malicious)) {
   if (skipSet.has(name)) {
-    console.log(`SKIP  malicious/${name} (nur mit Compose-Resolver prüfbar)`);
+    console.log(`SKIP  malicious/${name} (only checkable with the compose resolver)`);
     skip++;
     continue;
   }
@@ -89,5 +89,5 @@ for (const name of manifest.benign) {
   }
 }
 
-console.log(`\nS2 lokal: ${pass} bestanden, ${fail} fehlgeschlagen, ${skip} übersprungen`);
+console.log(`\nS2 local: ${pass} passed, ${fail} failed, ${skip} skipped`);
 process.exit(fail === 0 ? 0 : 1);

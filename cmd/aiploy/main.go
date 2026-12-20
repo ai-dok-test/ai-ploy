@@ -50,7 +50,7 @@ func loadConfig() (ClientConfig, error) {
 		}
 	}
 	if cfg.API == "" {
-		return cfg, fmt.Errorf("keine API konfiguriert (AIPLOY_API oder ~/.config/aiploy/config.json)")
+		return cfg, fmt.Errorf("no API configured (AIPLOY_API or ~/.config/aiploy/config.json)")
 	}
 	return cfg, nil
 }
@@ -64,7 +64,7 @@ func newClient(cfg ClientConfig) (*Client, error) {
 		}
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("CA-Datei ungültig: %s", cfg.CAFile)
+			return nil, fmt.Errorf("Invalid CA file: %s", cfg.CAFile)
 		}
 		tr.TLSClientConfig.RootCAs = pool
 	}
@@ -101,7 +101,7 @@ func (c *Client) do(method, path string, body any) (apiResp, error) {
 	return apiResp{Status: resp.StatusCode, Body: data}, nil
 }
 
-// call führt einen Aufruf aus und gibt bei Fehlern eine lesbare Meldung zurück.
+// call performs a request and returns a readable message on errors.
 func (c *Client) call(method, path string, body any) (map[string]any, int, error) {
 	r, err := c.do(method, path, body)
 	if err != nil {
@@ -152,7 +152,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Println(`Verwendung:
+	fmt.Println(`Usage:
   aiploy ping
   aiploy whoami
   aiploy project create <name> <repo-url> [branch]
@@ -167,7 +167,7 @@ func usage() {
   aiploy secret set <projekt> <env> KEY=VALUE [KEY=VALUE...]
   aiploy secret list <projekt> <env>
   aiploy deployment status <id>
-  aiploy mcp            MCP-Server (stdio) für OpenCode`)
+  aiploy mcp            MCP server (stdio) for OpenCode`)
 }
 
 func runCLI(c *Client, args []string) error {
@@ -206,7 +206,7 @@ func runCLI(c *Client, args []string) error {
 		}
 	}
 	usage()
-	return fmt.Errorf("unbekannter Befehl")
+	return fmt.Errorf("unknown command")
 }
 
 func projectCLI(c *Client, args []string) error {
@@ -243,7 +243,7 @@ func projectCLI(c *Client, args []string) error {
 		}
 		return err
 	}
-	return fmt.Errorf("unbekannter project-Befehl")
+	return fmt.Errorf("unknown project command")
 }
 
 func envCLI(c *Client, args []string) error {
@@ -286,14 +286,14 @@ func envCLI(c *Client, args []string) error {
 		if len(args) < 3 {
 			return fmt.Errorf("env logs <projekt> <env> [service] [--build]")
 		}
-		// Deployment-ID über Status der Umgebung ermitteln
+		// Determine deployment ID via environment status
 		m, _, err := c.call("GET", "/v1/projects/"+args[1]+"/environments/"+args[2], nil)
 		if err != nil {
 			return err
 		}
 		depID, _ := nestedString(m, "environment", "current", "deployment_id")
 		if depID == "" {
-			return fmt.Errorf("kein aktuelles Deployment")
+			return fmt.Errorf("no current deployment")
 		}
 		stream := "run"
 		service := ""
@@ -341,7 +341,7 @@ func envCLI(c *Client, args []string) error {
 		}
 		return err
 	}
-	return fmt.Errorf("unbekannter env-Befehl")
+	return fmt.Errorf("unknown env command")
 }
 
 func secretCLI(c *Client, args []string) error {
@@ -357,7 +357,7 @@ func secretCLI(c *Client, args []string) error {
 		for _, kv := range args[3:] {
 			k, v, ok := strings.Cut(kv, "=")
 			if !ok {
-				return fmt.Errorf("erwartet KEY=VALUE, erhalten %q", kv)
+				return fmt.Errorf("expected KEY=VALUE, got %q", kv)
 			}
 			secrets[k] = v
 		}
@@ -376,7 +376,7 @@ func secretCLI(c *Client, args []string) error {
 		}
 		return err
 	}
-	return fmt.Errorf("unbekannter secret-Befehl")
+	return fmt.Errorf("unknown secret command")
 }
 
 func nestedString(m map[string]any, keys ...string) (string, bool) {

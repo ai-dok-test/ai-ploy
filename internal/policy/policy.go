@@ -1,7 +1,7 @@
-// Package policy führt den in Spike S2 getesteten Python-Validator aus.
-// Das Skript ist per go:embed eingebettet; aiployd schreibt es bei Bedarf in ein
-// temporäres Verzeichnis und ruft python3 damit auf. Die Portierung nach Go ist
-// für Phase 3 vorgesehen (siehe docs/plan/phase1-fortschritt.md).
+// Package policy runs the Python validator tested in spike S2.
+// The script is embedded via go:embed; aiployd writes it to a temporary
+// directory when needed and runs python3 with it. Porting to Go is
+// for phase 3 (see docs/plan/phase1-fortschritt.md).
 package policy
 
 import (
@@ -23,8 +23,8 @@ type Violation struct {
 	Value   any    `json:"value"`
 }
 
-// Validate prüft ein aufgelöstes Compose-JSON plus die Rohdatei des Agenten
-// (für env_file/mem_swappiness, die Compose v5 in der Auflösung verwirft).
+// Validate checks a resolved compose JSON plus the agent's raw file
+// (for env_file/mem_swappiness, which Compose v5 drops during resolution).
 func Validate(resolvedJSON, rawCompose, repoRoot string) ([]Violation, error) {
 	dir, err := os.MkdirTemp("", "aiploy-policy-*")
 	if err != nil {

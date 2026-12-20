@@ -1,5 +1,5 @@
-// Package proxy erzeugt die vollständige Caddy-Konfiguration aus dem
-// Ist-Zustand (Umgebungen mit veröffentlichtem Port) und lädt sie über die
+// Package proxy generates the full Caddy configuration from the
+// actual state (environments with a published port) and loads it via the
 // Admin-API (Unix-Socket). Muster wie in spikes/lib/caddyfile.sh.
 package proxy
 
@@ -24,7 +24,7 @@ import (
 type Route struct {
 	Host     string
 	Upstream string // 127.0.0.1:<port>
-	AuthHash string // optional bcrypt-Hash für basic_auth
+	AuthHash string // optional bcrypt hash for basic_auth
 	APIRoute bool
 }
 
@@ -66,9 +66,9 @@ func Render(cfg config.Config, routes []Route) string {
 	return b.String()
 }
 
-// Reload schreibt die Konfigurationsdatei und lädt sie über die Admin-API.
-// Fehler werden zurückgegeben, damit der Aufrufer sie im Deployment vermerkt;
-// die Plattform bleibt auch ohne Reload bedienbar (Caddy läuft mit alter Config).
+// Reload writes the config file and loads it via the admin API.
+// Errors are returned so the caller can record them on the deployment;
+// the platform stays operable even without a reload (Caddy keeps running with the old config).
 func Reload(cfg config.Config, content string) error {
 	if err := os.MkdirAll(filepath.Dir(cfg.CaddyConfigPath), 0o750); err != nil {
 		return err
@@ -77,8 +77,8 @@ func Reload(cfg config.Config, content string) error {
 	if err := os.WriteFile(tmp, []byte(content), 0o640); err != nil {
 		return err
 	}
-	// Caddy läuft als eigener User und muss die Datei beim Start lesen können:
-	// Gruppe caddy setzen (Fallback: group-lesbar für alle).
+	// Caddy runs as its own user and must be able to read the file at startup:
+	// set group caddy (fallback: group-readable for everyone).
 	if grp, err := user.LookupGroup("caddy"); err == nil {
 		if gid, err := strconv.Atoi(grp.Gid); err == nil {
 			_ = os.Chown(tmp, -1, gid)
@@ -127,7 +127,7 @@ func RoutesFromStore(cfg config.Config, st *store.Store) ([]Route, error) {
 			continue
 		}
 		if e.State != "ready" && e.State != "failed" && e.State != "deploying" {
-			// Route trotzdem führen, solange ein Port veröffentlicht ist (dev-Fehlerstand).
+			// keep the route as long as a port is published (dev failed state).
 			if e.Port <= 0 {
 				continue
 			}

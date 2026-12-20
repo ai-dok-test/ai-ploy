@@ -21,10 +21,10 @@ func main() {
 		runBackupState(os.Args[2:])
 		return
 	}
-	configPath := flag.String("config", "/etc/aiploy/config.yaml", "Konfigurationsdatei")
-	domain := flag.String("domain", "", "Domain überschreiben")
-	listen := flag.String("listen", "", "Listen-Adresse überschreiben")
-	stateDir := flag.String("state-dir", "", "State-Verzeichnis überschreiben")
+	configPath := flag.String("config", "/etc/aiploy/config.yaml", "config file")
+	domain := flag.String("domain", "", "override domain")
+	listen := flag.String("listen", "", "override listen address")
+	stateDir := flag.String("state-dir", "", "override state directory")
 	flag.Parse()
 
 	cfg, err := config.Load(*configPath)
@@ -51,7 +51,7 @@ func main() {
 		cfg.StateDir = *stateDir
 	}
 	if cfg.Domain == "" {
-		log.Fatalf("domain fehlt (Flag --domain, Env AIPLOY_DOMAIN oder Config)")
+		log.Fatalf("domain missing (flag --domain, env AIPLOY_DOMAIN or config)")
 	}
 	for _, d := range []string{cfg.StateDir, cfg.WorkDir(), cfg.KeysDir(), cfg.LogsDir()} {
 		if err := os.MkdirAll(d, 0o750); err != nil {
@@ -72,7 +72,7 @@ func main() {
 		if err := os.WriteFile(cfg.BootstrapPath(), []byte(content), 0o600); err != nil {
 			log.Fatalf("bootstrap tokens schreiben: %v", err)
 		}
-		log.Printf("bootstrap tokens geschrieben nach %s", cfg.BootstrapPath())
+		log.Printf("bootstrap tokens written to %s", cfg.BootstrapPath())
 	}
 
 	mgr := deploy.NewManager(cfg, st)
@@ -87,9 +87,9 @@ func main() {
 	// Laufende Deployments als failed markieren (Absturz-Neustart-Verhalten, Phase 1 minimal).
 	srv := api.NewServer(cfg, st, mgr)
 
-	// Caddy-Konfiguration aus dem Ist-Zustand laden (falls Caddy läuft).
+	// Load the Caddy configuration from the actual state (if Caddy is running).
 	if err := proxy.ReloadFromStore(cfg, st); err != nil {
-		log.Printf("warn: caddy reload beim Start fehlgeschlagen: %v", err)
+		log.Printf("warn: caddy reload on startup failed: %v", err)
 	}
 
 	httpSrv := &http.Server{
@@ -98,16 +98,16 @@ func main() {
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 120 * time.Second,
 	}
-	log.Printf("aiployd hört auf %s (domain %s, state %s)", cfg.Listen, cfg.Domain, cfg.StateDir)
+	log.Printf("aiployd listening on %s (domain %s, state %s)", cfg.Listen, cfg.Domain, cfg.StateDir)
 	log.Fatal(httpSrv.ListenAndServe())
 }
 
 // runBackupState: `aiployd backup-state <ziel>` sichert DB, Master-Key,
-// Konfiguration, Deploy-Keys und CA-Dateien in ein Verzeichnis (Phase 4).
-// Das Verzeichnis ist vertraulich zu behandeln (enthält Schlüssel).
+// configuration, deploy keys and CA files into a directory (phase 4).
+// Treat the directory as confidential (it contains keys).
 func runBackupState(args []string) {
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "Aufruf: aiployd backup-state <zielverzeichnis> [--config pfad]")
+		fmt.Fprintln(os.Stderr, "Usage: aiployd backup-state <target-directory> [--config path]")
 		os.Exit(2)
 	}
 	target := args[0]
@@ -131,11 +131,11 @@ func runBackupState(args []string) {
 		}
 	}
 	if err := os.MkdirAll(target, 0o750); err != nil {
-		log.Fatalf("ziel anlegen: %v", err)
+		log.Fatalf("create target: %v", err)
 	}
 	st, err := store.Open(cfg.DBPath(), cfg.MasterKeyPath())
 	if err != nil {
-		log.Fatalf("store öffnen: %v", err)
+		log.Fatalf("open store: %v", err)
 	}
 	defer st.Close()
 	dbDest := filepath.Join(target, "aiploy.db")
@@ -145,15 +145,15 @@ func runBackupState(args []string) {
 	copyFile := func(src, dst string) {
 		data, err := os.ReadFile(src)
 		if err != nil {
-			log.Printf("warn: %s übersprungen (%v)", src, err)
+			log.Printf("warn: skipping %s (%v)", src, err)
 			return
 		}
 		if err := os.WriteFile(dst, data, 0o600); err != nil {
-			log.Fatalf("kopieren %s: %v", dst, err)
+			log.Fatalf("copy %s: %v", dst, err)
 		}
 	}
 	copyFile(cfg.MasterKeyPath(), filepath.Join(target, "master.key"))
-	// Restic-Passphrase gehört zum Backup (ohne sie sind beta-Backups unlesbar).
+	// The restic passphrase belongs to the backup (without it beta backups are unreadable).
 	copyFile(cfg.BackupPassFile, filepath.Join(target, "restic-passphrase"))
 	if data, err := os.ReadFile(configPath); err == nil {
 		_ = os.WriteFile(filepath.Join(target, "config.yaml"), data, 0o640)
@@ -169,7 +169,7 @@ func runBackupState(args []string) {
 		copyFile(p, dst)
 		return nil
 	})
-	// CA-Dateien (Root/Intermediate inkl. Schlüssel) — vertraulich behandeln.
+	// CA files (root/intermediate incl. keys) — treat confidentially.
 	if entries, err := os.ReadDir(cfg.CADir); err == nil {
 		caDir := filepath.Join(target, "ca")
 		_ = os.MkdirAll(caDir, 0o750)

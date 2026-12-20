@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Spike S1: Caddy mit interner CA + Docker Compose ergeben eine erreichbare HTTPS-URL.
 #
-# Auf einer frischen Debian-13-VM als root ausführen:
+# Run on a fresh Debian 13 VM as root:
 #   sudo bash spikes/s1-caddy-compose/run.sh
 #
-# Der Caddy-Teil lässt sich ohne Docker und ohne root lokal prüfen:
+# The Caddy part can be tested locally without Docker and without root:
 #   bash spikes/s1-caddy-compose/local-caddy-smoke.sh
 set -euo pipefail
 
@@ -35,7 +35,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Override, wie die Plattform ihn erzeugen wird (siehe docs/spec/04-deployments.md).
+# Override as the platform generates it (see docs/spec/04-deployments.md).
 render_override() { # $1 = Image-Tag
   mkdir -p "$WORKDIR"
   cat > "$OVERRIDE" <<EOF
@@ -65,7 +65,7 @@ services:
 EOF
 }
 
-deploy() { # $1 = Image-Tag, $2 = build|nobuild; gibt den veröffentlichten Port aus
+deploy() { # $1 = image tag, $2 = build|nobuild; prints the published port
   render_override "$1"
   local up_args=(up -d --remove-orphans)
   if [ "$2" = "build" ]; then up_args+=(--build); else up_args+=(--force-recreate); fi
@@ -97,9 +97,9 @@ load_caddy() { # $1 = Port
     --data-binary @"${CADDY_DIR}/Caddyfile" http://localhost/load
 }
 
-https_get() { # $1 = Pfad; prüft nur gegen die ausgelieferte CA.
-  # Die erste Zertifikatsausstellung kann einen Handshake mit "internal error" beantworten;
-  # deshalb mit kurzen Pausen wiederholen, bis das Blattzertifikat im Cache liegt.
+https_get() { # $1 = path; verifies only against the issued CA.
+  # The first certificate issuance can answer a handshake with "internal error";
+  # therefore retry with short pauses until the leaf certificate is cached.
   local i out=""
   for i in $(seq 1 30); do
     if out="$(curl -fsS --cacert "$CA_DIR/root.crt" --capath "$WORKDIR/emptycap" --resolve "${HOST}:443:127.0.0.1" "https://${HOST}$1" 2>/dev/null)"; then
@@ -132,91 +132,91 @@ CADDY_ADMIN="unix//${ADMIN_SOCK}" CA_DIR="$CA_DIR" BASE_DOMAIN="$DOMAIN" ROUTES=
 systemctl daemon-reload
 systemctl restart caddy
 if wait_for "[ -S '$ADMIN_SOCK' ]" 50 0.2; then
-  ok "Caddy läuft, Admin-Socket vorhanden"
+  ok "Caddy running, admin socket present"
 else
-  bad "Caddy läuft, Admin-Socket vorhanden"
+  bad "Caddy running, admin socket present"
   journalctl -u caddy -n 30 --no-pager || true
   exit 1
 fi
 
-log "Beispiel-Stack auflösen und prüfen"
-# Die Policy prüft nur die Datei des Agenten, vor dem Plattform-Override
+log "Resolve and check the example stack"
+# The policy checks only the agent's file, before the platform override
 # (der Override setzt selbst Ports, Logging und Labels).
 AGENT_COMPOSE=(docker compose -p "aiploy-${PROJECT}-${ENVNAME}" --project-directory "$STACK" -f "$STACK/compose.yaml")
 if "${AGENT_COMPOSE[@]}" config --format json > "$WORKDIR/resolved-agent.json" 2>"$WORKDIR/config.err"; then
-  ok "Compose-Datei des Agenten lässt sich auflösen"
+  ok "agent compose file resolves"
 else
-  bad "Compose-Datei des Agenten lässt sich auflösen"
+  bad "agent compose file resolves"
   cat "$WORKDIR/config.err"
 fi
 if python3 "$ROOT/spikes/s2-policy/policycheck.py" --repo-root "$STACK" "$WORKDIR/resolved-agent.json" > "$WORKDIR/policy.json" 2>&1; then
-  ok "Beispiel-Stack besteht die Policy"
+  ok "example stack passes the policy"
 else
-  bad "Beispiel-Stack besteht die Policy"
+  bad "example stack passes the policy"
   cat "$WORKDIR/policy.json"
 fi
 render_override "spike"
 if "${COMPOSE[@]}" config --format json > "$WORKDIR/resolved.json" 2>"$WORKDIR/config.err"; then
-  ok "Compose-Konfiguration mit Override lässt sich auflösen"
+  ok "compose configuration with override resolves"
 else
-  bad "Compose-Konfiguration mit Override lässt sich auflösen"
+  bad "compose configuration with override resolves"
   cat "$WORKDIR/config.err"
 fi
 
 log "Deployment 1 (mit Build)"
 if port1="$(deploy spike build)"; then
-  ok "Stack gestartet, veröffentlichter Port ${port1}"
+  ok "stack started, published port ${port1}"
 else
-  bad "Stack gestartet"
+  bad "stack started"
   exit 1
 fi
-health_check "$port1" /healthz && ok "Health-Check über den veröffentlichten Port" || bad "Health-Check über den veröffentlichten Port"
-load_caddy "$port1" && ok "Caddy-Konfiguration über die Admin-API geladen" || bad "Caddy-Konfiguration über die Admin-API geladen"
+health_check "$port1" /healthz && ok "health check via the published port" || bad "health check via the published port"
+load_caddy "$port1" && ok "Caddy configuration loaded via the admin API" || bad "Caddy configuration loaded via the admin API"
 body="$(https_get /healthz || true)"
-[ "$body" = "ok" ] && ok "HTTPS-URL liefert die App" || bad "HTTPS-URL liefert die App ($body)"
+[ "$body" = "ok" ] && ok "HTTPS URL serves the app" || bad "HTTPS URL serves the app ($body)"
 if curl -fsS --capath "$WORKDIR/emptycap" --resolve "${HOST}:443:127.0.0.1" "https://${HOST}/healthz" >/dev/null 2>&1; then
-  bad "ohne CA wird die Verbindung abgelehnt"
+  bad "without CA the connection is rejected"
 else
-  ok "ohne CA wird die Verbindung abgelehnt"
+  ok "without CA the connection is rejected"
 fi
 code="$(curl -s -o /dev/null -w '%{http_code}' --resolve "${HOST}:80:127.0.0.1" "http://${HOST}/")"
-[ "$code" = "308" ] && ok "HTTP leitet auf HTTPS weiter" || bad "HTTP leitet auf HTTPS weiter (HTTP $code)"
+[ "$code" = "308" ] && ok "HTTP redirects to HTTPS" || bad "HTTP redirects to HTTPS (HTTP $code)"
 code="$(curl -s -o /dev/null -w '%{http_code}' --resolve "ca.${DOMAIN}:80:127.0.0.1" "http://ca.${DOMAIN}/root.crt")"
-[ "$code" = "200" ] && ok "Root-CA über HTTP erreichbar" || bad "Root-CA über HTTP erreichbar (HTTP $code)"
+[ "$code" = "200" ] && ok "root CA reachable via HTTP" || bad "root CA reachable via HTTP (HTTP $code)"
 info "SHA-256 der Root-CA: $(openssl x509 -in "$CA_DIR/root.crt" -noout -fingerprint -sha256 | sed 's/.*=//')"
 
-log "Container-Vorgaben prüfen"
+log "Checking container settings"
 cid="$("${COMPOSE[@]}" ps -q web 2>/dev/null | head -1)"
 if [ -n "$cid" ]; then
   priv="$(docker inspect -f '{{.HostConfig.Privileged}}' "$cid")"
-  [ "$priv" = "false" ] && ok "Container ist nicht privileged" || bad "Container ist nicht privileged ($priv)"
+  [ "$priv" = "false" ] && ok "container is not privileged" || bad "container is not privileged ($priv)"
   caps="$(docker inspect -f '{{json .HostConfig.CapAdd}}' "$cid")"
-  [ "$caps" = "null" ] && ok "keine zusätzlichen Capabilities" || bad "keine zusätzlichen Capabilities ($caps)"
+  [ "$caps" = "null" ] && ok "no additional capabilities" || bad "no additional capabilities ($caps)"
   sec="$(docker inspect -f '{{json .HostConfig.SecurityOpt}}' "$cid")"
-  case "$sec" in *no-new-privileges*) ok "no-new-privileges gesetzt" ;; *) bad "no-new-privileges gesetzt ($sec)" ;; esac
+  case "$sec" in *no-new-privileges*) ok "no-new-privileges set" ;; *) bad "no-new-privileges set ($sec)" ;; esac
   bind="$(ss -ltnH "sport = :${port1}" 2>/dev/null | awk '{print $4}' | head -1)"
-  case "$bind" in 127.0.0.1:*) ok "Port nur an Loopback gebunden ($bind)" ;; *) bad "Port nur an Loopback gebunden ($bind)" ;; esac
+  case "$bind" in 127.0.0.1:*) ok "port bound to loopback only ($bind)" ;; *) bad "port bound to loopback only ($bind)" ;; esac
 else
-  bad "Container des Web-Service gefunden"
+  bad "web service container found"
 fi
 
 log "Deployment 2 (neuer Port, dynamisches Neuladen)"
 docker tag "aiploy-${PROJECT}-${ENVNAME}-web:spike" "aiploy-${PROJECT}-${ENVNAME}-web:spike2" >/dev/null 2>&1 || true
 if port2="$(deploy spike2 nobuild)"; then
-  ok "Stack neu gestartet, veröffentlichter Port ${port2}"
-  load_caddy "$port2" && ok "Caddy neu geladen" || bad "Caddy neu geladen"
+  ok "stack restarted, published port ${port2}"
+  load_caddy "$port2" && ok "Caddy reloaded" || bad "Caddy reloaded"
   body="$(https_get /healthz || true)"
-  [ "$body" = "ok" ] && ok "HTTPS nach dem Neuladen" || bad "HTTPS nach dem Neuladen ($body)"
+  [ "$body" = "ok" ] && ok "HTTPS after reload" || bad "HTTPS after reload ($body)"
 else
-  bad "Deployment 2"
+  bad "deployment 2"
 fi
 
 log "Rollback auf den vorherigen Stand (ohne Build)"
 if port3="$(deploy spike nobuild)"; then
-  health_check "$port3" /healthz && ok "Rollback ist gesund" || bad "Rollback ist gesund"
-  load_caddy "$port3" && ok "Caddy nach dem Rollback geladen" || bad "Caddy nach dem Rollback geladen"
+  health_check "$port3" /healthz && ok "rollback is healthy" || bad "rollback is healthy"
+  load_caddy "$port3" && ok "Caddy loaded after rollback" || bad "Caddy loaded after rollback"
 else
-  bad "Rollback"
+  bad "rollback"
 fi
 
 summary "S1"

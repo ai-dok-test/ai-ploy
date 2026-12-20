@@ -120,7 +120,7 @@ func TestScopedTokenAndSecrets(t *testing.T) {
 	if code, _ := e.do(t, "GET", "/v1/projects/shop", e.scoped, nil); code != 200 {
 		t.Fatalf("scoped eigen code=%d, erwartet 200", code)
 	}
-	// Umgebung + Secrets
+	// Environment + Secrets
 	if code, _ := e.do(t, "POST", "/v1/projects/shop/environments/dev", e.agent, map[string]any{}); code != 201 {
 		t.Fatalf("env dev code=%d", code)
 	}
@@ -144,7 +144,7 @@ func TestScopedTokenAndSecrets(t *testing.T) {
 	if code != 403 {
 		t.Fatalf("beta secret agent code=%d, erwartet 403", code)
 	}
-	// beta zerstören nur operator
+	// beta: destroy by operator only
 	code, _ = e.do(t, "DELETE", "/v1/projects/shop/environments/beta", e.agent, nil)
 	if code != 403 {
 		t.Fatalf("beta destroy agent code=%d, erwartet 403", code)
@@ -177,7 +177,7 @@ func TestValidRepoURL(t *testing.T) {
 }
 
 func TestPublicExposureForcesToken(t *testing.T) {
-	// Server mit öffentlicher Exposition: access_mode lan muss erzwungen token werden.
+	// Server with public exposure: access_mode lan must be forced to token.
 	dir := t.TempDir()
 	cfg := config.Defaults()
 	cfg.Domain = "test-03.lan"
@@ -205,7 +205,7 @@ func TestPublicExposureForcesToken(t *testing.T) {
 		t.Fatalf("public muss token erzwingen, erhalten %v", access)
 	}
 	if _, hatPw := m["access_password"]; !hatPw {
-		t.Fatal("public-Umgebung ohne erzeugtes Passwort in Antwort")
+		t.Fatal("public-Environment ohne erzeugtes Passwort in Antwort")
 	}
 }
 
@@ -215,7 +215,7 @@ func TestRollbackCrossProjectRejected(t *testing.T) {
 	e.do(t, "POST", "/v1/projects", e.agent, map[string]any{"name": "blog", "repo_url": "/tmp/blog"})
 	e.do(t, "POST", "/v1/projects/shop/environments/dev", e.agent, map[string]any{})
 	e.do(t, "POST", "/v1/projects/blog/environments/dev", e.agent, map[string]any{})
-	// Erfolgreiches Deployment in shop direkt in den Store legen.
+	// Insert a successful deployment for shop directly into the store.
 	foreign := store.Deployment{ID: "dep_fremd1", Project: "shop", Env: "dev", Ref: "main", SHA: "abc1234", Source: "agent", State: "succeeded", FinishedAt: "2026-12-19T00:00:00Z"}
 	if err := e.st.CreateDeployment(foreign); err != nil {
 		t.Fatal(err)
@@ -234,12 +234,12 @@ func TestPreviewDeployPhase2(t *testing.T) {
 	e := setup(t)
 	e.do(t, "POST", "/v1/projects", e.agent, map[string]any{"name": "shop", "repo_url": "/tmp/shop"})
 	e.do(t, "POST", "/v1/projects/shop/environments/preview", e.agent, map[string]any{})
-	// Repo existiert nicht lokal: Soll-Stand nicht ermittelbar -> 424 (kein willkürlicher Ref).
+	// Repo does not exist locally: target state cannot be determined -> 424 (no arbitrary ref).
 	code, m := e.do(t, "POST", "/v1/projects/shop/environments/preview/deployments", e.agent, map[string]any{"ref": "feature/x"})
 	if code != 424 && code != 409 {
 		t.Fatalf("preview deploy ohne Repo code=%d m=%v, erwartet 424 oder 409", code, m)
 	}
-	// dev-Reconcile gibt es nicht
+	// there is no dev reconcile
 	code, _ = e.do(t, "POST", "/v1/projects/shop/environments/preview/reconcile", e.agent, map[string]any{})
 	if code != 200 && code != 424 {
 		t.Fatalf("preview reconcile code=%d, erwartet 200 oder 424", code)

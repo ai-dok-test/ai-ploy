@@ -11,7 +11,7 @@ import (
 	"aiploy/internal/store"
 )
 
-// beta-Volume-Backups mit restic (Phase 4).
+// beta volume backups with restic (phase 4).
 
 type BackupInfo struct {
 	ID        string `json:"id"`
@@ -110,10 +110,10 @@ func (m *Manager) ListBackups(project string) ([]BackupInfo, error) {
 	return out, nil
 }
 
-// CreateBackup sichert alle benannten Volumes der beta-Umgebung.
+// CreateBackup backs up all named volumes of the beta environment.
 func (m *Manager) CreateBackup(project string) ([]BackupInfo, error) {
 	if _, ok := m.st.EnvironmentByKind(project, "beta"); !ok {
-		return nil, fmt.Errorf("beta-Umgebung nicht gefunden")
+		return nil, fmt.Errorf("beta environment not found")
 	}
 	if err := m.ensureResticRepo(); err != nil {
 		return nil, err
@@ -123,7 +123,7 @@ func (m *Manager) CreateBackup(project string) ([]BackupInfo, error) {
 		return nil, err
 	}
 	if len(vols) == 0 {
-		return nil, fmt.Errorf("keine benannten Volumes in beta")
+		return nil, fmt.Errorf("no named volumes in beta")
 	}
 	for _, vol := range vols {
 		tarCmd := exec.Command("docker", "run", "--rm", "-v", vol+":/data:ro", "alpine:3", "tar", "-czf", "-", "-C", "/data", ".")
@@ -151,8 +151,8 @@ func (m *Manager) CreateBackup(project string) ([]BackupInfo, error) {
 	return m.ListBackups(project)
 }
 
-// RestoreBackup stellt ein Volume aus einem Snapshot wieder her und startet
-// danach die beta-Umgebung auf dem Soll-Stand neu.
+// RestoreBackup restores a volume from a snapshot and restarts
+// danach die beta-Environment auf dem target state neu.
 func (m *Manager) RestoreBackup(project, snapshotID string) error {
 	snaps, err := m.listSnapshots(project)
 	if err != nil {
@@ -165,14 +165,14 @@ func (m *Manager) RestoreBackup(project, snapshotID string) error {
 		}
 	}
 	if snap == nil {
-		return fmt.Errorf("snapshot nicht gefunden")
+		return fmt.Errorf("snapshot not found")
 	}
 	vol := ""
 	for _, p := range snap.Paths {
 		vol = strings.TrimSuffix(strings.TrimPrefix(p, "/"), ".tar.gz")
 	}
 	if vol == "" {
-		return fmt.Errorf("volume im Snapshot nicht bestimmbar")
+		return fmt.Errorf("volume cannot be determined from the snapshot")
 	}
 	env, _ := m.st.EnvironmentByKind(project, "beta")
 	proj, _ := m.st.ProjectByName(project)
@@ -185,7 +185,7 @@ func (m *Manager) RestoreBackup(project, snapshotID string) error {
 	}
 	_ = exec.Command("docker", append(args, "stop")...).Run()
 
-	// Snapshot in das Volume entpacken: restic dump -> tar in Container
+	// Unpack the snapshot into the volume: restic dump -> tar into container
 	dump := exec.Command("restic", "dump", snap.ID, "/"+vol+".tar.gz")
 	dump.Env = m.resticEnv()
 	pipe, err := dump.StdoutPipe()
@@ -201,11 +201,11 @@ func (m *Manager) RestoreBackup(project, snapshotID string) error {
 	}
 	if err := untar.Run(); err != nil {
 		_ = dump.Wait()
-		return fmt.Errorf("restore entpacken: %v %s", err, uerr.String())
+		return fmt.Errorf("restore unpack: %v %s", err, uerr.String())
 	}
 	_ = dump.Wait()
 
-	// Umgebung neu deployen (Soll-Stand), Quelle rollback mit gespeicherten Images.
+	// Redeploy the environment (target state), source rollback with stored images.
 	good, hasGood := m.st.LastGoodDeployment(project, "beta")
 	depRef := env.DesiredRef
 	depSHA := env.DesiredSHA

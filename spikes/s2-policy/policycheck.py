@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Policy-Validator (Spike S2).
 
-Liest eine aufgelöste Compose-Konfiguration als JSON (Ausgabe von
-`docker compose config --format json`) und meldet Verstöße gegen die Policy
-aus docs/spec/04-deployments.md.
+Reads a resolved compose configuration as JSON (output of
+`docker compose config --format json`) and reports violations of the policy
+in docs/spec/04-deployments.md.
 
-Aufruf:   policycheck.py [--repo-root DIR] [DATEI.json | -]
-Ausgabe:  {"violations": [{"service": ..., "rule": ..., "value": ...}, ...]}
-Exit-Code: 0 = keine Verstöße, 1 = Verstöße, 2 = Lesefehler
+Usage:    policycheck.py [--repo-root DIR] [FILE.json | -]
+Output:   {"violations": [{"service": ..., "rule": ..., "value": ...}, ...]}
+Exit code: 0 = no violations, 1 = violations, 2 = read error
 
-Regel-IDs sind stabil und werden im Testkorpus (test/compose-corpus/manifest.json)
-referenziert. Der Validator ist bewusst klein und ohne Abhängigkeiten; die
-Produktversion in Go übernimmt dieselben Regeln.
+Rule IDs are stable and referenced by the test corpus (test/compose-corpus/manifest.json).
+The validator is deliberately small and dependency-free; the product
+version in Go applies the same rules.
 """
 import argparse
 import ipaddress
@@ -87,7 +87,7 @@ def as_list(value):
 
 
 def as_pairs(value):
-    """Labels und Umgebungsvariablen können als Objekt oder als Liste von "k=v" vorliegen."""
+    """Labels and environment variables may be an object or a list of "k=v" entries."""
     if isinstance(value, dict):
         return list(value.items())
     pairs = []
@@ -99,7 +99,7 @@ def as_pairs(value):
 
 
 def within_repo(path, root):
-    """Pfad liegt im Repository-Verzeichnis, auch nach Auflösung von Symlinks."""
+    """Path lies inside the repository directory, also after symlink resolution."""
     if path is None:
         return False
     if root is None:
@@ -157,7 +157,7 @@ def validate(cfg, repo_root=None):
             add(name, "invalid_service")
             continue
 
-        # Pauschal verbotene Schlüssel
+        # Flatly forbidden keys
         if service.get("privileged"):
             add(name, "privileged", True)
         for key in (
@@ -219,7 +219,7 @@ def validate(cfg, repo_root=None):
             if isinstance(source, str) and source not in top_secrets and not within_repo(source, repo_root):
                 add(name, "secret_outside_repo", source)
 
-        # Volumes (nach dem Auflösen immer in langer Syntax)
+        # Volumes (after resolution always in long syntax)
         for volume in service.get("volumes") or []:
             if not isinstance(volume, dict):
                 add(name, "invalid_volume", volume)
@@ -303,12 +303,12 @@ def validate(cfg, repo_root=None):
 
 
 def scan_raw_file(path, repo_root, violations, seen=None, depth=0):
-    """Roh-YAML-Scan für Schlüssel, die `docker compose config` verwirft.
+    """Raw-YAML scan for keys that `docker compose config` drops.
 
-    Compose v5 lässt u. a. `env_file` und `mem_swappiness` aus der aufgelösten
-    Konfiguration fallen; `env_file` wird zur Laufzeit aber gelesen. Deshalb
-    werden diese Schlüssel zusätzlich in den Rohdateien geprüft, inklusive
-    per include/extends eingebundener Dateien.
+    Compose v5 drops, among others, `env_file` and `mem_swappiness` from the
+    resolved configuration; `env_file` is still read at runtime, though.
+    These keys are therefore also checked in the raw files, including
+    files pulled in via include/extends.
     """
     if seen is None:
         seen = set()
@@ -319,13 +319,13 @@ def scan_raw_file(path, repo_root, violations, seen=None, depth=0):
         return
     seen.add(real)
     try:
-        import yaml  # python3-yaml, auf der Ziel-VM installiert
+        import yaml  # python3-yaml, installed on the target machine
     except ImportError:
-        violations.append({"service": "-", "rule": "raw_scan_unavailable", "value": "python3-yaml fehlt"})
+        violations.append({"service": "-", "rule": "raw_scan_unavailable", "value": "python3-yaml is missing"})
         return
     try:
         doc = yaml.safe_load(open(path, encoding="utf-8")) or {}
-    except Exception as exc:  # defektes YAML behandelt der Resolver; hier nur sammeln, was geht
+    except Exception as exc:  # defective YAML is the resolver's concern; here we only collect what we can
         violations.append({"service": "-", "rule": "invalid_raw_yaml", "value": str(exc)[:120]})
         return
     if not isinstance(doc, dict):
@@ -350,10 +350,10 @@ def scan_raw_file(path, repo_root, violations, seen=None, depth=0):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Policy-Validator für aufgelöste Compose-Konfigurationen")
-    parser.add_argument("path", nargs="?", default="-", help="JSON-Datei oder - für stdin")
-    parser.add_argument("--repo-root", default=None, help="Wurzelverzeichnis des Repositorys für Pfadprüfungen")
-    parser.add_argument("--raw-compose", action="append", default=[], help="Rohdatei der Compose-Konfiguration (zusätzlich zum Resolved-JSON)")
+    parser = argparse.ArgumentParser(description="Policy validator for resolved compose configurations")
+    parser.add_argument("path", nargs="?", default="-", help="JSON file or - for stdin")
+    parser.add_argument("--repo-root", default=None, help="Repository root directory for path checks")
+    parser.add_argument("--raw-compose", action="append", default=[], help="Raw compose file (in addition to the resolved JSON)")
     args = parser.parse_args(argv)
     try:
         raw = sys.stdin.read() if args.path == "-" else open(args.path, encoding="utf-8").read()

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Baut ein Release-Verzeichnis mit Binaries (amd64/arm64), Prüfsummen und Installern.
+# Builds a release directory with binaries (amd64/arm64), checksums and installers.
 #
-# Aufruf: scripts/build-release.sh [version]
-# Ergebnis: dist-release/ mit
+# Usage: scripts/build-release.sh [version]
+# Result: dist-release/ with
 #   aiployd-amd64, aiployd-arm64, aiploy-amd64, aiploy-arm64 (jeweils + .sha256)
 #   install-host.sh, install-agent.sh, firewall.sh, aiploy-firewall.service/.timer
 set -euo pipefail
@@ -17,7 +17,7 @@ if command -v go >/dev/null 2>&1; then
 elif [ -x /tmp/opencode/go/bin/go ]; then
   GO=/tmp/opencode/go/bin/go
 else
-  echo "go nicht gefunden (PATH oder /tmp/opencode/go/bin/go)" >&2
+  echo "go not found (PATH or /tmp/opencode/go/bin/go)" >&2
   exit 2
 fi
 
@@ -39,5 +39,5 @@ for f in aiployd-amd64 aiployd-arm64 aiploy-amd64 aiploy-arm64; do
   (cd "$OUT" && sha256sum "$f" > "$f.sha256")
 done
 echo
-echo "Release $VERSION gebaut nach $OUT:"
+echo "Release $VERSION built to $OUT:"
 ls -la "$OUT"

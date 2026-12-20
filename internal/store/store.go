@@ -157,7 +157,7 @@ func HashToken(full string) string {
 	return hex.EncodeToString(h[:])
 }
 
-// NewToken erzeugt ein neues Token und gibt das Klartext-Token einmalig zurück.
+// NewToken creates a new token and returns the plaintext token exactly once.
 func (s *Store) NewToken(name, role, scopeProject string) (string, Token, error) {
 	id := RandID("tok_")
 	secret := make([]byte, 24)
@@ -165,7 +165,7 @@ func (s *Store) NewToken(name, role, scopeProject string) (string, Token, error)
 		return "", Token{}, err
 	}
 	full := "aip_" + id + "_" + hex.EncodeToString(secret)
-	// id enthält bereits Prefix; Tokenformat aip_<id>_<secret>:
+	// id already contains the prefix; token format aip_<id>_<secret>:
 	full = "aip_" + strings.TrimPrefix(id, "tok_") + "_" + hex.EncodeToString(secret)
 	tokID := "tok_" + strings.TrimPrefix(id, "tok_")
 	_, err := s.db.Exec(`INSERT INTO tokens(id,name,hash,role,scope_project,created_at) VALUES(?,?,?,?,?,?)`,
@@ -302,8 +302,8 @@ func (s *Store) CreateEnvironment(project, kind, accessMode string) (Environment
 	if accessMode == "" {
 		accessMode = "lan"
 	}
-	// Zerstörte Umgebung mit gleicher ID reaktivieren (Secrets und Historie bleiben zugeordnet);
-	// die UNIQUE(project,kind)-Constraint gilt über alle Zeilen.
+	// Revive a destroyed environment with the same ID (secrets and history stay associated);
+	// the UNIQUE(project,kind) constraint applies across all rows.
 	var existingID string
 	err := s.db.QueryRow(`SELECT id FROM environments WHERE project=? AND kind=?`, project, kind).Scan(&existingID)
 	if err == nil && existingID != "" {
@@ -427,7 +427,7 @@ func (s *Store) decrypt(data []byte) (string, error) {
 	}
 	ns := gcm.NonceSize()
 	if len(data) < ns {
-		return "", fmt.Errorf("ciphertext zu kurz")
+		return "", fmt.Errorf("ciphertext too short")
 	}
 	out, err := gcm.Open(nil, data[:ns], data[ns:], nil)
 	return string(out), err
@@ -501,7 +501,7 @@ func (s *Store) DeleteAuditOlder(cutoff string) error {
 	return err
 }
 
-// BackupTo schreibt ein konsistentes SQLite-Backup nach dest (VACUUM INTO).
+// BackupTo writes a consistent SQLite backup to dest (VACUUM INTO).
 func (s *Store) BackupTo(dest string) error {
 	_, err := s.db.Exec(`VACUUM INTO '` + strings.ReplaceAll(dest, "'", "''") + `'`)
 	return err

@@ -38,8 +38,8 @@ func Defaults() Config {
 	}
 }
 
-// Load liest eine einfache YAML-Datei (Schlüssel: Wert) und wendet
-// Umgebungsvariablen AIPLOY_* als Überschreibungen an.
+// Load reads a simple YAML file (key: value) and applies
+// AIPLOY_* environment variables as overrides.
 func Load(path string) (Config, error) {
 	cfg := Defaults()
 	if path != "" {
@@ -95,7 +95,7 @@ func Load(path string) (Config, error) {
 		cfg.StateDir = v
 	}
 	if cfg.Domain == "" {
-		return cfg, fmt.Errorf("domain ist nicht gesetzt (Config oder AIPLOY_DOMAIN)")
+		return cfg, fmt.Errorf("domain is not set (config or AIPLOY_DOMAIN)")
 	}
 	return cfg, nil
 }

@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# ai-ploy Agenten-Maschinen-Installer (Phase 1).
+# ai-ploy agent-machine installer (phase 1).
 #
-# Auf einer frischen Debian-/Ubuntu-Maschine als normaler Benutzer (mit sudo):
+# On a fresh Debian/Ubuntu machine as a regular user (with sudo):
 #   curl -fsSL <release-url>/install-agent.sh | bash -s -- \
 #     --api https://api.example.com --ca-fingerprint sha256:<hex> --token-file /pfad/agent-token
 #
-# Optionen:
-#   --api URL              API-Basis-URL, z. B. https://api.test-03.lan
-#   --token TOKEN          Agent-Token (lieber --token-file oder $AIPLOY_TOKEN)
-#   --token-file PFAD      Datei mit dem Token (eine Zeile)
-#   --ca-fingerprint FP    SHA-256-Fingerabdruck der Root-CA (Pflicht, außer --insecure-ca)
-#   --binary PFAD          aiploy-Client lokal kopieren statt Release-Download
-#   --release URL          Basis-URL des Releases (Standard: $AIPLOY_RELEASE_URL)
-#   --preset NAME          OMOS-Preset (Standard: openai)
-#   --skip-opencode        OpenCode-Installation überspringen
-#   --skip-omos            OMOS-Installation überspringen
-#   --insecure-ca          Fingerabdruck-Prüfung überspringen (nur Tests)
+# Options:
+#   --api URL              API base URL, e.g. https://api.test-03.lan
+#   --token TOKEN          agent token (prefer --token-file or $AIPLOY_TOKEN)
+#   --token-file PATH      file containing the token (one line)
+#   --ca-fingerprint FP    SHA-256 fingerprint of the root CA (required, unless --insecure-ca)
+#   --binary PATH          copy the aiploy client locally instead of downloading the release
+#   --release URL          base URL of the release (default: $AIPLOY_RELEASE_URL)
+#   --preset NAME          OMOS preset (default: openai)
+#   --skip-opencode        skip the OpenCode installation
+#   --skip-omos            skip the OMOS installation
+#   --insecure-ca          skip the fingerprint check (tests only)
 set -euo pipefail
 
 API="" TOKEN="${AIPLOY_TOKEN:-}" CA_FP="" BINARY="${AIPLOY_BINARY:-}" RELEASE_URL="${AIPLOY_RELEASE_URL:-}"
@@ -36,10 +36,10 @@ while [ $# -gt 0 ]; do
     *) echo "Unbekannte Option: $1" >&2; exit 2 ;;
   esac
 done
-[ -n "$API" ] || { echo "--api ist Pflicht" >&2; exit 2; }
-[ -n "$TOKEN" ] || { echo "--token-file oder AIPLOY_TOKEN ist Pflicht" >&2; exit 2; }
+[ -n "$API" ] || { echo "--api is required" >&2; exit 2; }
+[ -n "$TOKEN" ] || { echo "--token-file or AIPLOY_TOKEN is required" >&2; exit 2; }
 if [ -z "$CA_FP" ] && [ "$INSECURE_CA" != 1 ]; then
-  echo "--ca-fingerprint ist Pflicht (oder --insecure-ca nur für Tests)" >&2; exit 2
+  echo "--ca-fingerprint is required (or --insecure-ca for tests only)" >&2; exit 2
 fi
 
 log()  { printf '\n== %s\n' "$*"; }
@@ -49,7 +49,7 @@ SUDO=""
 [ "$(id -u)" -ne 0 ] && SUDO="sudo"
 
 # --- Grundpakete ---
-log "Grundpakete"
+log "Base packages"
 $SUDO apt-get update -qq
 $SUDO apt-get install -y -qq ca-certificates curl git jq openssl unzip >/dev/null
 
@@ -57,25 +57,25 @@ $SUDO apt-get install -y -qq ca-certificates curl git jq openssl unzip >/dev/nul
 if [ "$SKIP_OPENCODE" != 1 ]; then
   log "OpenCode"
   if command -v opencode >/dev/null 2>&1; then
-    info "bereits vorhanden: $(opencode --version 2>/dev/null | head -1)"
+    info "already present: $(opencode --version 2>/dev/null | head -1)"
   else
     curl -fsSL https://opencode.ai/install | bash >/dev/null 2>&1 || curl -fsSL https://opencode.ai/install | bash
     export PATH="$HOME/.opencode/bin:$PATH"
   fi
-  command -v opencode >/dev/null || die "opencode nach der Installation nicht im PATH (ggf. neue Shell öffnen)"
+  command -v opencode >/dev/null || die "opencode is not on PATH after installation (open a new shell if needed)"
   info "$(opencode --version 2>/dev/null | head -1)"
 fi
 
-# --- Bun (nur wenn nötig) + OMOS ---
+# --- Bun (only if needed) + OMOS ---
 if [ "$SKIP_OMOS" != 1 ]; then
   log "OMOS (oh-my-opencode-slim)"
   if ! command -v bunx >/dev/null 2>&1 && ! command -v npx >/dev/null 2>&1; then
-    info "installiere Bun"
+    info "installing Bun"
     curl -fsSL https://bun.sh/install | bash >/dev/null 2>&1 || true
     export PATH="$HOME/.bun/bin:$PATH"
   fi
   if [ -f "$HOME/.config/opencode/oh-my-opencode-slim.json" ]; then
-    info "vorhandene OMOS-Konfiguration bleibt unverändert"
+    info "existing OMOS configuration is kept unchanged"
   else
     if command -v bunx >/dev/null 2>&1; then
       bunx oh-my-opencode-slim@latest install --no-tui --preset="$PRESET"
@@ -84,7 +84,7 @@ if [ "$SKIP_OMOS" != 1 ]; then
     fi
   fi
 else
-  info "OMOS übersprungen (--skip-omos)"
+  info "OMOS skipped (--skip-omos)"
 fi
 
 # --- aiploy-Client ---
@@ -95,16 +95,16 @@ if [ -n "$BINARY" ]; then
 elif [ -n "$RELEASE_URL" ]; then
   ARCH=$(dpkg --print-architecture)
   curl -fsSL "$RELEASE_URL/aiploy-$ARCH" -o "/tmp/aiploy-$ARCH"
-  curl -fsSL "$RELEASE_URL/aiploy-$ARCH.sha256" -o "/tmp/aiploy-$ARCH.sha256" || die "Prüfsumme fehlt (aiploy-$ARCH.sha256) — Installation abgebrochen"
-  (cd /tmp && sha256sum -c "aiploy-$ARCH.sha256") || die "Prüfsumme stimmt nicht — Installation abgebrochen"
+  curl -fsSL "$RELEASE_URL/aiploy-$ARCH.sha256" -o "/tmp/aiploy-$ARCH.sha256" || die "checksum missing (aiploy-$ARCH.sha256) — installation aborted"
+  (cd /tmp && sha256sum -c "aiploy-$ARCH.sha256") || die "checksum mismatch — installation aborted"
   install -m 0755 "/tmp/aiploy-$ARCH" "$BIN_DIR/aiploy"; rm -f "/tmp/aiploy-$ARCH"
 else
-  die "--binary oder --release ist nötig"
+  die "--binary or --release is required"
 fi
 info "$("$BIN_DIR/aiploy" ping 2>/dev/null || echo installiert)"
 
-# --- CA holen und gegen Fingerabdruck prüfen (vor dem ersten Token-Versatz) ---
-log "CA-Vertrauen"
+# --- Fetch the CA and verify its fingerprint (before sending any token) ---
+log "CA trust"
 API_HOST=$(printf '%s' "$API" | sed -E 's#^https?://([^/:]+).*#\1#')
 CA_HOST=$(printf '%s' "$API_HOST" | sed -E 's/^api\./ca./')
 CA_URL="http://${CA_HOST}/root.crt"
@@ -114,32 +114,32 @@ if curl -fsSL --max-time 15 "$CA_URL" -o "$CFG_DIR/ca.crt" 2>/dev/null; then
   if [ "$INSECURE_CA" != 1 ]; then
     GOT=$(openssl x509 -in "$CFG_DIR/ca.crt" -noout -fingerprint -sha256 | sed 's/.*=//;s/://g' | tr '[:upper:]' '[:lower:]')
     WANT=$(printf '%s' "$CA_FP" | sed -E 's/^sha256://;s/://g' | tr '[:upper:]' '[:lower:]')
-    [ "$GOT" = "$WANT" ] || die "CA-Fingerabdruck stimmt nicht (erhalten $GOT, erwartet $WANT) — Verbindung könnte manipuliert sein"
-    info "Fingerabdruck OK"
+    [ "$GOT" = "$WANT" ] || die "CA fingerprint mismatch (got $GOT, expected $WANT) — the connection may be tampered with"
+    info "fingerprint OK"
   else
-    info "Fingerabdruck-Prüfung übersprungen (--insecure-ca)"
+    info "fingerprint check skipped (--insecure-ca)"
   fi
   $SUDO install -m 0644 "$CFG_DIR/ca.crt" /usr/local/share/ca-certificates/aiploy.crt
   $SUDO update-ca-certificates >/dev/null 2>&1 || true
 else
-  die "Root-CA konnte nicht von $CA_URL geladen werden"
+  die "could not download the root CA from $CA_URL"
 fi
 
-# --- Konfiguration schreiben (Token nie in Prozessliste) ---
-log "Konfiguration"
+# --- Write configuration (token never in the process list) ---
+log "Configuration"
 printf '{\n  "api": "%s",\n  "token": "%s",\n  "ca_file": "%s/.config/aiploy/ca.crt"\n}\n' "$API" "$TOKEN" "$HOME" > "$CFG_DIR/config.json"
 chmod 600 "$CFG_DIR/config.json"
 
-# --- MCP in OpenCode registrieren ---
+# --- Register MCP in OpenCode ---
 if [ "$SKIP_OPENCODE" != 1 ] && command -v opencode >/dev/null 2>&1; then
-  log "MCP registrieren"
+  log "Registering MCP"
   export PATH="$BIN_DIR:$PATH"
   opencode mcp add --global aiploy -- "$BIN_DIR/aiploy" mcp 2>/dev/null \
-    || info "MCP-Eintrag konnte nicht automatisch gesetzt werden (manuell: opencode mcp add --global aiploy -- aiploy mcp)"
+    || info "could not register the MCP entry automatically (manually: opencode mcp add --global aiploy -- aiploy mcp)"
 fi
 
 # --- Agenten-Kontext: AGENTS.md-Block + aiploy-Skill ---
-log "Agenten-Kontext (AGENTS.md + Skill)"
+log "Agent context (AGENTS.md + skill)"
 AGENT_SNIPPET=""
 AGENT_SKILL=""
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
@@ -173,19 +173,19 @@ else:
 import os
 os.makedirs(os.path.dirname(path), exist_ok=True)
 open(path, "w", encoding="utf-8").write(text)
-print("AGENTS.md aktualisiert (aiploy-Block)")
+print("AGENTS.md updated (aiploy block)")
 PY
 else
-  info "Kein AGENTS-Snippet gefunden — AGENTS.md unverändert (MCP-Tools funktionieren trotzdem)"
+  info "no AGENTS snippet found — AGENTS.md unchanged (MCP tools still work)"
 fi
 if [ -n "$AGENT_SKILL" ]; then
   mkdir -p "$HOME/.config/opencode/skills/aiploy"
   install -m 0644 "$AGENT_SKILL" "$HOME/.config/opencode/skills/aiploy/SKILL.md"
-  info "Skill aiploy installiert"
+  info "skill aiploy installed"
 else
-  info "Kein Skill gefunden — übersprungen"
+  info "no skill found — skipped"
 fi
-# OMOS-nativ: Append-Datei für den Orchestrator (wird an dessen Prompt angehängt).
+# OMOS-native: append file for the orchestrator (appended to its prompt).
 ORCH_APPEND=""
 if [ -f "$SCRIPT_DIR/orchestrator-append.md" ]; then
   ORCH_APPEND="$SCRIPT_DIR/orchestrator-append.md"
@@ -195,18 +195,18 @@ fi
 if [ -n "$ORCH_APPEND" ]; then
   mkdir -p "$HOME/.config/opencode/oh-my-opencode-slim"
   install -m 0644 "$ORCH_APPEND" "$HOME/.config/opencode/oh-my-opencode-slim/orchestrator_append.md"
-  info "OMOS Orchestrator-Append installiert (orchestrator_append.md)"
+  info "OMOS orchestrator append installed (orchestrator_append.md)"
 else
-  info "Keine orchestrator-append.md gefunden — übersprungen"
+  info "no orchestrator-append.md found — skipped"
 fi
 
-# --- Prüfung ---
-log "Prüfung"
+# --- Verification ---
+log "Verification"
 export PATH="$BIN_DIR:$PATH"
-"$BIN_DIR/aiploy" ping || die "aiploy ping fehlgeschlagen"
-"$BIN_DIR/aiploy" whoami || die "aiploy whoami fehlgeschlagen (Token prüfen)"
+"$BIN_DIR/aiploy" ping || die "aiploy ping failed"
+"$BIN_DIR/aiploy" whoami || die "aiploy whoami failed (check the token)"
 
 echo
-echo "Fertig. Nächste Schritte:"
-echo "  1. Provider-Schlüssel setzen (z. B. export ANTHROPIC_API_KEY=...) oder 'opencode auth login'"
-echo "  2. OpenCode starten; der Agent kann jetzt aiploy_*-Werkzeuge nutzen."
+echo "Done. Next steps:"
+echo "  1. Set a provider key (e.g. export ANTHROPIC_API_KEY=...) or run 'opencode auth login'"
+echo "  2. Start OpenCode; the agent can now use the aiploy_* tools."

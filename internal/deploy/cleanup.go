@@ -11,14 +11,14 @@ import (
 	"aiploy/internal/proxy"
 )
 
-// Phase 3/4: Aufräumen (TTL), Backup-Loop und beta-Volume-Backups mit restic.
+// Phases 3/4: cleanup (TTL), backup loop and beta volume backups with restic.
 
-// DestroyEnvironment stoppt eine Umgebung (Volumes bleiben erhalten) und
+// DestroyEnvironment stops an environment (volumes are kept) and
 // entfernt ihre Route.
 func (m *Manager) DestroyEnvironment(project, kind string) error {
 	env, ok := m.st.EnvironmentByKind(project, kind)
 	if !ok {
-		return fmt.Errorf("umgebung nicht gefunden")
+		return fmt.Errorf("environment not found")
 	}
 	proj, _ := m.st.ProjectByName(project)
 	overridePath := filepath.Join(m.cfg.WorkDir(), project, kind, "override.generated.yaml")
@@ -42,7 +42,7 @@ func parseTime(s string) (time.Time, error) {
 	return time.Parse(time.RFC3339, s)
 }
 
-// CleanupOnce: TTL für dev (7 Tage Inaktivität) und preview (14 Tage),
+// CleanupOnce: TTL for dev (7 days of inactivity) and preview (14 days),
 // Log-Retention (30 Tage), Audit-Retention (180 Tage), Docker-Prune.
 func (m *Manager) CleanupOnce() {
 	envs, err := m.st.ListEnvironments()
@@ -59,20 +59,20 @@ func (m *Manager) CleanupOnce() {
 		case "preview":
 			ttl = 14 * 24 * time.Hour
 		default:
-			continue // beta wird nie automatisch zerstört
+			continue // beta is never destroyed automatically
 		}
 		last, err := parseTime(e.LastActivityAt)
 		if err != nil {
 			continue
 		}
 		if now.Sub(last) > ttl {
-			log.Printf("cleanup: zerstöre %s/%s (inaktiv seit %s)", e.Project, e.Kind, e.LastActivityAt)
+			log.Printf("cleanup: destroying %s/%s (inactive since %s)", e.Project, e.Kind, e.LastActivityAt)
 			if err := m.DestroyEnvironment(e.Project, e.Kind); err != nil {
 				log.Printf("cleanup destroy %s/%s: %v", e.Project, e.Kind, err)
 			}
 		}
 	}
-	// Build-Logs älter als 30 Tage entfernen.
+	// Remove build logs older than 30 days.
 	cutoff := now.Add(-30 * 24 * time.Hour)
 	if entries, err := os.ReadDir(m.cfg.LogsDir()); err == nil {
 		for _, en := range entries {
@@ -83,7 +83,7 @@ func (m *Manager) CleanupOnce() {
 		}
 	}
 	_ = m.st.DeleteAuditOlder(now.Add(-180 * 24 * time.Hour).Format(time.RFC3339))
-	// Docker aufräumen (nur unbenutzte Artefakte älter als 7 Tage).
+	// Prune Docker (only unused artifacts older than 7 days).
 	for _, args := range [][]string{
 		{"image", "prune", "-f", "--filter", "until=168h"},
 		{"builder", "prune", "-f", "--filter", "until=168h"},
@@ -102,7 +102,7 @@ func (m *Manager) StartLoops() {
 		}
 	}()
 	go func() {
-		// Täglich beta-Backups — erster Lauf erst nach 24 h (kein Spam bei jedem Neustart).
+		// Daily beta backups — first run only after 24 h (no spam on every restart).
 		for {
 			time.Sleep(24 * time.Hour)
 			m.BackupAllBeta()

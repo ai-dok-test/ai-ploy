@@ -1,5 +1,5 @@
-// Package deploy führt Deployments aus: Git-Fetch, Policy-Prüfung,
-// Override-Erzeugung, Build, Start, Health-Check und Caddy-Reload.
+// Package deploy executes deployments: git fetch, policy check,
+// override generation, build, start, health check and Caddy reload.
 package deploy
 
 import (
@@ -87,12 +87,12 @@ var ReservedNames = map[string]bool{
 	"preview": true, "production": true, "root": true, "localhost": true,
 }
 
-// EnsureDeployKey erzeugt (falls nötig) einen Deploy-Key je Projekt und trägt
-// den öffentlichen Schlüssel in den Projekteintrag ein.
+// EnsureDeployKey creates (if needed) a deploy key per project and stores
+// the public key on the project record.
 func (m *Manager) EnsureDeployKey(project string) (string, error) {
 	p, ok := m.st.ProjectByName(project)
 	if !ok {
-		return "", fmt.Errorf("projekt %s nicht gefunden", project)
+		return "", fmt.Errorf("project %s not found", project)
 	}
 	dir := filepath.Join(m.cfg.KeysDir(), project)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -112,10 +112,10 @@ func (m *Manager) EnsureDeployKey(project string) (string, error) {
 	}
 	pubStr := strings.TrimSpace(string(pub))
 	if p.DeployKeyPub != pubStr {
-		// Persistieren über direkten Update (State bleibt unverändert).
+		// Persist via direct update (state unchanged).
 		_ = m.st.UpdateProjectState(project, p.State)
-		// Feld wird über CreateProject-Alternative gesetzt; einfachste Variante:
-		// State neu schreiben geht nicht für Pubkey, daher DB-Update über Store-Helfer.
+		// The field is set via a direct store update; simplest variant:
+		// rewriting state does not work for the pubkey, hence the DB update via the store helper.
 		m.st.SetDeployKeyPub(project, pubStr)
 	}
 	return pubStr, nil
@@ -164,7 +164,7 @@ func (m *Manager) ensureCheckout(project, envName, repoURL string) error {
 		if out, err := runCmd(gitEnv, dir, "git", "fetch", "origin", "--tags", "--prune"); err != nil {
 			return fmt.Errorf("git fetch: %v\n%s", err, tailLines(out, 20))
 		}
-		// Branches explizit aktualisieren (fetch ohne Ref tut das für Remote-Tracking).
+		// Explicitly update branches (fetch without a ref does this for remote tracking).
 		_, _ = runCmd(gitEnv, dir, "git", "fetch", "origin", "+refs/heads/*:refs/remotes/origin/*")
 		return nil
 	}
@@ -188,28 +188,28 @@ func tailLines(s string, n int) string {
 
 func (m *Manager) resolveRef(project, envName, ref string) (string, error) {
 	if strings.HasPrefix(ref, "-") {
-		return "", fmt.Errorf("ref darf nicht mit - beginnen")
+		return "", fmt.Errorf("ref must not start with -")
 	}
 	dir := m.checkoutDir(project, envName)
 	gitEnv := m.gitEnv(project)
-	// Remote zuerst: der lokale Branch im Checkout ist ein veralteter Klon-Stand.
+	// Remote first: the local branch in the checkout is a stale clone state.
 	for _, cand := range []string{"origin/" + ref, ref, "refs/tags/" + ref, "refs/heads/" + ref} {
 		out, err := runCmd(gitEnv, dir, "git", "rev-parse", "--verify", cand+"^{commit}")
 		if err == nil {
 			return strings.TrimSpace(out), nil
 		}
 	}
-	return "", fmt.Errorf("ref %q im Repository nicht gefunden", ref)
+	return "", fmt.Errorf("ref %q not found in the repository", ref)
 }
 
 func (m *Manager) loadManifest(repoDir string) (Manifest, error) {
 	var mf Manifest
 	data, err := os.ReadFile(filepath.Join(repoDir, "aiploy.yaml"))
 	if err != nil {
-		return mf, fmt.Errorf("aiploy.yaml fehlt: %v", err)
+		return mf, fmt.Errorf("aiploy.yaml is missing: %v", err)
 	}
 	if err := yaml.Unmarshal(data, &mf); err != nil {
-		return mf, fmt.Errorf("aiploy.yaml ungültig: %v", err)
+		return mf, fmt.Errorf("aiploy.yaml is invalid: %v", err)
 	}
 	if mf.Port <= 0 {
 		mf.Port = 80
@@ -401,7 +401,7 @@ func failDeployment(st *store.Store, d *store.Deployment, code, msg, details str
 	_ = st.UpdateDeployment(*d)
 }
 
-// RunDeployment führt ein Deployment aus (wird in einer Goroutine aufgerufen).
+// RunDeployment executes a deployment (called in a goroutine).
 func (m *Manager) RunDeployment(depID string) {
 	dep, ok := m.st.DeploymentByID(depID)
 	if !ok {
@@ -413,12 +413,12 @@ func (m *Manager) RunDeployment(depID string) {
 
 	proj, ok := m.st.ProjectByName(dep.Project)
 	if !ok {
-		failDeployment(m.st, &dep, "project_not_found", "Projekt nicht gefunden", "")
+		failDeployment(m.st, &dep, "project_not_found", "Project not found", "")
 		return
 	}
 	env, ok := m.st.EnvironmentByKind(dep.Project, dep.Env)
 	if !ok {
-		failDeployment(m.st, &dep, "environment_not_found", "Umgebung nicht gefunden", "")
+		failDeployment(m.st, &dep, "environment_not_found", "Environment not found", "")
 		return
 	}
 	dep.State = "running"
@@ -436,8 +436,8 @@ func (m *Manager) RunDeployment(depID string) {
 			if dep.SHA != "" {
 				m.bumpAttempt(env.ID, dep.SHA)
 			}
-			// Auto-Rollback auf den letzten guten Stand (Phase 2), außer wenn
-			// dieses Deployment selbst ein Rollback war.
+			// Auto-rollback to the last good state (phase 2), unless
+			// this deployment itself was a rollback.
 			if dep.Source != "rollback" {
 				good, ok := m.st.LastGoodDeployment(dep.Project, dep.Env)
 				if ok && good.SHA != dep.SHA {
@@ -456,13 +456,13 @@ func (m *Manager) RunDeployment(depID string) {
 
 	// 1. Fetch + Checkout
 	if err := m.ensureCheckout(dep.Project, dep.Env, proj.RepoURL); err != nil {
-		failDeployment(m.st, &dep, "repo_unreadable", "Repository ist nicht lesbar", err.Error())
-		failEnv("repo_unreadable", "Repository ist nicht lesbar")
+		failDeployment(m.st, &dep, "repo_unreadable", "Repository is not readable", err.Error())
+		failEnv("repo_unreadable", "Repository is not readable")
 		return
 	}
 	repoDir := m.checkoutDir(dep.Project, dep.Env)
-	// Rollback zielt auf eine gespeicherte SHA; Ref-Auflösung würde den aktuellen
-	// Branch-Tip nehmen (z. B. den kaputten Commit) und das Ziel verfehlen.
+	// A rollback targets a stored SHA; ref resolution would take the current
+	// branch tip (e.g. the broken commit) and miss the target.
 	sha := dep.SHA
 	if dep.Source != "rollback" || sha == "" {
 		resolved, rerr := m.resolveRef(dep.Project, dep.Env, dep.Ref)
@@ -475,8 +475,8 @@ func (m *Manager) RunDeployment(depID string) {
 	}
 	dep.SHA = sha
 	if out, err := runCmd(m.gitEnv(dep.Project), repoDir, "git", "checkout", "-f", sha); err != nil {
-		failDeployment(m.st, &dep, "ref_not_found", "Checkout fehlgeschlagen", tailLines(out, 20))
-		failEnv("ref_not_found", "Checkout fehlgeschlagen")
+		failDeployment(m.st, &dep, "ref_not_found", "Checkout failed", tailLines(out, 20))
+		failEnv("ref_not_found", "Checkout failed")
 		return
 	}
 	_, _ = runCmd(m.gitEnv(dep.Project), repoDir, "git", "reset", "--hard", sha)
@@ -490,27 +490,27 @@ func (m *Manager) RunDeployment(depID string) {
 		return
 	}
 	composeAbs := filepath.Join(repoDir, proj.ComposePath)
-	// Defense-in-depth: Compose-Pfad muss im Checkout bleiben (auch bei manipulierten DB-Einträgen).
+	// Defense in depth: the compose path must stay inside the checkout (even with manipulated DB entries).
 	if rel, rerr := filepath.Rel(repoDir, composeAbs); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		failDeployment(m.st, &dep, "invalid_manifest", "compose_path verlässt das Repository", "")
-		failEnv("invalid_manifest", "compose_path ungültig")
+		failDeployment(m.st, &dep, "invalid_manifest", "compose_path leaves the repository", "")
+		failEnv("invalid_manifest", "invalid compose_path")
 		return
 	}
 	if _, err := os.Stat(composeAbs); err != nil {
-		failDeployment(m.st, &dep, "invalid_manifest", "Compose-Datei fehlt: "+proj.ComposePath, "")
-		failEnv("invalid_manifest", "Compose-Datei fehlt")
+		failDeployment(m.st, &dep, "invalid_manifest", "Compose file missing: "+proj.ComposePath, "")
+		failEnv("invalid_manifest", "Compose file missing")
 		return
 	}
 
 	envFile, err := m.writeEnvFile(&proj, &env)
 	if err != nil {
-		failDeployment(m.st, &dep, "internal", "Env-Datei schreiben fehlgeschlagen", err.Error())
-		failEnv("internal", "Env-Datei schreiben fehlgeschlagen")
+		failDeployment(m.st, &dep, "internal", "Writing the env file failed", err.Error())
+		failEnv("internal", "Writing the env file failed")
 		return
 	}
 	defer os.Remove(envFile)
 
-	// 2. Agent-Config auflösen + Policy (vor dem Override)
+	// 2. Resolve agent config + policy (before the override)
 	dep.Phase = "validating"
 	_ = m.st.UpdateDeployment(dep)
 	resolvedPath := filepath.Join(m.cfg.WorkDir(), dep.Project, dep.Env, "resolved-agent.json")
@@ -521,43 +521,43 @@ func (m *Manager) RunDeployment(depID string) {
 	cmd.Stderr = &confOut
 	if err := cmd.Run(); err != nil {
 		failDeployment(m.st, &dep, "invalid_manifest", "docker compose config fehlgeschlagen", tailLines(confOut.String(), 30))
-		failEnv("invalid_manifest", "Compose-Datei ungültig")
+		failEnv("invalid_manifest", "Compose file invalid")
 		return
 	}
 	if err := os.WriteFile(resolvedPath, confOut.Bytes(), 0o640); err != nil {
-		failDeployment(m.st, &dep, "internal", "Resolved-Config schreiben fehlgeschlagen", err.Error())
-		failEnv("internal", "Interner Fehler")
+		failDeployment(m.st, &dep, "internal", "Writing the resolved config failed", err.Error())
+		failEnv("internal", "Internal error")
 		return
 	}
-	// Die aufgelöste Config enthält interpolierte Secrets: nach der Prüfung entfernen.
+	// The resolved config contains interpolated secrets: remove it after the check.
 	defer os.Remove(resolvedPath)
 	violations, err := policy.Validate(resolvedPath, composeAbs, repoDir)
 	if err != nil {
-		failDeployment(m.st, &dep, "internal", "Policy-Prüfung fehlgeschlagen", err.Error())
-		failEnv("internal", "Policy-Prüfung fehlgeschlagen")
+		failDeployment(m.st, &dep, "internal", "Policy check failed", err.Error())
+		failEnv("internal", "Policy check failed")
 		return
 	}
 	if len(violations) > 0 {
 		details, _ := json.Marshal(map[string]any{"violations": violations})
-		failDeployment(m.st, &dep, "policy_violation", "Compose-Datei verletzt die Policy", string(details))
-		failEnv("policy_violation", "Compose-Datei verletzt die Policy")
+		failDeployment(m.st, &dep, "policy_violation", "Compose file violates the policy", string(details))
+		failEnv("policy_violation", "Compose file violates the policy")
 		return
 	}
 	var resolved struct {
 		Services map[string]map[string]any `json:"services"`
 	}
 	if err := json.Unmarshal(confOut.Bytes(), &resolved); err != nil {
-		failDeployment(m.st, &dep, "internal", "Resolved-Config parsen fehlgeschlagen", err.Error())
-		failEnv("internal", "Interner Fehler")
+		failDeployment(m.st, &dep, "internal", "Parsing the resolved config failed", err.Error())
+		failEnv("internal", "Internal error")
 		return
 	}
 	if _, ok := resolved.Services[mf.Service]; !ok {
-		failDeployment(m.st, &dep, "invalid_manifest", "Service "+mf.Service+" in aiploy.yaml existiert nicht in der Compose-Datei", "")
-		failEnv("invalid_manifest", "Web-Service fehlt")
+		failDeployment(m.st, &dep, "invalid_manifest", "Service "+mf.Service+" in aiploy.yaml does not exist in the compose file", "")
+		failEnv("invalid_manifest", "Web service missing")
 		return
 	}
 
-	// Image-Referenzen für Builds und Rollback
+	// Image references for builds and rollback
 	imageRefs := map[string]string{}
 	for svcName, svc := range resolved.Services {
 		if _, hasBuild := svc["build"]; hasBuild && svc["build"] != nil {
@@ -583,8 +583,8 @@ func (m *Manager) RunDeployment(depID string) {
 	overridePath := filepath.Join(m.cfg.WorkDir(), dep.Project, dep.Env, "override.generated.yaml")
 	override := m.renderOverride(&proj, &env, mf, resolved.Services, sha, imageRefs, m.cfg.DNSAddr)
 	if err := os.WriteFile(overridePath, []byte(override), 0o640); err != nil {
-		failDeployment(m.st, &dep, "internal", "Override schreiben fehlgeschlagen", err.Error())
-		failEnv("internal", "Interner Fehler")
+		failDeployment(m.st, &dep, "internal", "Writing the override failed", err.Error())
+		failEnv("internal", "Internal error")
 		return
 	}
 	fullArgs := m.composeArgs(&proj, &env, repoDir, overridePath, envFile, true)
@@ -594,7 +594,7 @@ func (m *Manager) RunDeployment(depID string) {
 	_ = m.st.UpdateDeployment(dep)
 	if err := os.MkdirAll(m.cfg.LogsDir(), 0o750); err != nil {
 		failDeployment(m.st, &dep, "internal", "Log-Verzeichnis fehlt", err.Error())
-		failEnv("internal", "Interner Fehler")
+		failEnv("internal", "Internal error")
 		return
 	}
 	logPath := filepath.Join(m.cfg.LogsDir(), dep.ID+".build.log")
@@ -627,8 +627,8 @@ func (m *Manager) RunDeployment(depID string) {
 		if build {
 			code = "build_failed"
 		}
-		failDeployment(m.st, &dep, code, "Build/Start fehlgeschlagen", tail)
-		failEnv(code, "Build/Start fehlgeschlagen")
+		failDeployment(m.st, &dep, code, "Build/start failed", tail)
+		failEnv(code, "Build/start failed")
 		return
 	}
 	defer os.Remove(envFile)
@@ -637,16 +637,16 @@ func (m *Manager) RunDeployment(depID string) {
 	portCmd := exec.Command("docker", append(fullArgs, "port", mf.Service, strconv.Itoa(mf.Port))...)
 	portOut, err := portCmd.Output()
 	if err != nil {
-		failDeployment(m.st, &dep, "start_failed", "Veröffentlichter Port nicht gefunden", string(portOut))
-		failEnv("start_failed", "Kein veröffentlichter Port")
+		failDeployment(m.st, &dep, "start_failed", "Published port not found", string(portOut))
+		failEnv("start_failed", "No published port")
 		return
 	}
 	portStr := strings.TrimSpace(string(portOut))
 	idx := strings.LastIndex(portStr, ":")
 	portNum, err := strconv.Atoi(strings.TrimSpace(portStr[idx+1:]))
 	if err != nil || portNum <= 0 {
-		failDeployment(m.st, &dep, "start_failed", "Ungültiger veröffentlichter Port", portStr)
-		failEnv("start_failed", "Ungültiger Port")
+		failDeployment(m.st, &dep, "start_failed", "Invalid published port", portStr)
+		failEnv("start_failed", "Invalid port")
 		return
 	}
 
@@ -695,13 +695,13 @@ func (m *Manager) RunDeployment(depID string) {
 		time.Sleep(interval)
 	}
 	if !healthy {
-		// Laufzeit-Logs als Hinweis anhängen
+		// Append runtime logs as context
 		diag := fmt.Sprintf("versuche=%d letzter_status=%d fehler=%s", attempts, lastStatus, lastErr)
 		if logs := m.runLogs(&proj, &env, mf, "", 50); logs != "" {
 			diag += "\n--- logs ---\n" + logs
 		}
-		failDeployment(m.st, &dep, "health_check_failed", "Health-Check fehlgeschlagen: "+path, diag)
-		failEnv("health_check_failed", "Health-Check fehlgeschlagen")
+		failDeployment(m.st, &dep, "health_check_failed", "Health check failed: "+path, diag)
+		failEnv("health_check_failed", "Health check failed")
 		// Port merken, damit der Fehlerstand im Dev erreichbar/debugbar bleibt
 		env.Port = portNum
 		env.WebService = mf.Service
@@ -734,7 +734,7 @@ func (m *Manager) RunDeployment(depID string) {
 	_ = m.st.UpdateEnvironment(env)
 	_ = m.st.UpdateProjectState(proj.Name, "active")
 	if rerr := proxy.ReloadFromStore(m.cfg, m.st); rerr != nil {
-		// Stack läuft; Caddy-Reload-Fehler im Deployment vermerken, nicht als Fehlschlag werten.
+		// Stack is running; record the Caddy reload error on the deployment, do not count it as failure.
 		dep.ErrorDetails = fmt.Sprintf("proxy reload failed: %v", rerr)
 		_ = m.st.UpdateDeployment(dep)
 	}
@@ -763,15 +763,15 @@ func (m *Manager) runLogs(proj *store.Project, env *store.Environment, mf Manife
 	return tailLines(string(out), tail)
 }
 
-// Logs gibt Laufzeit-Logs einer Umgebung zurück.
+// Logs returns runtime logs of an environment.
 func (m *Manager) Logs(project, envKind, service string, tail int) (string, error) {
 	proj, ok := m.st.ProjectByName(project)
 	if !ok {
-		return "", fmt.Errorf("projekt nicht gefunden")
+		return "", fmt.Errorf("project not found")
 	}
 	env, ok := m.st.EnvironmentByKind(project, envKind)
 	if !ok {
-		return "", fmt.Errorf("umgebung nicht gefunden")
+		return "", fmt.Errorf("environment not found")
 	}
 	mf, err := m.loadManifest(m.checkoutDir(project, envKind))
 	if err != nil {

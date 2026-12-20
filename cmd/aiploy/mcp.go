@@ -7,8 +7,8 @@ import (
 	"os"
 )
 
-// Minimaler MCP-Server über stdio (JSON-RPC, zeilenbasiert).
-// Unterstützt: initialize, ping, tools/list, tools/call.
+// Minimal MCP server over stdio (JSON-RPC, line-based).
+// Supports: initialize, ping, tools/list, tools/call.
 
 type rpcMsg struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -38,33 +38,33 @@ func strProp(desc string) map[string]any {
 
 func toolsList() []toolDef {
 	return []toolDef{
-		{"aiploy_whoami", "Zeigt Identität und Rechte des konfigurierten Tokens.", objSchema(map[string]any{})},
-		{"aiploy_project_create", "Legt ein Projekt an (Gibt Deploy-Key für private Repos zurück).", objSchema(map[string]any{
-			"name": strProp("Projektname"), "repo_url": strProp("Git-URL (ssh oder https)"), "default_branch": strProp("optional, Standard main"),
+		{"aiploy_whoami", "Shows identity and rights of the configured token.", objSchema(map[string]any{})},
+		{"aiploy_project_create", "Create a project (returns a deploy key for private repos).", objSchema(map[string]any{
+			"name": strProp("Project name"), "repo_url": strProp("Git URL (ssh or https)"), "default_branch": strProp("optional, default main"),
 		}, "name", "repo_url")},
-		{"aiploy_project_verify", "Prüft, ob das Repository lesbar ist.", objSchema(map[string]any{"project": strProp("Projekt")}, "project")},
-		{"aiploy_project_list", "Listet Projekte.", objSchema(map[string]any{})},
-		{"aiploy_env_create", "Legt eine Umgebung an (dev, preview oder beta).", objSchema(map[string]any{
-			"project": strProp("Projekt"), "env": strProp("dev|preview|beta"),
+		{"aiploy_project_verify", "Check whether the repository is readable.", objSchema(map[string]any{"project": strProp("Project")}, "project")},
+		{"aiploy_project_list", "List projects.", objSchema(map[string]any{})},
+		{"aiploy_env_create", "Create an environment (dev, preview or beta).", objSchema(map[string]any{
+			"project": strProp("Project"), "env": strProp("dev|preview|beta"),
 		}, "project", "env")},
-		{"aiploy_env_status", "Status einer Umgebung (URL, SHA, Fehler).", objSchema(map[string]any{
-			"project": strProp("Projekt"), "env": strProp("dev|preview|beta"),
+		{"aiploy_env_status", "Status of an environment (URL, SHA, errors).", objSchema(map[string]any{
+			"project": strProp("Project"), "env": strProp("dev|preview|beta"),
 		}, "project", "env")},
-		{"aiploy_env_deploy", "Startet ein Deployment. In dev mit ref (Branch).", objSchema(map[string]any{
-			"project": strProp("Projekt"), "env": strProp("dev|preview|beta"), "ref": strProp("Branch/Tag (nur dev)"),
+		{"aiploy_env_deploy", "Start a deployment. In dev with ref (branch).", objSchema(map[string]any{
+			"project": strProp("Project"), "env": strProp("dev|preview|beta"), "ref": strProp("Branch/tag (dev only)"),
 		}, "project", "env")},
-		{"aiploy_deployment_status", "Status eines Deployments.", objSchema(map[string]any{"deployment_id": strProp("Deployment-ID")}, "deployment_id")},
-		{"aiploy_env_logs", "Logs einer Umgebung (stream=build|run).", objSchema(map[string]any{
-			"project": strProp("Projekt"), "env": strProp("Umgebung"), "stream": strProp("build|run"), "tail": map[string]any{"type": "integer"}, "service": strProp("optional Service"),
+		{"aiploy_deployment_status", "Status of a deployment.", objSchema(map[string]any{"deployment_id": strProp("Deployment ID")}, "deployment_id")},
+		{"aiploy_env_logs", "Logs of an environment (stream=build|run).", objSchema(map[string]any{
+			"project": strProp("Project"), "env": strProp("Environment"), "stream": strProp("build|run"), "tail": map[string]any{"type": "integer"}, "service": strProp("optional Service"),
 		}, "project", "env")},
-		{"aiploy_env_rollback", "Rollback auf previous oder einen SHA.", objSchema(map[string]any{
-			"project": strProp("Projekt"), "env": strProp("Umgebung"), "to": strProp("previous oder SHA"),
+		{"aiploy_env_rollback", "Roll back to previous or a SHA.", objSchema(map[string]any{
+			"project": strProp("Project"), "env": strProp("Environment"), "to": strProp("previous or SHA"),
 		}, "project", "env")},
-		{"aiploy_env_destroy", "Zerstört eine Umgebung.", objSchema(map[string]any{
-			"project": strProp("Projekt"), "env": strProp("Umgebung"),
+		{"aiploy_env_destroy", "Destroy an environment.", objSchema(map[string]any{
+			"project": strProp("Project"), "env": strProp("Environment"),
 		}, "project", "env")},
-		{"aiploy_secret_set", "Setzt Secrets (Werte werden nie zurückgegeben).", objSchema(map[string]any{
-			"project": strProp("Projekt"), "env": strProp("Umgebung"), "secrets": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+		{"aiploy_secret_set", "Set secrets (values are never returned).", objSchema(map[string]any{
+			"project": strProp("Project"), "env": strProp("Environment"), "secrets": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
 		}, "project", "env", "secrets")},
 	}
 }
@@ -103,14 +103,14 @@ func (c *Client) callTool(name string, args map[string]any) (map[string]any, int
 	case "aiploy_deployment_status":
 		return c.call("GET", "/v1/deployments/"+argString(args, "deployment_id"), nil)
 	case "aiploy_env_logs":
-		// Aktuelle Deployment-ID über den Umgebungsstatus ermitteln.
+		// Determine the current deployment ID via the environment status.
 		st, _, err := c.call("GET", "/v1/projects/"+argString(args, "project")+"/environments/"+argString(args, "env"), nil)
 		if err != nil {
 			return nil, 0, err
 		}
 		depID, _ := nestedString(st, "environment", "current", "deployment_id")
 		if depID == "" {
-			return nil, 0, fmt.Errorf("kein aktuelles Deployment")
+			return nil, 0, fmt.Errorf("no current deployment")
 		}
 		stream := argString(args, "stream")
 		if stream == "" {
@@ -141,7 +141,7 @@ func (c *Client) callTool(name string, args map[string]any) (map[string]any, int
 		}
 		return c.call("PUT", "/v1/projects/"+argString(args, "project")+"/environments/"+argString(args, "env")+"/secrets", map[string]any{"secrets": secrets})
 	}
-	return nil, 0, fmt.Errorf("unbekanntes Werkzeug %s", name)
+	return nil, 0, fmt.Errorf("unknown tool %s", name)
 }
 
 func writeRPC(w *bufio.Writer, v any) {
@@ -213,7 +213,7 @@ func runMCP() {
 				},
 			})
 		default:
-			// notifications/* und unbekannte Methoden ohne ID ignorieren
+			// ignore notifications/* and unknown methods without an ID
 			if msg.ID != nil {
 				writeRPC(out, map[string]any{
 					"jsonrpc": "2.0", "id": msg.ID,
