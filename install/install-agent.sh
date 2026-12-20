@@ -185,6 +185,20 @@ if [ -n "$AGENT_SKILL" ]; then
 else
   info "Kein Skill gefunden — übersprungen"
 fi
+# OMOS-nativ: Append-Datei für den Orchestrator (wird an dessen Prompt angehängt).
+ORCH_APPEND=""
+if [ -f "$SCRIPT_DIR/orchestrator-append.md" ]; then
+  ORCH_APPEND="$SCRIPT_DIR/orchestrator-append.md"
+elif [ -n "$RELEASE_URL" ] && curl -fsSL --max-time 20 "$RELEASE_URL/orchestrator-append.md" -o /tmp/aiploy-orchestrator-append.md 2>/dev/null; then
+  ORCH_APPEND=/tmp/aiploy-orchestrator-append.md
+fi
+if [ -n "$ORCH_APPEND" ]; then
+  mkdir -p "$HOME/.config/opencode/oh-my-opencode-slim"
+  install -m 0644 "$ORCH_APPEND" "$HOME/.config/opencode/oh-my-opencode-slim/orchestrator_append.md"
+  info "OMOS Orchestrator-Append installiert (orchestrator_append.md)"
+else
+  info "Keine orchestrator-append.md gefunden — übersprungen"
+fi
 
 # --- Prüfung ---
 log "Prüfung"

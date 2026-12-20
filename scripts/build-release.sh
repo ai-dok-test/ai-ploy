@@ -33,6 +33,7 @@ cp install/install-host.sh install/install-agent.sh install/firewall.sh \
    install/aiploy-firewall.service install/aiploy-firewall.timer "$OUT/"
 cp install/agents-snippet.md "$OUT/agents-snippet.md"
 cp install/skills/aiploy/SKILL.md "$OUT/aiploy-skill.md"
+cp install/orchestrator-append.md "$OUT/orchestrator-append.md"
 (cd "$OUT" && sha256sum aiployd-amd64 aiployd-arm64 aiploy-amd64 aiploy-arm64 > SHA256SUMS)
 for f in aiployd-amd64 aiployd-arm64 aiploy-amd64 aiploy-arm64; do
   (cd "$OUT" && sha256sum "$f" > "$f.sha256")
