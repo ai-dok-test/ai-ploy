@@ -63,7 +63,7 @@ vorgesehen, aber nicht ausgeführt.
 
 | ID | Ergebnis | Nachweis |
 |---|---|---|
-| FEAS-01 | teilweise | Beide Installer EXIT=0 auf frischem Debian 13 (.31 Host, .32 Agent, inkl. OpenCode/OMOS) und mehrfach idempotent erneut gelaufen; Ubuntu-Live-Test in dieser Umgebung blockiert (kein KVM, verschachteltes nspawn scheitert am `/proc`-Overmount des äußeren LXC). Statisch geprüft: Docker-Suites `jammy`/`noble`/`resolute` und `bookworm`/`trixie` liefern HTTP 200; Installer entfernt Distributions-Dockerpakete vor der CE-Installation |
+| FEAS-01 | erfüllt (Debian 13; Ubuntu statisch) | Beide Installer EXIT=0 auf frischem Debian 13 (.31 Host, .32 Agent, inkl. OpenCode/OMOS), mehrfach idempotent erneut gelaufen und als echte GitHub-Einzeiler von `ai-dok-test/ai-ploy` Release v0.1.0 getestet (Host+Agent EXIT=0, Checksums OK). Ubuntu-Live-Test in dieser Umgebung blockiert (kein KVM, verschachteltes nspawn scheitert am `/proc`-Overmount des äußeren LXC); statisch geprüft: Docker-Suites `jammy`/`noble`/`resolute` und `bookworm`/`trixie` liefern HTTP 200; Installer entfernt Distributions-Dockerpakete vor der CE-Installation |
 | FEAS-02 | erfüllt | Phase-1-E2E (`test/e2e/phase1-api.sh`, `mcp-e2e.py`): Deploy `succeeded`, HTTPS-URL gesund; zusätzlich SSH-Git-Deploy über `root@test-04.lan` (Bare-Repo auf .32, Deploy-Key) erfolgreich |
 | FEAS-03 | erfüllt | Phase-2-E2E 12/12 (`test/e2e/phase2.sh`): main→preview, Beta-Tags→beta, Ref-Ablehnung 409, Auto-Rollback, Pinning + Aufhebung |
 | FEAS-04 | erfüllt | Docker CE 29.10.2 / Compose v5.8.1, Caddy 2.11.9, dnsmasq/restic aus offiziellen Quellen auf Debian 13 installiert |
