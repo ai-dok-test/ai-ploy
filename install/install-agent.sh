@@ -138,6 +138,54 @@ if [ "$SKIP_OPENCODE" != 1 ] && command -v opencode >/dev/null 2>&1; then
     || info "MCP-Eintrag konnte nicht automatisch gesetzt werden (manuell: opencode mcp add --global aiploy -- aiploy mcp)"
 fi
 
+# --- Agenten-Kontext: AGENTS.md-Block + aiploy-Skill ---
+log "Agenten-Kontext (AGENTS.md + Skill)"
+AGENT_SNIPPET=""
+AGENT_SKILL=""
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
+if [ -f "$SCRIPT_DIR/agents-snippet.md" ]; then
+  AGENT_SNIPPET="$SCRIPT_DIR/agents-snippet.md"
+elif [ -n "$RELEASE_URL" ] && curl -fsSL --max-time 20 "$RELEASE_URL/agents-snippet.md" -o /tmp/aiploy-agents-snippet.md 2>/dev/null; then
+  AGENT_SNIPPET=/tmp/aiploy-agents-snippet.md
+fi
+if [ -f "$SCRIPT_DIR/skills/aiploy/SKILL.md" ]; then
+  AGENT_SKILL="$SCRIPT_DIR/skills/aiploy/SKILL.md"
+elif [ -n "$RELEASE_URL" ] && curl -fsSL --max-time 20 "$RELEASE_URL/aiploy-skill.md" -o /tmp/aiploy-skill.md 2>/dev/null; then
+  AGENT_SKILL=/tmp/aiploy-skill.md
+fi
+if [ -n "$AGENT_SNIPPET" ]; then
+  python3 - "$AGENT_SNIPPET" "$HOME/.config/opencode/AGENTS.md" <<'PY'
+import re, sys
+snippet = open(sys.argv[1], encoding="utf-8").read().strip()
+path = sys.argv[2]
+try:
+    text = open(path, encoding="utf-8").read()
+except FileNotFoundError:
+    text = ""
+block = snippet if "<!-- aiploy:begin -->" in snippet else "<!-- aiploy:begin -->\n" + snippet + "\n<!-- aiploy:end -->"
+pattern = re.compile(r"<!-- aiploy:begin -->.*?<!-- aiploy:end -->\s*", re.S)
+if pattern.search(text):
+    text = pattern.sub(block + "\n", text)
+else:
+    if text and not text.endswith("\n"):
+        text += "\n"
+    text += "\n" + block + "\n"
+import os
+os.makedirs(os.path.dirname(path), exist_ok=True)
+open(path, "w", encoding="utf-8").write(text)
+print("AGENTS.md aktualisiert (aiploy-Block)")
+PY
+else
+  info "Kein AGENTS-Snippet gefunden — AGENTS.md unverändert (MCP-Tools funktionieren trotzdem)"
+fi
+if [ -n "$AGENT_SKILL" ]; then
+  mkdir -p "$HOME/.config/opencode/skills/aiploy"
+  install -m 0644 "$AGENT_SKILL" "$HOME/.config/opencode/skills/aiploy/SKILL.md"
+  info "Skill aiploy installiert"
+else
+  info "Kein Skill gefunden — übersprungen"
+fi
+
 # --- Prüfung ---
 log "Prüfung"
 export PATH="$BIN_DIR:$PATH"
