@@ -1,133 +1,133 @@
 # Phase 0 — Spikes
 
-Bezug: `docs/plan/umsetzungsplan.md`, `docs/plan/verifikation.md`, `docs/adr/0001-plattform-basis.md`
+Reference: `docs/plan/umsetzungsplan.md`, `docs/plan/verifikation.md`, `docs/adr/0001-plattform-basis.md`
 
-Phase 0 prüft die riskantesten Annahmen, bevor Produktcode entsteht. Jeder Spike ist ein
-eigenständiges Skript, das auf einer frischen VM als root läuft und am Ende zählt, was
-bestanden und was fehlgeschlagen ist. Exit-Code 0 heißt: alle Prüfungen bestanden.
+Phase 0 tests the riskiest assumptions before product code exists. Each spike is a
+standalone script that runs on a fresh VM as root and at the end counts what
+passed and what failed. Exit code 0 means: all checks passed.
 
-## Voraussetzungen auf der VM
+## Prerequisites on the VM
 
-- Frisches Debian 13 (trixie) oder Ubuntu 24.04, amd64 oder arm64, mindestens 20 GB Platte.
-- Internet-Zugang zu den Paketquellen von Debian/Ubuntu, Docker und Caddy.
-- Ports 80 und 443 sind frei. Die Skripte installieren Grundpakete, Docker und Caddy selbst.
-- Kein vorhandener Docker-Container auf Port 80/443, sonst bricht der Caddy-Teil ab.
+- Fresh Debian 13 (trixie) or Ubuntu 24.04, amd64 or arm64, at least 20 GB disk.
+- Internet access to the package sources of Debian/Ubuntu, Docker and Caddy.
+- Ports 80 and 443 are free. The scripts install base packages, Docker and Caddy themselves.
+- No existing Docker container on port 80/443, otherwise the Caddy part aborts.
 
-Das Repository muss auf der VM liegen (zum Beispiel per `git clone` oder per `scp`).
-Die Einzeiler-Installer aus `docs/spec/05-installer.md` sind nicht Teil von Phase 0.
+The repository must be on the VM (for example via `git clone` or via `scp`).
+The one-liner installers from `docs/spec/05-installer.md` are not part of Phase 0.
 
 ```bash
 git clone <repo-url> ai-ploy
 cd ai-ploy
 ```
 
-## Reihenfolge und Befehle
+## Order and Commands
 
 ### S1 — Caddy plus Compose
 
-Prüft: `tls internal` mit eigener CA, Auslieferung der Root-CA über HTTP und HTTPS,
-kein Zugriff auf den privaten Schlüssel, HTTPS-Route zu einem Compose-Stack über einen
-veröffentlichten Loopback-Port, HTTP-Redirect auf 308, dynamisches Neuladen über die
-Admin-API, Container-Vorgaben (`privileged`, Capabilities, `no-new-privileges`, Loopback-Bindung)
-und ein Rollback ohne Build.
+Checks: `tls internal` with own CA, serving the root CA over HTTP and HTTPS,
+no access to the private key, HTTPS route to a Compose stack via a
+published loopback port, HTTP redirect to 308, dynamic reload via the
+Admin API, container defaults (`privileged`, capabilities, `no-new-privileges`, loopback binding)
+and a rollback without build.
 
 ```bash
 sudo bash spikes/s1-caddy-compose/run.sh
 ```
 
-Lokal ohne Docker und ohne root (prüft den Caddy-Teil gegen einen Python-HTTP-Server):
+Locally without Docker and without root (checks the Caddy part against a Python HTTP server):
 
 ```bash
 bash spikes/s1-caddy-compose/local-caddy-smoke.sh
 ```
 
-### S1b — Container-Netzregeln
+### S1b — Container Network Rules
 
-Prüft mit `install/firewall.sh`: Container erreichen weder Host-API noch LAN-Host noch
-Cloud-Metadaten noch einen anderen Stack noch den Docker-Socket — weder vor noch
-nach einem Docker-Neustart. Der LAN-Host wird als eigener Netz-Namespace auf derselben
-VM simuliert, damit keine zweite Maschine nötig ist.
+Checks with `install/firewall.sh`: containers reach neither the host API nor the LAN host nor
+cloud metadata nor another stack nor the Docker socket — neither before nor
+after a Docker restart. The LAN host is simulated as its own network namespace on the same
+VM so that no second machine is needed.
 
 ```bash
 sudo bash spikes/s1b-network/run.sh
 ```
 
-### S2 — Policy-Validator
+### S2 — Policy Validator
 
-Prüft den Korpus aus `test/compose-corpus/` (60 böswillige, 15 gutartige Fälle) gegen die
-echte Auflösung durch `docker compose config` und zusätzlich, ob der Plattform-Override
-gefährliche Felder auch ohne Validator neutralisiert (`!reset`).
+Checks the corpus from `test/compose-corpus/` (60 malicious, 15 benign cases) against the
+real resolution by `docker compose config` and additionally whether the platform override
+neutralizes dangerous fields even without the validator (`!reset`).
 
 ```bash
 sudo bash spikes/s2-policy/run.sh
 ```
 
-Lokal ohne Docker:
+Locally without Docker:
 
 ```bash
 bun spikes/s2-policy/local-check.js
 python3 -m unittest spikes/s2-policy/test_policycheck.py
 ```
 
-## Was zurückkommen muss
+## What Must Be Returned
 
-Pro Spike die komplette Ausgabe (die `PASS`/`FAIL`-Zeilen und die Abschlusszeile) sowie
-bei einem Fehlschlag das genannte Log:
+Per spike the complete output (the `PASS`/`FAIL` lines and the closing line) as well as
+in case of a failure the named log:
 
-| Spike | Log bei Fehlschlag |
+| Spike | Log on failure |
 |---|---|
 | S1 | `/opt/aiploy-spike/up.log`, `journalctl -u caddy -n 50` |
 | S1b | `/opt/aiploy-spike-s1b/probe1.txt`, `/opt/aiploy-spike-s1b/probe2.txt` |
 | S2 | `/opt/aiploy-spike-s2/config.err`, `/opt/aiploy-spike-s2/neutralized.err` |
 
-Danach entscheidet Phase 0 über ADR 0001: Bestätigen, anpassen oder auf Option B
-(Dokploy plus eigene API-Schicht) wechseln.
+After that Phase 0 decides on ADR 0001: confirm, adjust or switch to Option B
+(Dokploy plus own API layer).
 
-## Ergebnisse (2026-12-19, Debian 13, LXC-Container 10.10.10.31/.32)
+## Results (2026-12-19, Debian 13, LXC container 10.10.10.31/.32)
 
-- **S1: 20/20 PASS** auf 10.10.10.31 — Caddy-Repo (Cloudsmith), interne CA, Root-Auslieferung über HTTP/HTTPS, HTTPS-Route zu Compose-Stack über Loopback-Port, 308-Redirect, dynamisches Neuladen, Container-Vorgaben und Rollback ohne Build. Docker Engine 29.10.2, Compose v5.8.1, Caddy 2.11.9.
-- **S1b: 26/26 PASS** auf 10.10.10.32 — alle Isolations-Sonden vor und nach Docker-Neustart gesperrt (Host-Gateway, Host-LAN, LAN-Host, Metadaten, fremder Stack per IP und Name, Docker-Socket), Internet bleibt erreichbar, Firewall-Unit übersteht den Docker-Neustart.
-- **S2: 76/76 PASS** auf 10.10.10.32 (60 böswillige Dateien, darunter `extends`- und `include`-Fälle, 15 gutartige Dateien, Override-Neutralisierung) plus 18 Unit-Tests ohne Skip auf der VM.
-- **Rückfalloption B (Dokploy) ist nicht nötig geworden.** Die drei tragenden Annahmen (Caddy-CA zur Laufzeit, Netz-Isolation per Firewall-Regeln, Policy-Validator plus Override) halten auf Debian 13.
+- **S1: 20/20 PASS** on 10.10.10.31 — Caddy repo (Cloudsmith), internal CA, root delivery via HTTP/HTTPS, HTTPS route to Compose stack via loopback port, 308 redirect, dynamic reload, container defaults and rollback without build. Docker Engine 29.10.2, Compose v5.8.1, Caddy 2.11.9.
+- **S1b: 26/26 PASS** on 10.10.10.32 — all isolation probes blocked before and after Docker restart (host gateway, host LAN, LAN host, metadata, foreign stack by IP and name, Docker socket), internet remains reachable, firewall unit survives the Docker restart.
+- **S2: 76/76 PASS** on 10.10.10.32 (60 malicious files, including `extends` and `include` cases, 15 benign files, override neutralization) plus 18 unit tests without skip on the VM.
+- **Fallback Option B (Dokploy) was not needed.** The three load-bearing assumptions (Caddy CA at runtime, network isolation via firewall rules, policy validator plus override) hold on Debian 13.
 
-## Befunde aus den Spikes (in Skripte und Specs eingearbeitet)
+## Findings from the Spikes (incorporated into scripts and specs)
 
-1. **Caddy-Apt-Datei heißt `debian.deb.txt`** (eine Datei für Debian und Ubuntu, Suite `any-version`) — nicht `deb.debian.txt`. Voraussetzungen: `debian-keyring`, `debian-archive-keyring`, `apt-transport-https`.
-2. **Policy vor Override prüfen.** Die Prüfung läuft gegen die Datei des Agenten allein; der Plattform-Override setzt selbst Ports, Logging und Labels, die die Policy sonst als Verstoß melden würde.
-3. **Erster HTTPS-Handshake kann fehlschlagen.** Während der ersten Zertifikatsausstellung antwortet Caddy mit TLS-`internal error`; der Client muss kurz wiederholen, bis das Blattzertifikat im Cache liegt. Spätere Deployments sind nicht betroffen.
-4. **veth-Namen höchstens 15 Zeichen** (IFNAMSIZ). `veth-aiploy-host` wird mit `Attribute failed policy validation` abgelehnt.
-5. **Keine Default-Route im simulierten LAN-Namespace.** Pythons `http.server` hängt sonst beim Reverse-DNS für die Bind-Adresse, bevor der Socket lauscht. Antworten laufen über die verbundene Route.
-6. **Compose v5 verwirft `env_file` und `mem_swappiness`** in der aufgelösten Ausgabe; `env_file` wird zur Laufzeit aber gelesen. Der Validator scannt deshalb zusätzlich die Rohdateien (inkl. `include`/`extends`).
-7. **npipe-Volumes erscheinen als `bind`** mit Quelle `//./pipe/...` in der Auflösung; der Validator erkennt das Muster gesondert.
-8. **`!override` ersetzt Listen, `!reset` mit Wert löscht.** Ports und `security_opt` im Plattform-Override brauchen `!override`, gelöschte Felder `!reset`.
+1. **Caddy apt file is named `debian.deb.txt`** (one file for Debian and Ubuntu, suite `any-version`) — not `deb.debian.txt`. Prerequisites: `debian-keyring`, `debian-archive-keyring`, `apt-transport-https`.
+2. **Check policy before override.** The check runs against the agent's file alone; the platform override itself sets ports, logging and labels that the policy would otherwise report as a violation.
+3. **First HTTPS handshake can fail.** During the first certificate issuance Caddy responds with TLS `internal error`; the client must retry briefly until the leaf certificate is in the cache. Later deployments are not affected.
+4. **veth names at most 15 characters** (IFNAMSIZ). `veth-aiploy-host` is rejected with `Attribute failed policy validation`.
+5. **No default route in the simulated LAN namespace.** Otherwise Python's `http.server` hangs on reverse DNS for the bind address before the socket listens. Responses go via the connected route.
+6. **Compose v5 discards `env_file` and `mem_swappiness`** in the resolved output; `env_file` is read at runtime, however. The validator therefore additionally scans the raw files (incl. `include`/`extends`).
+7. **npipe volumes appear as `bind`** with source `//./pipe/...` in the resolution; the validator detects the pattern separately.
+8. **`!override` replaces lists, `!reset` with value deletes.** Ports and `security_opt` in the platform override need `!override`, deleted fields `!reset`.
 
-## Bekannte Stolpersteine
+## Known Pitfalls
 
-Diese Punkte sind in den Skripten bereits berücksichtigt, stehen hier aber zur
-Fehlerdiagnose bereit:
+These points are already accounted for in the scripts but are kept here for
+error diagnosis:
 
-1. **Caddy installiert sonst seine Root-CA in den System-Trust-Store.** Ursache ist
-   `skip_install_trust` in der globalen Konfiguration oder eine abweichende CA-ID.
-   Der Plattform-Whitelist-Test in `local-caddy-smoke.sh` meldet eine Veränderung
-   des Trust-Stores als Fehlschlag.
-2. **Der Redirect muss 308 sein.** `permanent` in Caddy ist 301; 301 ist für
-   POST-Anfragen nicht durchgehend sicher.
-3. **Blattzertifikate hängen am Intermediate, nicht an der Root.** Die Kette wird
-   deshalb mit `openssl verify` gegen die ausgelieferte Root und das mitgelieferte
-   Intermediate geprüft, nicht über den Issuer-Namen.
-4. **Der Admin-Endpunkt über einen Unix-Socket** braucht eine `RuntimeDirectory`-Zeile
-   im systemd-Unit; S1 setzt sie als Drop-in.
-5. **Docker veröffentlicht Container-Ports an allen Adressen** und umgeht ufw. Deshalb
-   bindet die Plattform ausschließlich an `127.0.0.1` und filtert in `DOCKER-USER`.
-6. **systemd-resolved belegt auf Ubuntu Port 53.** Für den DNS-Modus `install` muss der
-   Stub-Listener abgeschaltet werden (siehe `docs/spec/05-installer.md`); Phase 0 prüft
-   das noch nicht.
+1. **Otherwise Caddy installs its root CA into the system trust store.** Cause is
+   `skip_install_trust` in the global configuration or a different CA ID.
+   The platform whitelist test in `local-caddy-smoke.sh` reports a change
+   of the trust store as a failure.
+2. **The redirect must be 308.** `permanent` in Caddy is 301; 301 is not consistently safe
+   for POST requests.
+3. **Leaf certificates hang off the intermediate, not the root.** The chain is
+   therefore checked with `openssl verify` against the served root and the supplied
+   intermediate, not via the issuer name.
+4. **The admin endpoint over a Unix socket** needs a `RuntimeDirectory` line
+   in the systemd unit; S1 sets it as a drop-in.
+5. **Docker publishes container ports on all addresses** and bypasses ufw. Therefore
+   the platform binds exclusively to `127.0.0.1` and filters in `DOCKER-USER`.
+6. **systemd-resolved occupies port 53 on Ubuntu.** For DNS mode `install` the
+   stub listener must be disabled (see `docs/spec/05-installer.md`); Phase 0 does not
+   check this yet.
 
-## Grenzen von Phase 0
+## Limits of Phase 0
 
-- Kein mTLS, kein Egress-Filter über die beschriebenen Regeln hinaus, kein Rootless Docker.
-- S3 (Rootless Docker) ist optional und braucht ein eigenes Skript.
-- S4 (Dokploy-Gegenprobe) ist nur nötig, falls Option B wieder in Betracht kommt.
-- Die Spikes hinterlassen Artefakte (Container, Caddy-Konfiguration, Firewall-Regeln).
-  Auf einer frischen VM ist das beabsichtigt; `KEEP=1` hält die Verzeichnisse für die
-  Analyse offen.
+- No mTLS, no egress filter beyond the described rules, no rootless Docker.
+- S3 (rootless Docker) is optional and needs its own script.
+- S4 (Dokploy counter-check) is only needed if Option B is considered again.
+- The spikes leave artifacts (containers, Caddy configuration, firewall rules).
+  On a fresh VM this is intentional; `KEEP=1` keeps the directories open for
+  analysis.

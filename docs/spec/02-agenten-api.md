@@ -1,39 +1,39 @@
-# Spezifikation 02: Agenten-API
+# Specification 02: Agent API
 
-Bezug: `docs/intent/ai-ploy.md`, `docs/spec/01-systemarchitektur.md`
+Reference: `docs/intent/ai-ploy.md`, `docs/spec/01-systemarchitektur.md`
 
-Basis-URL: `https://api.<domain>/v1` · Authentifizierung: `Authorization: Bearer aip_<id>_<secret>` · Inhalt: JSON
+Base URL: `https://api.<domain>/v1` · Authentication: `Authorization: Bearer aip_<id>_<secret>` · Content: JSON
 
-## Grundregeln
+## Basic rules
 
-- Umgebungsnamen in der API: `dev`, `preview`, `beta`. In URLs: `dev`, `prev`, `beta`.
-- Namen folgen RFC 1123: `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`. Reserviert sind `ca`, `api`, `www`, `admin`, `auth`, `login`, `sso`, `mail`, `git`, `registry`, `docker`, `aiploy`, `aiploy-selfcheck`.
-- Alle schreibenden Aufrufe sind idempotent oder liefern bei Wiederholung `409 conflict` mit dem vorhandenen Objekt.
-- Jeder Aufruf wird im Audit-Log vermerkt (Token, Aktion, Ressource, Zeit, Status).
+- Environment names in the API: `dev`, `preview`, `beta`. In URLs: `dev`, `prev`, `beta`.
+- Names follow RFC 1123: `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`. Reserved are `ca`, `api`, `www`, `admin`, `auth`, `login`, `sso`, `mail`, `git`, `registry`, `docker`, `aiploy`, `aiploy-selfcheck`.
+- All mutating calls are idempotent or return `409 conflict` with the existing object on repetition.
+- Every call is recorded in the audit log (token, action, resource, time, status).
 
-## Token und Rechte
+## Token and permissions
 
-| Rolle | Rechte |
+| Role | Permissions |
 |---|---|
-| `operator` | alles, einschließlich beta zerstören, beta-Secrets, Backups erstellen und wiederherstellen, Tokens verwalten, Audit-Log lesen |
-| `agent` (global) | Projekte anlegen und löschen (ohne beta), dev und preview anlegen und zerstören, dev mit beliebigem Ref deployen, preview und beta anstoßen, Status und Logs lesen, dev zurückrollen, Secrets für dev und preview setzen |
-| `agent` (Projekt) | wie global, aber nur für ein Projekt; keine Projekte anlegen |
+| `operator` | everything, including destroying beta, beta secrets, creating and restoring backups, managing tokens, reading the audit log |
+| `agent` (global) | create and delete projects (without beta), create and destroy dev and preview, deploy dev with any ref, trigger preview and beta, read status and logs, roll back dev, set secrets for dev and preview |
+| `agent` (project) | like global, but only for one project; cannot create projects |
 
-Ein Agent kann in preview und beta weder den Ref bestimmen noch beta zerstören, beta-Secrets setzen oder Backups wiederherstellen.
+An agent in preview and beta can neither determine the ref nor destroy beta, set beta secrets, or restore backups.
 
-## Endpunkte
+## Endpoints
 
-### Projekte
+### Projects
 
-| Methode | Pfad | Zweck |
+| Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/projects` | Projekt anlegen. Body: `{name, repo_url, default_branch?, compose_path?}` |
-| `GET` | `/projects` | Liste |
-| `GET` | `/projects/{p}` | Projekt mit Umgebungsübersicht |
-| `POST` | `/projects/{p}/verify` | Prüft, ob das Repository lesbar ist |
-| `DELETE` | `/projects/{p}` | Soft-Delete; nur ohne beta, sonst `operator` |
+| `POST` | `/projects` | Create project. Body: `{name, repo_url, default_branch?, compose_path?}` |
+| `GET` | `/projects` | List |
+| `GET` | `/projects/{p}` | Project with environment overview |
+| `POST` | `/projects/{p}/verify` | Checks whether the repository is readable |
+| `DELETE` | `/projects/{p}` | Soft delete; only without beta, otherwise `operator` |
 
-Antwort auf `POST /projects` (privates Repository):
+Response to `POST /projects` (private repository):
 
 ```json
 {
@@ -45,18 +45,18 @@ Antwort auf `POST /projects` (privates Repository):
 }
 ```
 
-Öffentliche Repositories brauchen keinen Schlüssel. Der Hosting-Host erhält nur lesenden Zugriff.
+Public repositories need no key. The hosting host receives read-only access.
 
-### Umgebungen
+### Environments
 
-| Methode | Pfad | Zweck |
+| Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/projects/{p}/environments/{env}` | Umgebung anlegen; löst bei preview und beta den ersten Abgleich aus |
+| `POST` | `/projects/{p}/environments/{env}` | Create environment; triggers the first reconciliation for preview and beta |
 | `GET` | `/projects/{p}/environments/{env}` | Status |
-| `DELETE` | `/projects/{p}/environments/{env}` | Zerstören (beta: `operator`) |
-| `POST` | `/projects/{p}/environments/{env}/reconcile` | Abgleich sofort anstoßen (nur preview und beta) |
+| `DELETE` | `/projects/{p}/environments/{env}` | Destroy (beta: `operator`) |
+| `POST` | `/projects/{p}/environments/{env}/reconcile` | Trigger reconciliation immediately (preview and beta only) |
 
-Statusantwort:
+Status response:
 
 ```json
 {
@@ -75,23 +75,23 @@ Statusantwort:
 
 ### Deployments
 
-| Methode | Pfad | Zweck |
+| Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/projects/{p}/environments/{env}/deployments` | Deployment starten. Body: `{ref?}` |
-| `GET` | `/deployments/{id}` | Status und Fehler |
+| `POST` | `/projects/{p}/environments/{env}/deployments` | Start deployment. Body: `{ref?}` |
+| `GET` | `/deployments/{id}` | Status and errors |
 | `GET` | `/deployments/{id}/logs` | Logs. Query: `stream=build\|run`, `tail=200`, `service=` |
-| `GET` | `/projects/{p}/environments/{env}/deployments` | Liste der letzten Deployments |
+| `GET` | `/projects/{p}/environments/{env}/deployments` | List of recent deployments |
 | `POST` | `/projects/{p}/environments/{env}/rollback` | Body: `{to: "previous" \| "<sha>"}` |
-| `POST` | `/deployments/{id}/cancel` | Laufendes oder wartendes Deployment abbrechen |
+| `POST` | `/deployments/{id}/cancel` | Cancel running or waiting deployment |
 
-Regeln für `ref`:
+Rules for `ref`:
 
-- `dev`: `ref` ist Pflicht (Branch, Tag oder Commit) und muss im Repository existieren.
-- `preview`: `ref` wird ignoriert oder muss `main` sein. Der Soll-Stand ist der HEAD von `main`.
-- `beta`: `ref` wird ignoriert oder muss der neueste Beta-Tag sein. Der Soll-Stand ist der neueste Tag, der auf `v*-beta.*` passt.
-- Ein Deployment auf einen SHA, der bereits gesund läuft, ist ein No-op und liefert das vorhandene Deployment.
+- `dev`: `ref` is required (branch, tag, or commit) and must exist in the repository.
+- `preview`: `ref` is ignored or must be `main`. The desired state is the HEAD of `main`.
+- `beta`: `ref` is ignored or must be the newest beta tag. The desired state is the newest tag matching `v*-beta.*`.
+- A deployment to a SHA that is already running healthily is a no-op and returns the existing deployment.
 
-Antwort auf `GET /deployments/{id}` bei Fehlschlag:
+Response to `GET /deployments/{id}` on failure:
 
 ```json
 {
@@ -100,8 +100,8 @@ Antwort auf `GET /deployments/{id}` bei Fehlschlag:
     "source": "agent", "state": "failed", "phase": "building",
     "error": {
       "code": "build_failed",
-      "message": "Build für Service web fehlgeschlagen",
-      "hint": "Letzte Zeilen des Build-Logs prüfen; vollständiges Log unter /deployments/dep_7f4/logs?stream=build",
+      "message": "Build for service web failed",
+      "hint": "Check the last lines of the build log; full log at /deployments/dep_7f4/logs?stream=build",
       "details": { "service": "web", "tail": ["ERROR: failed to solve: process \"/bin/sh -c npm ci\" did not complete successfully: exit code 1"] }
     },
     "started_at": "2026-12-19T18:10:02Z", "finished_at": "2026-12-19T18:10:41Z"
@@ -109,78 +109,78 @@ Antwort auf `GET /deployments/{id}` bei Fehlschlag:
 }
 ```
 
-Rollback: In `dev` darf der Agent auf `previous` oder einen beliebigen früheren SHA rollen. In `preview` und `beta` ist nur ein SHA erlaubt, der in dieser Umgebung schon einmal erfolgreich lief; die Umgebung bleibt dann gepinnt, bis sich der Soll-Stand ändert.
+Rollback: In `dev`, the agent may roll back to `previous` or any earlier SHA. In `preview` and `beta`, only a SHA that has already run successfully in that environment is allowed; the environment then remains pinned until the desired state changes.
 
 ### Secrets
 
-| Methode | Pfad | Zweck |
+| Method | Path | Purpose |
 |---|---|---|
-| `PUT` | `/projects/{p}/environments/{env}/secrets` | Body: `{"secrets": {"KEY": "value", "ALT": null}}`; `null` löscht |
-| `GET` | `/projects/{p}/environments/{env}/secrets` | Nur Schlüsselnamen, keine Werte |
+| `PUT` | `/projects/{p}/environments/{env}/secrets` | Body: `{"secrets": {"KEY": "value", "ALT": null}}`; `null` deletes |
+| `GET` | `/projects/{p}/environments/{env}/secrets` | Key names only, no values |
 
-Schlüssel: `^[A-Z][A-Z0-9_]{0,63}$`. Gesperrt sind `AIPLOY_*`, `DOCKER_*`, `COMPOSE_*`, `PATH`, `HOME`, `USER`. Werte werden nie zurückgegeben und nie geloggt.
+Keys: `^[A-Z][A-Z0-9_]{0,63}$`. Blocked are `AIPLOY_*`, `DOCKER_*`, `COMPOSE_*`, `PATH`, `HOME`, `USER`. Values are never returned and never logged.
 
 ### Backups (beta)
 
-| Methode | Pfad | Recht |
+| Method | Path | Permission |
 |---|---|---|
 | `GET` | `/projects/{p}/environments/beta/backups` | `agent` |
 | `POST` | `/projects/{p}/environments/beta/backups` | `operator` |
 | `POST` | `/projects/{p}/environments/beta/backups/{id}/restore` | `operator` |
 
-### Plattform
+### Platform
 
-| Methode | Pfad | Recht |
+| Method | Path | Permission |
 |---|---|---|
-| `GET` | `/ping` | ohne Token, liefert nur `{"ok": true}` |
-| `GET` | `/health` | `agent`; Status von Docker, Caddy, DNS, Platte |
-| `GET` | `/whoami` | `agent`; Name, Umfang, Rechte des Tokens |
-| `GET` | `/overview` | `operator`; alle Projekte und Umgebungen |
+| `GET` | `/ping` | without token, returns only `{"ok": true}` |
+| `GET` | `/health` | `agent`; status of Docker, Caddy, DNS, disk |
+| `GET` | `/whoami` | `agent`; name, scope, permissions of the token |
+| `GET` | `/overview` | `operator`; all projects and environments |
 | `GET` | `/audit` | `operator` |
 | `POST` `GET` `DELETE` | `/tokens`, `/tokens/{id}` | `operator` |
 
-## Fehler
+## Errors
 
-Einheitliches Format:
+Uniform format:
 
 ```json
 { "error": { "code": "policy_violation", "message": "…", "hint": "…", "details": { } } }
 ```
 
-| Code | HTTP | Bedeutung |
+| Code | HTTP | Meaning |
 |---|---|---|
-| `unauthorized` | 401 | Token fehlt, ist ungültig oder widerrufen |
-| `forbidden` | 403 | Token darf diese Aktion nicht |
-| `not_found` | 404 | Projekt, Umgebung oder Deployment existiert nicht |
-| `invalid_name` | 400 | Name verletzt die Namensregeln |
-| `reserved_name` | 409 | Name ist reserviert |
-| `project_exists` | 409 | Projekt existiert bereits |
-| `conflict` | 409 | Zustand erlaubt die Aktion nicht |
-| `ref_not_allowed` | 409 | Ref ist in dieser Umgebung nicht wählbar |
-| `repo_unreadable` | 424 | Repository nicht lesbar; meist fehlt der Deploy-Key |
-| `policy_violation` | 422 | Compose-Datei verletzt die Policy; `details.violations` listet Service, Regel und Wert |
-| `quota_exceeded` | 429 | Quote oder Plattenlimit erreicht |
-| `rate_limited` | 429 | Rate-Limit |
-| `build_failed` | 200 im Deployment-Status | Build fehlgeschlagen |
-| `start_failed` | 200 | Start fehlgeschlagen |
-| `health_check_failed` | 200 | Health-Check fehlgeschlagen; `details` enthält Versuche und letzte Antwort |
-| `internal` | 500 | unerwarteter Fehler |
+| `unauthorized` | 401 | Token missing, invalid, or revoked |
+| `forbidden` | 403 | Token is not allowed to perform this action |
+| `not_found` | 404 | Project, environment, or deployment does not exist |
+| `invalid_name` | 400 | Name violates the naming rules |
+| `reserved_name` | 409 | Name is reserved |
+| `project_exists` | 409 | Project already exists |
+| `conflict` | 409 | State does not allow the action |
+| `ref_not_allowed` | 409 | Ref is not selectable in this environment |
+| `repo_unreadable` | 424 | Repository not readable; usually the deploy key is missing |
+| `policy_violation` | 422 | Compose file violates the policy; `details.violations` lists service, rule, and value |
+| `quota_exceeded` | 429 | Quota or disk limit reached |
+| `rate_limited` | 429 | Rate limit |
+| `build_failed` | 200 in deployment status | Build failed |
+| `start_failed` | 200 | Start failed |
+| `health_check_failed` | 200 | Health check failed; `details` contains attempts and last response |
+| `internal` | 500 | unexpected error |
 
-Build-, Start- und Health-Fehler sind kein HTTP-Fehler des Deployments: Der Aufruf wird mit `202` angenommen, das Ergebnis steht im Deployment-Status.
+Build, start, and health errors are not HTTP errors of the deployment: the call is accepted with `202`, the result appears in the deployment status.
 
-## Quoten und Rate-Limits
+## Quotas and rate limits
 
-- Pro Token: 120 Leseaufrufe und 20 Schreibaufrufe pro Minute.
-- Pro Projekt: höchstens 3 Umgebungen, 50 Deployments pro Tag.
-- Pro Token: höchstens 50 Projekte.
-- Pro Stack: höchstens 10 Services, 6 Replikate insgesamt.
-- Platte: ab 92 % Füllstand werden neue Deployments mit `quota_exceeded` abgelehnt.
+- Per token: 120 read calls and 20 write calls per minute.
+- Per project: at most 3 environments, 50 deployments per day.
+- Per token: at most 50 projects.
+- Per stack: at most 10 services, 6 replicas total.
+- Disk: from 92% fill level, new deployments are rejected with `quota_exceeded`.
 
-## MCP-Werkzeuge
+## MCP tools
 
-Der MCP-Server (`aiploy mcp`, stdio) bildet die REST-Endpunkte als Werkzeuge ab:
+The MCP server (`aiploy mcp`, stdio) maps the REST endpoints as tools:
 
-| Werkzeug | Eingabe | Aufruf |
+| Tool | Input | Call |
 |---|---|---|
 | `aiploy_project_create` | `name`, `repo_url`, `default_branch?` | `POST /projects` |
 | `aiploy_project_verify` | `project` | `POST /projects/{p}/verify` |
@@ -189,20 +189,20 @@ Der MCP-Server (`aiploy mcp`, stdio) bildet die REST-Endpunkte als Werkzeuge ab:
 | `aiploy_env_deploy` | `project`, `env`, `ref?` | `POST …/deployments` |
 | `aiploy_env_status` | `project`, `env` | `GET …/environments/{env}` |
 | `aiploy_deployment_status` | `deployment_id` | `GET /deployments/{id}` |
-| `aiploy_env_logs` | `project`, `env`, `stream`, `tail?`, `service?` | `GET /deployments/{id}/logs` oder letzte Deployment-Logs |
+| `aiploy_env_logs` | `project`, `env`, `stream`, `tail?`, `service?` | `GET /deployments/{id}/logs` or last deployment logs |
 | `aiploy_env_rollback` | `project`, `env`, `to?` | `POST …/rollback` |
 | `aiploy_env_destroy` | `project`, `env` | `DELETE …/environments/{env}` |
 | `aiploy_secret_set` | `project`, `env`, `secrets` | `PUT …/secrets` |
 | `aiploy_whoami` | – | `GET /whoami` |
 
-Fehler werden als `isError` mit Code, Message, Hint und Details zurückgegeben, damit der Agent ohne zweiten Aufruf weiß, was zu tun ist.
+Errors are returned as `isError` with code, message, hint, and details, so the agent knows what to do without a second call.
 
-## Typischer Ablauf eines Agenten
+## Typical flow of an agent
 
-1. Repository anlegen und `compose.yaml`, `aiploy.yaml` sowie Code pushen.
-2. `aiploy_project_create` → Deploy-Key und Befehl erhalten; `gh repo deploy-key add …` ausführen.
-3. `aiploy_project_verify` → Repository lesbar.
-4. `aiploy_env_deploy {env: "dev", ref: "<branch>"}` → Deployment-ID.
-5. `aiploy_deployment_status` bis `succeeded` → HTTPS-URL.
-6. Bei `failed`: `aiploy_env_logs` lesen, korrigieren, erneut deployen.
-7. Nach dem Merge auf `main`: `aiploy_env_deploy {env: "preview"}` stößt den Abgleich an; ohne Anstoß holt der Reconciler den Stand spätestens im nächsten Intervall.
+1. Create repository and push `compose.yaml`, `aiploy.yaml`, and code.
+2. `aiploy_project_create` → receive deploy key and command; run `gh repo deploy-key add …`.
+3. `aiploy_project_verify` → repository readable.
+4. `aiploy_env_deploy {env: "dev", ref: "<branch>"}` → deployment ID.
+5. `aiploy_deployment_status` until `succeeded` → HTTPS URL.
+6. On `failed`: read `aiploy_env_logs`, fix, deploy again.
+7. After the merge to `main`: `aiploy_env_deploy {env: "preview"}` triggers the reconciliation; without a trigger, the reconciler picks up the state at the latest in the next interval.

@@ -1,65 +1,65 @@
-# Recherche: Bausteine für den Eigenbau (Stand 2026-12-19)
+# Research: Building blocks for the in-house build (as of 2026-12-19)
 
-Markierung: **V** = in offizieller Doku oder im Quelltext gelesen, **U** = ungeprüft oder aus dem Gedächtnis.
+Marking: **V** = read in official docs or in source, **U** = unverified or from memory.
 
 ## 1. Docker Engine, Compose, BuildKit
 
-- Unterstützte Debian-Versionen laut Docker-Doku: Debian 13 (trixie, stable) und Debian 12 (bookworm, oldstable) — https://docs.docker.com/engine/install/debian/ (**V**).
-- Unterstützte Ubuntu-Versionen: 26.04 LTS (resolute), 24.04 LTS (noble), 22.04 LTS (jammy), 26.10 — https://docs.docker.com/engine/install/ubuntu/ (**V**).
-- Aktuelle Versionen im Dezember 2026: Engine 29.10.x, Compose v5.8.x, Buildx 0.39.x (mehrere unabhängige Testberichte, **U**).
-- Das Komfortskript `get.docker.com` wird von Docker ausdrücklich **nicht** für Produktion empfohlen (https://docs.docker.com/engine/install/ubuntu/, https://get.docker.com) (**V**). Der eigene Installer legt deshalb den Signierschlüssel und die Quelle im deb822-Format selbst an, wie in der Doku beschrieben (**V**).
-- Docker 29 akzeptiert keine API-Versionen älter als 1.44; ältere Werkzeuge am Socket (z. B. ältere Traefik-Versionen) brechen (Drittquelle, **U**).
-- Docker 29 nutzt standardmäßig den containerd-Image-Store (Drittquelle, **U**).
-- Veröffentlichte Container-Ports umgehen ufw; Docker verweist dafür auf die Kette `DOCKER-USER` (https://docs.docker.com/engine/network/packet-filtering-firewalls/) (**V**). Seit Docker 28 sind auf `127.0.0.1` veröffentlichte Ports nicht mehr aus dem Netzsegment erreichbar (Drittquelle, **U**).
-- Debian-Pakete `docker.io` (26.1.5) und Ubuntu-Pakete (29.1.3) hinken dem offiziellen Repository hinterher (**U**, mehrere Drittquellen).
+- Supported Debian versions per Docker docs: Debian 13 (trixie, stable) and Debian 12 (bookworm, oldstable) — https://docs.docker.com/engine/install/debian/ (**V**).
+- Supported Ubuntu versions: 26.04 LTS (resolute), 24.04 LTS (noble), 22.04 LTS (jammy), 26.10 — https://docs.docker.com/engine/install/ubuntu/ (**V**).
+- Current versions in December 2026: Engine 29.10.x, Compose v5.8.x, Buildx 0.39.x (several independent test reports, **U**).
+- The convenience script `get.docker.com` is explicitly **not** recommended for production by Docker (https://docs.docker.com/engine/install/ubuntu/, https://get.docker.com) (**V**). The own installer therefore creates the signing key and the source in deb822 format itself, as described in the docs (**V**).
+- Docker 29 accepts no API versions older than 1.44; older tools on the socket (e.g. older Traefik versions) break (third-party source, **U**).
+- Docker 29 uses the containerd image store by default (third-party source, **U**).
+- Published container ports bypass ufw; Docker refers for this to the `DOCKER-USER` chain (https://docs.docker.com/engine/network/packet-filtering-firewalls/) (**V**). Since Docker 28, ports published on `127.0.0.1` are no longer reachable from the network segment (third-party source, **U**).
+- Debian packages `docker.io` (26.1.5) and Ubuntu packages (29.1.3) lag behind the official repository (**U**, several third-party sources).
 
 ## 2. Reverse Proxy
 
-**Caddy** (Empfehlung)
+**Caddy** (recommendation)
 
-- `tls internal` stellt Zertifikate aus einer eigenen lokalen CA aus: Root plus Intermediate, gespeichert unter `pki/authorities/local` im Datenverzeichnis. Root-Laufzeit 3600 Tage, Intermediate 7 Tage (**V**, https://caddyserver.com/docs/caddyfile/directives/tls, https://caddyserver.com/docs/automatic-https). Blattzertifikate sind kurzlebig (12 Stunden, Drittquelle, **U**) und werden automatisch erneuert.
-- `caddy trust` und `caddy untrust` installieren bzw. entfernen das Root-Zertifikat in den lokalen Trust-Stores; `skip_install_trust` verhindert die automatische Installation (**V**).
-- Die PKI-Optionen erlauben eine eigene Root oder ein von einer externen Root signiertes Intermediate (`root`, `intermediate`) (**V**, https://caddyserver.com/docs/caddyfile/options). Damit lässt sich der Root-Schlüssel offline halten.
-- `local_certs` schaltet global auf die interne CA um (**V**).
-- Caddy besitzt eine Admin-API (Standard `localhost:2019`), über die `caddy trust` das Root-Zertifikat abruft (**V**, `modules/caddypki/command.go`). Über dieselbe API lässt sich die Konfiguration zur Laufzeit ersetzen.
-- `acme_server` macht Caddy selbst zur ACME-Stelle für andere Server (**V**, Doku, zitiert in einem Fachartikel).
-- Aktuelle Version 2.11.x (Drittquelle, **U**).
+- `tls internal` issues certificates from an own local CA: root plus intermediate, stored under `pki/authorities/local` in the data directory. Root lifetime 3600 days, intermediate 7 days (**V**, https://caddyserver.com/docs/caddyfile/directives/tls, https://caddyserver.com/docs/automatic-https). Leaf certificates are short-lived (12 hours, third-party source, **U**) and are renewed automatically.
+- `caddy trust` and `caddy untrust` install or remove the root certificate in the local trust stores; `skip_install_trust` prevents the automatic installation (**V**).
+- The PKI options allow an own root or an intermediate signed by an external root (`root`, `intermediate`) (**V**, https://caddyserver.com/docs/caddyfile/options). This allows keeping the root key offline.
+- `local_certs` switches globally to the internal CA (**V**).
+- Caddy has an admin API (default `localhost:2019`) through which `caddy trust` fetches the root certificate (**V**, `modules/caddypki/command.go`). Through the same API the configuration can be replaced at runtime.
+- `acme_server` makes Caddy itself an ACME authority for other servers (**V**, docs, quoted in a technical article).
+- Current version 2.11.x (third-party source, **U**).
 
-**Traefik** — Datei-Provider für statische Zertifikate, ACME-Resolver mit `caServer` für interne ACME-Stellen, Docker- und Swarm-Provider über Labels. Keine allgemeine Admin-API für dynamische Router; Änderungen laufen über Dateien, Labels oder Key-Value-Stores (**U**). Für „Agents legen zur Laufzeit Hosts an" ist Caddy einfacher.
+**Traefik** — file provider for static certificates, ACME resolver with `caServer` for internal ACME authorities, Docker and Swarm provider via labels. No general admin API for dynamic routers; changes go through files, labels or key-value stores (**U**). For "agents create hosts at runtime", Caddy is simpler.
 
 ## 3. PKI
 
-- Caddy `tls internal` ist für v1 ausreichend: keine zusätzliche CA-Software, Zertifikate pro Host, automatische Erneuerung.
-- `step-ca` (Smallstep) ist die Alternative, wenn eine eigenständige ACME-Stelle oder eine Offline-Root mit Intermediate gebraucht wird. Caddy nutzt intern ohnehin Smallstep-Bibliotheken (**V**, Caddy-Doku).
-- Für die spätere Härtung: Root offline erzeugen, dem Host nur ein Intermediate geben (Caddy-PKI-Optionen `root`/`intermediate`).
+- Caddy `tls internal` is sufficient for v1: no additional CA software, certificates per host, automatic renewal.
+- `step-ca` (Smallstep) is the alternative when a standalone ACME authority or an offline root with intermediate is needed. Caddy uses Smallstep libraries internally anyway (**V**, Caddy docs).
+- For later hardening: create root offline, give the host only an intermediate (Caddy PKI options `root`/`intermediate`).
 
 ## 4. DNS
 
-- dnsmasq aus den Debian-/Ubuntu-Quellen genügt für eine lokale Wildcard-Zone: `address=/<domain>/<ip>` und `address=/dev.<domain>/<ip>` usw. (**U**).
-- CoreDNS ist die Alternative, braucht aber eine Zonendatei oder das `template`-Plugin (**U**).
-- Auf Ubuntu blockiert der Stub-Listener von systemd-resolved (`127.0.0.53:53`) einen DNS-Dienst auf Port 53; Lösung: `DNSStubListener=no` oder Bindung nur an die LAN-IP (**U**).
-- Rekursion muss auf das LAN beschränkt werden, sonst ist der Dienst ein offener Resolver (**U**).
+- dnsmasq from the Debian/Ubuntu sources suffices for a local wildcard zone: `address=/<domain>/<ip>` and `address=/dev.<domain>/<ip>` etc. (**U**).
+- CoreDNS is the alternative, but needs a zone file or the `template` plugin (**U**).
+- On Ubuntu the stub listener of systemd-resolved (`127.0.0.53:53`) blocks a DNS service on port 53; solution: `DNSStubListener=no` or binding only to the LAN IP (**U**).
+- Recursion must be restricted to the LAN, otherwise the service is an open resolver (**U**).
 
-## 5. TLS-Regeln für das URL-Schema
+## 5. TLS rules for the URL scheme
 
-- Ein Wildcard-Zertifikat deckt genau eine Label-Ebene ab: `*.<domain>` gilt für `<project>.<domain>`, nicht für `<project>.dev.<domain>` (**U**, RFC 6125/9525). Für das Schema braucht es entweder Zertifikate pro Host oder ein SAN-Zertifikat mit mehreren Wildcards.
-- Caddy `tls internal` stellt pro Host eigene Zertifikate aus; damit ist das Problem umgangen (**V**).
-- HSTS-Preload: `.dev` und `.app` sind vorgeladen, `.internal`, `.home.arpa` und `.local` nicht (**V**, https://hstspreload.org/api/v2/status?domain=dev usw.). Unter einer vorgeladenen TLD erzwingen Browser HTTPS und lassen keine Zertifikatsfehler umgehen; mit eigener CA müssen Clients die CA installiert haben, sonst ist die Domain unerreichbar.
-- `.local` ist für mDNS reserviert und kollidiert mit Avahi/Bonjour; `.internal` (RFC 9476) und `.home.arpa` (RFC 8375) sind für private Netze vorgesehen (**U**).
+- A wildcard certificate covers exactly one label level: `*.<domain>` applies to `<project>.<domain>`, not to `<project>.dev.<domain>` (**U**, RFC 6125/9525). For the scheme, either per-host certificates or a SAN certificate with multiple wildcards are needed.
+- Caddy `tls internal` issues its own certificates per host; thus the problem is avoided (**V**).
+- HSTS preload: `.dev` and `.app` are preloaded, `.internal`, `.home.arpa` and `.local` are not (**V**, https://hstspreload.org/api/v2/status?domain=dev etc.). Under a preloaded TLD browsers enforce HTTPS and do not allow bypassing certificate errors; with an own CA, clients must have the CA installed, otherwise the domain is unreachable.
+- `.local` is reserved for mDNS and collides with Avahi/Bonjour; `.internal` (RFC 9476) and `.home.arpa` (RFC 8375) are intended for private networks (**U**).
 
-## 6. Begleitkomponenten
+## 6. Accompanying components
 
-- **Container-Registry**: für Rollback genügt es, Images lokal mit Commit-SHA zu taggen und die letzten N Stände zu behalten. Eine Registry (registry:2, Zot) wird erst nötig, wenn der Host neu aufgebaut wird oder mehrere Hosts dieselben Images brauchen (**U**).
-- **Volume-Backups**: restic (verschlüsselt, deduplizierend) mit lokalem Repository oder S3/SFTP-Ziel (**U**).
-- **Ref-Polling**: `git ls-remote` liefert den HEAD einer Branch ohne API-Limit; für Tags mit Datum braucht es `git fetch --tags` plus `git for-each-ref --sort=-creatordate` oder die GitHub-API mit `published_at` (**U**).
-- **GitHub Deploy Keys** sind pro Repository und standardmäßig nur lesend (**U**).
+- **Container registry**: for rollback it suffices to tag images locally with commit SHA and keep the last N states. A registry (registry:2, Zot) becomes necessary only when the host is rebuilt or multiple hosts need the same images (**U**).
+- **Volume backups**: restic (encrypted, deduplicating) with local repository or S3/SFTP target (**U**).
+- **Ref polling**: `git ls-remote` delivers the HEAD of a branch without API limit; for dated tags, `git fetch --tags` plus `git for-each-ref --sort=-creatordate` or the GitHub API with `published_at` are needed (**U**).
+- **GitHub deploy keys** are per repository and read-only by default (**U**).
 
-## Stolpersteine für den Einzeiler-Installer
+## Pitfalls for the one-liner installer
 
-1. Ports 80/443 müssen frei sein; ein vorhandener Webserver oder Docker-Container auf diesen Ports bricht die Installation ab.
-2. systemd-resolved auf Ubuntu und Port 53 (siehe oben).
-3. Debian-Pakete `docker.io`, `containerd`, `runc` müssen vor der Installation aus dem Docker-Repository entfernt werden (**V**, Docker-Doku).
-4. Docker und nftables: Firewallregeln müssen über `iptables`/`DOCKER-USER` laufen, nicht über nft-Tabellen (**V**, Docker-Doku).
-5. Die erste Verbindung zur eigenen CA ist ungeprüft (TOFU), solange der Client die CA noch nicht kennt. Der Installer muss den Fingerprint der Root-CA ausgeben, und der Client-Installer muss ihn prüfen.
-6. Ohne `ca-certificates curl gnupg` schlägt schon der erste Schritt fehl; die Pakete müssen vorab installiert werden.
-7. Auf frischen Cloud-Images läuft oft kein Firewall-Dienst; die DOCKER-USER-Regeln müssen aktiv gesetzt werden, sonst erreichen Container das LAN.
+1. Ports 80/443 must be free; an existing web server or Docker container on these ports aborts the installation.
+2. systemd-resolved on Ubuntu and port 53 (see above).
+3. Debian packages `docker.io`, `containerd`, `runc` must be removed before installation from the Docker repository (**V**, Docker docs).
+4. Docker and nftables: firewall rules must run via `iptables`/`DOCKER-USER`, not via nft tables (**V**, Docker docs).
+5. The first connection to the own CA is unverified (TOFU) as long as the client does not yet know the CA. The installer must output the fingerprint of the root CA, and the client installer must verify it.
+6. Without `ca-certificates curl gnupg` the first step already fails; the packages must be installed in advance.
+7. On fresh cloud images often no firewall service runs; the DOCKER-USER rules must be actively set, otherwise containers reach the LAN.

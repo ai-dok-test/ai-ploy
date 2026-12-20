@@ -1,174 +1,174 @@
-# Spezifikation 06: Sicherheit
+# Specification 06: Security
 
-Bezug: `docs/intent/ai-ploy.md`, `docs/spec/01-systemarchitektur.md`, `docs/spec/04-deployments.md`, `docs/plan/verifikation.md`
+Reference: `docs/intent/ai-ploy.md`, `docs/spec/01-systemarchitektur.md`, `docs/spec/04-deployments.md`, `docs/plan/verifikation.md`
 
-## Schutzgüter
+## Assets
 
-| Schutzgut | Warum wichtig |
+| Asset | Why important |
 |---|---|
-| Host der Hosting-Maschine (root, Docker-Socket) | wer den Host kontrolliert, kontrolliert alles darauf |
-| Schlüssel der internen CA | wer ihn hat, kann Zertifikate für jeden Namen ausstellen, dem die Clients vertrauen |
-| Secrets der Umgebungen | Datenbank-Passwörter, API-Schlüssel der Projekte |
-| Daten der beta-Umgebungen | einziger Zustand, der sich nicht aus Git wiederherstellen lässt |
-| API-Tokens | Zugang der Agents zur Plattform |
-| Deploy-Keys | Zugang des Hosts zu den Repositories |
-| Quelltext in den Repositories | Eigentum des Betreibers |
-| LAN-Clients, die der CA vertrauen | sie verlassen sich auf die Zertifikate des Hosts |
+| Host of the hosting machine (root, Docker socket) | whoever controls the host controls everything on it |
+| Key of the internal CA | whoever has it can issue certificates for any name the clients trust |
+| Secrets of the environments | database passwords, API keys of the projects |
+| Data of the beta environments | the only state that cannot be restored from Git |
+| API tokens | agents' access to the platform |
+| Deploy keys | host's access to the repositories |
+| Source code in the repositories | operator's property |
+| LAN clients that trust the CA | they rely on the host's certificates |
 
-## Vertrauensgrenzen
+## Trust Boundaries
 
 ```
-Agent-Maschine (Agent, MCP-Client, Token, Git-Zugang)
-      │  Grenze 1: HTTPS-API mit Token
+Agent machine (agent, MCP client, token, Git access)
+      │  Boundary 1: HTTPS API with token
       ▼
-aiployd (Rechte, Policy, Validierung)          Caddy (TLS, Routing, CA)
-      │  Grenze 2: Docker-Socket, Dateisystem        ▲
-      ▼                                              │  Grenze 4: Client ↔ Umgebung
-Container einer Umgebung ── Grenze 3: Stack ↔ Stack, Container ↔ Host/LAN
+aiployd (permissions, policy, validation)          Caddy (TLS, routing, CA)
+      │  Boundary 2: Docker socket, filesystem        ▲
+      ▼                                              │  Boundary 4: client ↔ environment
+Container of an environment ── Boundary 3: stack ↔ stack, container ↔ host/LAN
 ```
 
-Grundsätze:
+Principles:
 
-- **Deny by default.** Policy, Netze und Rechte erlauben nur, was ausdrücklich vorgesehen ist.
-- **Der Agent ist für den Host nicht vertrauenswürdig**, für seinen eigenen Code schon. Er darf in seiner Umgebung alles, auf dem Host nichts.
-- **Der Host ist root.** Geheimnisse, die auf dem Host liegen, sind für den Host nicht geheim; sie sind nur vor dem Agenten und vor Containern geschützt.
-- **Production ist physisch getrennt.** Auf dieser Maschine liegen keine Produktionsgeheimnisse.
-- **Je höher die Stufe, desto weniger Rechte.** dev: Agent entscheidet. preview und beta: Soll-Stand kommt aus Git. production: Mensch.
+- **Deny by default.** Policy, networks and permissions allow only what is explicitly intended.
+- **The agent is not trusted for the host**, but is trusted for its own code. It may do anything in its environment, nothing on the host.
+- **The host is root.** Secrets on the host are not secret from the host; they are protected only from the agent and from containers.
+- **Production is physically separated.** No production secrets reside on this machine.
+- **The higher the stage, the fewer the permissions.** dev: agent decides. preview and beta: desired state comes from Git. production: human.
 
-## Bedrohungen und Maßnahmen
+## Threats and Measures
 
-### T1: Böswillige Compose-Datei
+### T1: Malicious Compose File
 
-Szenario: Ein Agent schreibt — absichtlich oder nach einer Prompt-Injection — eine Compose-Datei, die `privileged`, einen Socket-Mount, das Host-Netz oder fremde Volumes verlangt. Auswirkung: Root auf dem Host, Zerstörung oder Auslesen anderer Stacks.
+Scenario: An agent writes — intentionally or after a prompt injection — a compose file requesting `privileged`, a socket mount, the host network or foreign volumes. Impact: root on the host, destruction or exfiltration of other stacks.
 
-Maßnahmen: Policy-Validator gegen die aufgelöste Konfiguration (`docs/spec/04-deployments.md`); Override setzt gefährliche Felder mit `!reset` zurück; keine veröffentlichten Ports außer dem einen Loopback-Port des Web-Service; keine Host-Namespaces; kein `cap_add`; kein `security_opt`; keine externen Netze oder Volumes; Bind-Mounts nur relativ und nach Symlink-Auflösung innerhalb des Checkouts; Image-Herkunft geprüft; Docker-Standardprofile für seccomp und AppArmor; `no-new-privileges`; `cap_drop: NET_RAW`.
+Measures: policy validator against the resolved configuration (`docs/spec/04-deployments.md`); override resets dangerous fields with `!reset`; no published ports except the one loopback port of the web service; no host namespaces; no `cap_add`; no `security_opt`; no external networks or volumes; bind mounts relative only and within the checkout after symlink resolution; image origin checked; Docker default profiles for seccomp and AppArmor; `no-new-privileges`; `cap_drop: NET_RAW`.
 
-Restrisiko: Schwachstellen im Kernel oder in der Container-Laufzeit, die einen Ausbruch trotz dieser Vorgaben erlauben; Images mit bekannten Schwachstellen.
+Residual risk: vulnerabilities in the kernel or container runtime that allow an escape despite these rules; images with known vulnerabilities.
 
-Nachweis: SEC-01 (Korpus böswilliger Compose-Dateien), SEC-02 (Laufzeitproben aus Containern).
+Evidence: SEC-01 (corpus of malicious compose files), SEC-02 (runtime probes from containers).
 
-### T2: Missbrauch gültiger API-Rechte
+### T2: Misuse of Valid API Permissions
 
-Szenario: Ein Agent mit gültigem Token löscht Projekte, zerstört Umgebungen oder überschreibt Secrets. Auswirkung: Datenverlust in dev und preview, Störung von beta.
+Scenario: An agent with a valid token deletes projects, destroys environments or overwrites secrets. Impact: data loss in dev and preview, disruption of beta.
 
-Maßnahmen: Token-Umfang (global oder pro Projekt); beta nur durch `operator` zerstörbar, beta-Secrets und Backup-Wiederherstellung ebenfalls; Soft-Delete mit Aufbewahrung der Volumes; Audit-Log für jeden Aufruf; Quoten und Rate-Limits; Secrets werden nie zurückgegeben.
+Measures: token scope (global or per project); beta destroyable only by `operator`, likewise beta secrets and backup restore; soft delete with volume retention; audit log for every call; quotas and rate limits; secrets are never returned.
 
-Restrisiko: In dev und preview kann ein Agent mit gültigem Token alles tun, was sein Umfang erlaubt. Ein kompromittiertes Token ist ein vollständiger Verlust von dev und preview. Dagegen: Token widerrufen, Projekt-Scopes vergeben, beta-Backups.
+Residual risk: in dev and preview, an agent with a valid token can do everything its scope allows. A compromised token is a complete loss of dev and preview. Countermeasures: revoke token, grant project scopes, beta backups.
 
-Nachweis: SEC-03 (Rechtematrix), SEC-08 (Geheimnisse).
+Evidence: SEC-03 (permission matrix), SEC-08 (secrets).
 
-### T3: Schadcode in Containern
+### T3: Malicious Code in Containers
 
-Szenario: Eine App oder eine Abhängigkeit versucht, den Host, das LAN, andere Stacks oder die Cloud-Metadaten zu erreichen. Auswirkung: Ausbruch, Angriff auf LAN-Geräte, Datenabfluss.
+Scenario: An app or dependency attempts to reach the host, the LAN, other stacks or cloud metadata. Impact: escape, attack on LAN devices, data exfiltration.
 
-Maßnahmen: Jede Umgebung hat ein eigenes Netz; kein gemeinsames Netz; Firewallregeln in `DOCKER-USER` und `INPUT` verwerfen Verkehr von Containern zum Host, ins LAN, in fremde Docker-Netze und nach 169.254.0.0/16; DNS nur zum Resolver der Plattform; IPv6 für Docker aus; Ressourcenlimits und Prozessgrenzen je Service; Log-Rotation; Plattenwächter.
+Measures: each environment has its own network; no shared network; firewall rules in `DOCKER-USER` and `INPUT` drop traffic from containers to the host, into the LAN, into foreign Docker networks and to 169.254.0.0/16; DNS only to the platform's resolver; IPv6 off for Docker; resource limits and process limits per service; log rotation; disk guard.
 
-Restrisiko: Internet-Zugriff ist erlaubt, damit Apps externe Dienste nutzen können — Datenabfluss ist damit nicht verhindert. Ein Egress-Filter ist eine spätere Erweiterung.
+Residual risk: internet access is allowed so apps can use external services — data exfiltration is therefore not prevented. An egress filter is a later extension.
 
-Nachweis: SEC-02, SEC-05.
+Evidence: SEC-02, SEC-05.
 
-### T4: Angriff während des Builds
+### T4: Attack During the Build
 
-Szenario: Ein Dockerfile erreicht Host-Dienste, das LAN oder Geheimnisse. Auswirkung: wie T3, dazu Diebstahl von Zugangsdaten.
+Scenario: A Dockerfile reaches host services, the LAN or secrets. Impact: as T3, plus theft of credentials.
 
-Maßnahmen: Die Firewallregeln gelten auch für Build-Container; `build.network: host` und `build.extra_hosts` werden abgelehnt; Plattform-Secrets stehen im Build nicht zur Verfügung; Build-Logs sind nur mit Token lesbar; Build-Cache wird regelmäßig geleert.
+Measures: firewall rules also apply to build containers; `build.network: host` and `build.extra_hosts` are rejected; platform secrets are not available in the build; build logs are readable only with a token; build cache is cleared regularly.
 
-Restrisiko: Der Build zieht öffentliche Pakete; deren Kompromittierung liegt in der Verantwortung des Agenten und seiner Abhängigkeiten.
+Residual risk: the build pulls public packages; their compromise is the responsibility of the agent and its dependencies.
 
-Nachweis: SEC-02 (Build-Proben), SEC-01.
+Evidence: SEC-02 (build probes), SEC-01.
 
-### T5: Netzangreifer im LAN
+### T5: Network Attacker in the LAN
 
-Szenario: Jemand im LAN liest Verkehr mit, greift auf ungeschützte Umgebungen zu oder fälscht DNS-Antworten. Auswirkung: Abgriff von Zugangsdaten, unbefugter Zugriff auf preview und beta.
+Scenario: Someone in the LAN eavesdrops on traffic, accesses unprotected environments or spoofs DNS responses. Impact: interception of credentials, unauthorized access to preview and beta.
 
-Maßnahmen: HTTPS mit interner CA für alle Umgebungen und die API; Fingerabdruckprüfung beim ersten Kontakt; Zugangsschutz `token` pro Umgebung (im Modus `public` Pflicht); dnsmasq mit `local-service`, also kein offener Resolver; API nur über HTTPS, Token nie in URLs.
+Measures: HTTPS with internal CA for all environments and the API; fingerprint check on first contact; `token` access protection per environment (mandatory in `public` mode); dnsmasq with `local-service`, i.e. no open resolver; API over HTTPS only, token never in URLs.
 
-Restrisiko: DNS-Antworten lassen sich im LAN fälschen. Ein Angreifer ohne gültiges Zertifikat erzeugt dann einen Zertifikatsfehler, keinen stillen Zugriff. Wer die CA installiert hat, vertraut dem Host.
+Residual risk: DNS responses can be spoofed in the LAN. An attacker without a valid certificate then produces a certificate error, not silent access. Anyone who has installed the CA trusts the host.
 
-Nachweis: SEC-04 (TLS und CA), SEC-06 (Vertrauensanker).
+Evidence: SEC-04 (TLS and CA), SEC-06 (trust anchor).
 
-### T6: Kompromittierter Hosting-Host
+### T6: Compromised Hosting Host
 
-Szenario: Root-Zugriff auf den Host. Auswirkung: CA-Schlüssel, alle Stacks, alle Secrets, Deploy-Keys.
+Scenario: Root access to the host. Impact: CA key, all stacks, all secrets, deploy keys.
 
-Maßnahmen: Deploy-Keys sind nur lesend — der Host kann nichts in Repositories schreiben; Secrets sind im Ruhezustand verschlüsselt; Blattzertifikate sind kurzlebig; Audit-Log; `aiploy backup-state` für die Wiederherstellung.
+Measures: deploy keys are read-only — the host cannot write to repositories; secrets are encrypted at rest; leaf certificates are short-lived; audit log; `aiploy backup-state` for recovery.
 
-Restrisiko: Eine Host-Kompromittierung ist eine CA-Kompromittierung für die Lebensdauer des Intermediate. Eine spätere Härtung hält den Root-Schlüssel offline und gibt dem Host nur ein Intermediate (Caddy-PKI-Optionen `root` und `intermediate`); damit lässt sich nach einem Vorfall ein neues Intermediate ausstellen, ohne die CA auf allen Clients auszutauschen.
+Residual risk: a host compromise is a CA compromise for the lifetime of the intermediate. Later hardening keeps the root key offline and gives the host only an intermediate (Caddy PKI options `root` and `intermediate`); after an incident this allows issuing a new intermediate without replacing the CA on all clients.
 
-Nachweis: SEC-09 (Wiederherstellung), SEC-04.
+Evidence: SEC-09 (recovery), SEC-04.
 
-### T7: Kompromittierte Agent-Maschine
+### T7: Compromised Agent Machine
 
-Szenario: Der Angreifer erhält Token und Git-Zugang. Auswirkung: volle Kontrolle über dev und preview, Zugriff auf die Repositories des Agenten.
+Scenario: The attacker obtains token and Git access. Impact: full control over dev and preview, access to the agent's repositories.
 
-Maßnahmen: Token widerrufbar; Projekt-Scopes; beta-Schutz wie in T2; production liegt nicht auf dieser Maschine.
+Measures: token revocable; project scopes; beta protection as in T2; production is not on this machine.
 
-Restrisiko: Der Verlust von dev und preview ist hinzunehmen; er ist aus Git wiederherstellbar.
+Residual risk: the loss of dev and preview is acceptable; it can be restored from Git.
 
-Nachweis: SEC-03.
+Evidence: SEC-03.
 
 ### T8: Supply Chain
 
-Szenario: Manipuliertes Installationsskript oder Binary, veränderte Paketquellen. Auswirkung: Root auf einer frischen Maschine.
+Scenario: Tampered installation script or binary, modified package sources. Impact: root on a fresh machine.
 
-Maßnahmen: Release-URL mit fester Version; SHA-256-Prüfung aller heruntergeladenen Archive; Docker und Caddy aus offiziellen, GPG-signierten Paketquellen; die Plattform selbst verwendet keine `latest`-Tags; bei `--unattended` automatische Sicherheitsupdates; `--dry-run` zeigt jeden Schritt vorab.
+Measures: release URL with fixed version; SHA-256 verification of all downloaded archives; Docker and Caddy from official, GPG-signed package sources; the platform itself uses no `latest` tags; with `--unattended` automatic security updates; `--dry-run` shows every step in advance.
 
-Restrisiko: `curl | bash` bleibt Vertrauen in das GitHub-Konto des Projekts und in den Release-Prozess. Signierte Releases (GPG oder Sigstore) sind eine spätere Ergänzung.
+Residual risk: `curl | bash` remains trust in the project's GitHub account and in the release process. Signed releases (GPG or Sigstore) are a later addition.
 
-Nachweis: SEC-10 (Prüfsummen und Manipulationsprobe), FEAS-01 (frische Maschinen).
+Evidence: SEC-10 (checksums and tampering test), FEAS-01 (fresh machines).
 
-### T9: Ressourcenerschöpfung
+### T9: Resource Exhaustion
 
-Szenario: Ein Stack frisst Speicher, Prozesse oder Platte. Auswirkung: Host und Plattform fallen aus.
+Scenario: A stack consumes memory, processes or disk. Impact: host and platform go down.
 
-Maßnahmen: Speicher-, CPU- und Prozesslimits je Service, Summengrenzen je Stack; Quoten für Projekte und Deployments; Plattenwächter (85 % leeren, 92 % Deployments ablehnen); Log-Rotation; tägliche Bereinigung von Images und Build-Cache.
+Measures: memory, CPU and process limits per service, aggregate limits per stack; quotas for projects and deployments; disk guard (85% clear, 92% reject deployments); log rotation; daily cleanup of images and build cache.
 
-Restrisiko: Benannte Volumes haben in v1 keine Größenbeschränkung; die Platte kann durch Daten volllaufen. Der Plattenwächter schützt die Plattform, nicht die Daten.
+Residual risk: named volumes have no size limit in v1; the disk can fill up with data. The disk guard protects the platform, not the data.
 
-Nachweis: SEC-05.
+Evidence: SEC-05.
 
-### T10: Namen und Routing
+### T10: Names and Routing
 
-Szenario: Ein Agent legt ein Projekt namens `ca` oder `api` an und übernimmt Plattform-Routen, oder wählt täuschende Namen. Auswirkung: Phishing, Umleitung von Verkehr.
+Scenario: An agent creates a project named `ca` or `api` and takes over platform routes, or chooses deceptive names. Impact: phishing, traffic redirection.
 
-Maßnahmen: Namensregeln nach RFC 1123, nur Kleinbuchstaben, Ziffern und Bindestrich; reservierte Namen; keine Unicode- oder Punycode-Namen; Plattform-Labels sind für Agenten gesperrt.
+Measures: naming rules per RFC 1123, lowercase letters, digits and hyphen only; reserved names; no Unicode or Punycode names; platform labels are locked for agents.
 
-Restrisiko: Verwechslung mit fremden Marken ist über Namen wie `github-login` weiterhin möglich; der Betreiber sieht solche Namen im Audit-Log.
+Residual risk: confusion with foreign brands remains possible via names like `github-login`; the operator sees such names in the audit log.
 
-Nachweis: SEC-07.
+Evidence: SEC-07.
 
-### T11: Geheimnisabfluss über Logs und API
+### T11: Secret Leakage via Logs and API
 
-Szenario: Geheimnisse erscheinen in API-Antworten, Build-Logs oder im Audit-Log.
+Scenario: Secrets appear in API responses, build logs or the audit log.
 
-Maßnahmen: Secrets werden nie zurückgegeben; aiployd protokolliert keine Env-Werte; Build-Logs sind nur mit Token lesbar; das Audit-Log enthält keine Geheimnisse; Warnung, wenn ein `build.args`-Schlüssel einem Secret-Namen entspricht.
+Measures: secrets are never returned; aiployd does not log env values; build logs are readable only with a token; the audit log contains no secrets; warning when a `build.args` key matches a secret name.
 
-Restrisiko: Der Agent kann Geheimnisse in seiner App ausgeben; sie erscheinen dann in den Laufzeit-Logs, die er ohnehin lesen darf.
+Residual risk: the agent can print secrets in its app; they then appear in the runtime logs, which it is allowed to read anyway.
 
-Nachweis: SEC-08.
+Evidence: SEC-08.
 
-## Zugangsschutz für Umgebungen
+## Access Protection for Environments
 
-| Modus | Bedeutung |
+| Mode | Meaning |
 |---|---|
-| `lan` | Nur aus dem LAN erreichbar; jeder im LAN mit installierter CA sieht die Umgebung. Standard im Modus `--exposure lan`. |
-| `token` | Zusätzlich Benutzername `aiploy` und ein Passwort pro Umgebung (Basic-Auth in Caddy). Pflicht im Modus `--exposure public`. |
+| `lan` | Reachable only from the LAN; anyone in the LAN with the CA installed sees the environment. Default in `--exposure lan` mode. |
+| `token` | Additionally username `aiploy` and a password per environment (basic auth in Caddy). Mandatory in `--exposure public` mode. |
 
-Das Passwort steht dem Agenten über die API zu; es schützt vor unbefugten Dritten, nicht vor dem Agenten. In preview und beta dürfen keine echten Produktionsdaten liegen.
+The password is available to the agent via the API; it protects against unauthorized third parties, not against the agent. No real production data may reside in preview and beta.
 
-## Was ausdrücklich nicht geschützt wird
+## What Is Explicitly Not Protected
 
-- **production.** Sie liegt auf einem anderen Server und ist nicht Teil dieser Plattform.
-- **Der Agent vor sich selbst.** In dev und preview darf er seinen eigenen Code und seine eigenen Daten ändern und löschen.
-- **Der Host vor dem Betreiber.** root auf dem Host umgeht jede Plattformregel.
-- **Clients ohne installierte CA.** Sie sehen Zertifikatsfehler und kommen nicht hinein.
+- **production.** It resides on another server and is not part of this platform.
+- **The agent from itself.** In dev and preview it may modify and delete its own code and its own data.
+- **The host from the operator.** root on the host bypasses every platform rule.
+- **Clients without an installed CA.** They see certificate errors and cannot get in.
 
-## Härtungsoptionen für später
+## Hardening Options for Later
 
-1. Root-Schlüssel der CA offline, auf dem Host nur ein Intermediate.
-2. Rootless Docker, falls Spike S3 es hergibt.
-3. Signierte Releases.
-4. Egress-Filter für Container.
-5. GitHub App statt einzelner Deploy-Keys.
-6. mTLS zwischen Agent-Maschine und Host zusätzlich zum Token.
-7. Größenbeschränkung für Volumes (XFS-Projektquoten).
+1. Root key of the CA offline, only an intermediate on the host.
+2. Rootless Docker, if spike S3 permits.
+3. Signed releases.
+4. Egress filter for containers.
+5. GitHub App instead of individual deploy keys.
+6. mTLS between agent machine and host in addition to the token.
+7. Size limit for volumes (XFS project quotas).

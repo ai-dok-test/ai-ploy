@@ -1,33 +1,33 @@
-# Recherche: PaaS-Alternativen (Stand 2026-12-19)
+# Research: PaaS alternatives (as of 2026-12-19)
 
-Markierung: **V** = in offizieller Doku oder im Quelltext gelesen, **U** = ungeprüft oder aus dem Gedächtnis. Geprüft wurde nur, was für die Entscheidung zählt: Einzeiler, Swarm-/Root-Zwang, API und Token-Umfang, Zertifikate für lokale Domains.
+Marking: **V** = read in official docs or in source, **U** = unverified or from memory. Only what matters for the decision was checked: one-liner, Swarm/root compulsion, API and token scope, certificates for local domains.
 
-## Vergleich
+## Comparison
 
-| Kriterium | Dokploy | Coolify | CapRover | Portainer CE | Dokku | Kamal 2 | Eigenbau (Compose + Caddy) |
+| Criterion | Dokploy | Coolify | CapRover | Portainer CE | Dokku | Kamal 2 | In-house build (Compose + Caddy) |
 |---|---|---|---|---|---|---|---|
-| Einzeiler | ja, ohne Prompts (**V**) | ja (**V**) | `docker run` (**V**) | `docker run` (**U**) | Bootstrap-Skript (**V**) | nein, Ruby-Gem + SSH (**U**) | eigener Installer |
-| Swarm/K8s nötig | Swarm (**V**) | nein (**U**) | nein (**U**) | nein (**U**) | nein (**U**) | nein (**U**) | nein |
-| Modell Projekt → Umgebung | ja (**V**) | ja (**U**) | nein, Apps (**U**) | Environments = Docker-Endpunkte (**U**) | nein (**U**) | nein | ja, frei definierbar |
-| API | REST + `x-api-key` (**V**) | REST + Sanctum (**V**) | REST, Token (**U**) | REST + JWT (**U**) | keine, SSH/CLI (**U**) | keine, SSH (**U**) | eigene REST-API |
-| Token auf dev/preview begrenzbar | Benutzerrechte, Granularität offen (**U**) | `abilities` default `['*']` (**V**) | nein (**U**) | CE: Rollen, keine Stack-Ebene (**U**) | nein | nein | ja, per Design |
-| Lokale CA / eigene Zertifikate | nur ACME-Resolver (**V**) | Let's Encrypt (**U**) | Let's Encrypt (**U**) | nein (**U**) | Let's Encrypt, eigene Zertifikate möglich (**U**) | Let's Encrypt (**U**) | Caddy `tls internal` (**V**) |
-| Isolation zwischen Stacks | Opt-in (**V**) | unklar (**U**) | unklar (**U**) | nein (**U**) | nein (**U**) | nein (**U**) | per Compose-Projekt |
+| One-liner | yes, without prompts (**V**) | yes (**V**) | `docker run` (**V**) | `docker run` (**U**) | bootstrap script (**V**) | no, Ruby gem + SSH (**U**) | own installer |
+| Swarm/K8s required | Swarm (**V**) | no (**U**) | no (**U**) | no (**U**) | no (**U**) | no (**U**) | no |
+| Project → environment model | yes (**V**) | yes (**U**) | no, apps (**U**) | environments = Docker endpoints (**U**) | no (**U**) | no | yes, freely definable |
+| API | REST + `x-api-key` (**V**) | REST + Sanctum (**V**) | REST, token (**U**) | REST + JWT (**U**) | none, SSH/CLI (**U**) | none, SSH (**U**) | own REST API |
+| Token limitable to dev/preview | user rights, granularity open (**U**) | `abilities` default `['*']` (**V**) | no (**U**) | CE: roles, no stack level (**U**) | no | no | yes, by design |
+| Local CA / own certificates | only ACME resolver (**V**) | Let's Encrypt (**U**) | Let's Encrypt (**U**) | no (**U**) | Let's Encrypt, own certificates possible (**U**) | Let's Encrypt (**U**) | Caddy `tls internal` (**V**) |
+| Isolation between stacks | opt-in (**V**) | unclear (**U**) | unclear (**U**) | no (**U**) | no (**U**) | no (**U**) | per compose project |
 
-## Einzelbewertung
+## Individual assessment
 
-**Coolify** — `curl -fsSL https://cdn.coollabs.io/coolify/install.sh | bash` (**V**, README). API-Tokens sind Sanctum-Tokens mit `abilities`, beim Erzeugen default `['*']`, gebunden an ein Team (**V**, `app/Models/User.php`). Ein Read-only-Flag wurde im Token-Modell nicht gefunden. Schwerer Stack (Laravel, PostgreSQL, Redis, Soketi, Traefik), keine lokale CA. Für den Intent: geeignet ohne Agenten-Scoping, ungeeignet für lokale Domains.
+**Coolify** — `curl -fsSL https://cdn.coollabs.io/coolify/install.sh | bash` (**V**, README). API tokens are Sanctum tokens with `abilities`, default `['*']` on creation, bound to a team (**V**, `app/Models/User.php`). A read-only flag was not found in the token model. Heavy stack (Laravel, PostgreSQL, Redis, Soketi, Traefik), no local CA. For the intent: suitable without agent scoping, unsuitable for local domains.
 
-**CapRover** — Start als einzelner Container mit eingehängtem Docker-Socket: `docker run -p 80:80 -p 443:443 -p 3000:3000 -v /var/run/docker.sock:/var/run/docker.sock -v /captain:/captain caprover/caprover` (**V**, `caprover-cli`). Kein Umgebungsmodell, keine Token-Begrenzung, keine lokale CA. Für den Intent: ungeeignet.
+**CapRover** — starts as a single container with mounted Docker socket: `docker run -p 80:80 -p 443:443 -p 3000:3000 -v /var/run/docker.sock:/var/run/docker.sock -v /captain:/captain caprover/caprover` (**V**, `caprover-cli`). No environment model, no token restriction, no local CA. For the intent: unsuitable.
 
-**Portainer CE** — läuft als Container mit Docker-Socket. Rollen (Admin, Standard) und Teams, aber keine Berechtigungen pro Stack in der Community-Edition; die Business-Edition ist kommerziell. Für den Intent: ungeeignet.
+**Portainer CE** — runs as a container with Docker socket. Roles (admin, standard) and teams, but no per-stack permissions in the community edition; the business edition is commercial. For the intent: unsuitable.
 
-**Dokku** — `wget -NP . https://dokku.com/install/v0.38.31/bootstrap.sh && sudo DOKKU_TAG=v0.38.31 bash bootstrap.sh`, unbeaufsichtigte Installation dokumentiert (**V**, README). Bedienung über SSH und CLI, keine API, kein Umgebungsmodell. Agents bräuchten SSH-Zugriff auf den Host. Für den Intent: ungeeignet.
+**Dokku** — `wget -NP . https://dokku.com/install/v0.38.31/bootstrap.sh && sudo DOKKU_TAG=v0.38.31 bash bootstrap.sh`, unattended installation documented (**V**, README). Operation via SSH and CLI, no API, no environment model. Agents would need SSH access to the host. For the intent: unsuitable.
 
-**Kamal 2** — deployt per SSH direkt auf Hosts mit Docker, kein zentraler Dienst, keine API. Für den Intent: ungeeignet.
+**Kamal 2** — deploys directly via SSH to hosts with Docker, no central service, no API. For the intent: unsuitable.
 
-**Eigenbau** — Compose v2 als Engine, Caddy als Reverse Proxy mit interner CA, eigene Steuerung. Alle Anforderungen aus dem Intent sind per Design erfüllbar; dafür müssen Deployment, Logs, Status, Health-Checks, Rollback, Secrets, Backups und Aufräumen selbst gebaut werden.
+**In-house build** — Compose v2 as engine, Caddy as reverse proxy with internal CA, own control. All requirements from the intent are satisfiable by design; for that, deployment, logs, status, health checks, rollback, secrets, backups and cleanup must be built in-house.
 
-## Fazit
+## Conclusion
 
-Keine der bestehenden Plattformen erfüllt die beiden Kernanforderungen zusammen: eine für Agents verlässliche, eng begrenzte API und HTTPS mit eigener CA für rein lokale Domains. Die Entscheidung liegt zwischen Dokploy mit eigener API-Schicht und dem Eigenbau; alle anderen Kandidaten fallen aus.
+None of the existing platforms meets the two core requirements together: an API reliable and tightly scoped for agents, and HTTPS with an own CA for purely local domains. The decision lies between Dokploy with an own API layer and the in-house build; all other candidates drop out.

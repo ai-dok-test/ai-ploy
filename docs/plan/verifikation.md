@@ -1,95 +1,95 @@
-# Verifikationsplan
+# Verification Plan
 
-Bezug: `docs/spec/06-sicherheit.md`, `docs/plan/umsetzungsplan.md`
+Reference: `docs/spec/06-sicherheit.md`, `docs/plan/umsetzungsplan.md`
 
-Ziel: Jede Aussage, auf die sich der Plan stützt, bekommt einen Nachweis, der sie bestätigen, einschränken oder widerlegen kann. Nachweise werden automatisiert, wo das geht, und dort wiederholt, wo sich der Code ändert.
+Goal: Every claim on which the plan rests gets evidence that can confirm, qualify or refute it. Evidence is automated where possible and repeated where the code changes.
 
-## Testumgebung
+## Test Environment
 
-Drei VMs in einem isolierten Netz: Agent-Maschine, Hosting-Maschine, Client-Maschine (LAN-Prüfungen, DNS, TLS). Frische Images je Lauf, keine Zwischenstände. Test-Tokens und Test-Domains sind nur für Tests da. Die Testumgebung läuft in CI; die Läufe protokollieren Befehl, Exit-Code und Ausgabe.
+Three VMs in an isolated network: agent machine, hosting machine, client machine (LAN checks, DNS, TLS). Fresh images per run, no intermediate states. Test tokens and test domains exist only for tests. The test environment runs in CI; the runs log command, exit code and output.
 
-## Machbarkeit
+## Feasibility
 
-| ID | Behauptung | Nachweis | Eigentümer |
+| ID | Claim | Evidence | Owner |
 |---|---|---|---|
-| FEAS-01 | Beide Einzeiler initialisieren frische Maschinen ohne vorherigen Git-Clone, nicht-interaktiv | Je Distribution (Debian 12, 13; Ubuntu 22.04, 24.04, 26.04; amd64, dazu arm64 auf Debian 13 und Ubuntu 24.04): Einzeiler ausführen, Exit-Code 0, `aiploy selfcheck` grün; danach Agent-Einzeiler mit `AIPLOY_TOKEN` und `--ca-fingerprint`, `aiploy whoami` erfolgreich | Installer |
-| FEAS-02 | Ein Agent legt ein Projekt an, deployt einen Stack und bekommt eine gesunde HTTPS-URL | Ende-zu-Ende-Lauf über die MCP-Werkzeuge mit einem Beispiel-Repository; `succeeded` in der Deployment-Statusantwort und `curl --cacert root.crt https://<project>.dev.<domain>` liefert 200 | Steuerung, Client |
-| FEAS-03 | preview folgt `main`, beta dem neuesten Beta-Tag; der Agent kann den Ref nicht wählen; ein defekter Commit bricht preview nicht | (a) Commit auf `main` → preview-SHA ändert sich im nächsten Intervall; (b) Tag `v1.0.0-beta.1` → beta-SHA ändert sich; (c) `deploy` mit `ref: feature` auf preview → 409 `ref_not_allowed`; (d) defekter Commit → Rollback, Umgebung `ready`, `last_error` gesetzt; (e) manueller Rollback hält, bis `main` sich ändert; (f) drei Fehlversuche → `blocked`, keine weiteren Versuche bis zum neuen SHA | Steuerung |
-| FEAS-04 | Die Bausteine sind auf den Ziel-Distributionen verfügbar | `apt-cache policy docker-ce docker-compose-plugin caddy dnsmasq restic git` auf jeder frischen VM vor der Installation; Kandidaten stammen aus den offiziellen Quellen | Installer |
-| FEAS-05 | Der Installer ist idempotent, upgradesicher und deinstallierbar | Zweiter Lauf: Exit 0, Token und CA-Fingerabdruck unverändert; `--upgrade`: Migrationen angewendet, Projekte und Umgebungen intakt; `--uninstall`: Dienste weg, Daten da; `--purge`: Daten weg | Installer |
-| FEAS-06 | Beide DNS-Modi funktionieren, und der Resolver ist kein offener Resolver | Vom Client: `dig @<host> foo.dev.<domain>` liefert die Host-IP, `dig @<host> example.org` funktioniert; aus einem Container: `getent hosts api.<domain>`; von einer Quelle außerhalb des LAN: `REFUSED`; auf Ubuntu mit systemd-resolved: keine Portkonflikte, Host löst selbst auf | Installer, Betrieb |
-| FEAS-07 | Die interne CA funktioniert für alle Hosts des Schemas | `curl http://ca.<domain>/root.crt` liefert das PEM; `openssl x509 -noout -fingerprint -sha256` stimmt mit der Installer-Ausgabe überein; ohne CA schlägt `curl` mit Exit 60 fehl, mit CA liefert es 200; SAN enthält den Host; Blattzertifikat ist höchstens 24 Stunden gültig; HTTP leitet für Umgebungen auf HTTPS weiter, für `ca.<domain>` nicht | Steuerung, Installer |
+| FEAS-01 | Both one-liners initialize fresh machines without a prior Git clone, non-interactively | Per distribution (Debian 12, 13; Ubuntu 22.04, 24.04, 26.04; amd64, plus arm64 on Debian 13 and Ubuntu 24.04): run one-liner, exit code 0, `aiploy selfcheck` green; then agent one-liner with `AIPLOY_TOKEN` and `--ca-fingerprint`, `aiploy whoami` successful | Installer |
+| FEAS-02 | An agent creates a project, deploys a stack and gets a healthy HTTPS URL | End-to-end run via the MCP tools with a sample repository; `succeeded` in the deployment status response and `curl --cacert root.crt https://<project>.dev.<domain>` returns 200 | Control, Client |
+| FEAS-03 | preview follows `main`, beta the newest beta tag; the agent cannot choose the ref; a defective commit does not break preview | (a) commit on `main` → preview SHA changes in the next interval; (b) tag `v1.0.0-beta.1` → beta SHA changes; (c) `deploy` with `ref: feature` to preview → 409 `ref_not_allowed`; (d) defective commit → rollback, environment `ready`, `last_error` set; (e) manual rollback holds until `main` changes; (f) three failed attempts → `blocked`, no further attempts until the new SHA | Control |
+| FEAS-04 | The building blocks are available on the target distributions | `apt-cache policy docker-ce docker-compose-plugin caddy dnsmasq restic git` on every fresh VM before installation; candidates come from the official sources | Installer |
+| FEAS-05 | The installer is idempotent, upgrade-safe and uninstallable | Second run: exit 0, token and CA fingerprint unchanged; `--upgrade`: migrations applied, projects and environments intact; `--uninstall`: services gone, data there; `--purge`: data gone | Installer |
+| FEAS-06 | Both DNS modes work, and the resolver is not an open resolver | From the client: `dig @<host> foo.dev.<domain>` returns the host IP, `dig @<host> example.org` works; from a container: `getent hosts api.<domain>`; from a source outside the LAN: `REFUSED`; on Ubuntu with systemd-resolved: no port conflicts, host resolves itself | Installer, Operations |
+| FEAS-07 | The internal CA works for all hosts of the schema | `curl http://ca.<domain>/root.crt` returns the PEM; `openssl x509 -noout -fingerprint -sha256` matches the installer output; without CA `curl` fails with exit 60, with CA it returns 200; SAN contains the host; leaf certificate is valid for at most 24 hours; HTTP redirects to HTTPS for environments, not for `ca.<domain>` | Control, Installer |
 
-Der ACME-Modus braucht eine echte, öffentlich auflösbare Domain und wird manuell geprüft.
+The ACME mode requires a real, publicly resolvable domain and is checked manually.
 
-## Sicherheit
+## Security
 
-| ID | Behauptung | Nachweis | Eigentümer |
+| ID | Claim | Evidence | Owner |
 |---|---|---|---|
-| SEC-01 | Der Policy-Validator lässt keine gefährliche Compose-Datei durch | Unit-Tests über `test/compose-corpus/`: mindestens 30 böswillige Dateien (privileged, Socket-Mount, Host-Netz, `pid: host`, `cap_add`, `devices`, `sysctls`, externe Netze und Volumes, Bind-Mount auf `/etc`, Symlink-Ausbruch, absolutes `env_file`, `build.network: host`, `extra_hosts`, Image von `localhost`, zu viele Replikate, Plattform-Labels, YAML-Anker-Tricks, `!reset` im Agenten-File) werden mit `policy_violation` und benannter Regel abgelehnt; mindestens 10 gutartige Stacks werden akzeptiert; dazu ein Fuzz-Test mit zufälligen Schlüssel-Wert-Kombinationen. Zusatztest: mit abgeschaltetem Validator muss der Override allein die gefährlichen Felder neutralisieren | Sicherheit |
-| SEC-02 | Container erreichen weder andere Stacks noch Host, LAN oder Metadaten | Stapel A (Sonde) und B (Ziel mit Datenbank). Von A aus müssen scheitern: B per Servicenamen und IP, Host-Gateway-Ports einschließlich der API, LAN-Client, 169.254.169.254, der veröffentlichte Loopback-Port von B, der Docker-Socket als Pfad. Dasselbe während eines Builds. Zusätzlich `docker inspect`: `Privileged: false`, `CapAdd` leer, `no-new-privileges` gesetzt, keine Host-Namespaces | Sicherheit |
-| SEC-03 | Token-Rechte werden durchgesetzt und alles wird protokolliert | Tabellenbasierte API-Tests über Rolle, Umfang, Endpunkt und Ziel: Agent darf beta nicht zerstören, keine beta-Secrets setzen, keine Backups wiederherstellen, das Audit-Log nicht lesen (je 403); Projekt-Token sieht fremde Projekte nicht (404); widerrufene und abgelaufene Token → 401; Rate-Limit → 429; für jeden Aufruf existiert ein Audit-Eintrag | Sicherheit |
-| SEC-04 | TLS ist korrekt und ohne Nebenwirkungen | siehe FEAS-07; zusätzlich: kein HSTS-Header auf Umgebungen, gültige Kette, kein Zertifikat für fremde Namen | Steuerung |
-| SEC-05 | Ressourcenlimits schützen den Host | Fork-Bombe wird durch das Prozesslimit gestoppt; Speicherfresser wird im Container beendet; CPU-Fresser bleibt unter dem Limit; Log-Rotation greift; Plattenwächter lehnt bei 92 % neue Deployments ab, die Plattform bleibt erreichbar | Betrieb |
-| SEC-06 | Der erste Kontakt ist gegen Manipulation geschützt | Agent-Installer mit falschem Fingerabdruck bricht ab, bevor der Token gesendet wird; ein simulierter Angreifer, der eine fremde CA ausliefert, führt zum Abbruch; mit richtigem Fingerabdruck läuft die Installation durch; der Token erscheint während der Installation nicht in der Prozessliste | Installer, Sicherheit |
-| SEC-07 | Namen können weder Plattform-Routen noch Sonderzeichen missbrauchen | Unit-Tests: gültige Namen akzeptiert; `CA`, `ca`, `api`, `a_b`, `-x`, `x-`, 64 Zeichen, Unicode, Punycode, leer → abgelehnt, `api` mit `reserved_name` | Steuerung |
-| SEC-08 | Geheimnisse lecken nicht über API oder Logs | Ein Secret mit eindeutigem Marker setzen; der Marker darf nicht vorkommen in: API-Antworten (Secrets, Status, Deployment, Logs), Audit-Log, Journal von aiployd, Caddy-Logs, Build-Logs. Er darf nur in der Container-Umgebung stehen | Sicherheit |
-| SEC-09 | Die Plattform erholt sich von Abstürzen und Neustarts | aiployd mitten im Deployment beenden: nach dem Neustart ist das Deployment `failed`, die Umgebung konsistent, die Caddy-Konfiguration stimmt mit Docker überein, ein erneutes Deployment gelingt; Host-Neustart: alle Umgebungen wieder gesund; `backup-state` und Wiederherstellung auf einer frischen VM: Projekte, Tokens, Secrets und CA-Fingerabdruck identisch | Betrieb |
-| SEC-10 | Manipulierte Artefakte werden erkannt | Ein Byte im Release-Archiv ändern → Installer bricht mit Prüfsummenfehler ab; ein Proxy, der eine andere Datei ausliefert, führt zum Abbruch; die Version stammt aus der URL; Docker- und Caddy-Schlüssel werden von apt geprüft | Installer |
+| SEC-01 | The policy validator lets no dangerous Compose file through | Unit tests over `test/compose-corpus/`: at least 30 malicious files (privileged, socket mount, host network, `pid: host`, `cap_add`, `devices`, `sysctls`, external networks and volumes, bind mount to `/etc`, symlink escape, absolute `env_file`, `build.network: host`, `extra_hosts`, image from `localhost`, too many replicas, platform labels, YAML anchor tricks, `!reset` in the agent file) are rejected with `policy_violation` and a named rule; at least 10 benign stacks are accepted; plus a fuzz test with random key-value combinations. Additional test: with the validator switched off, the override alone must neutralize the dangerous fields | Security |
+| SEC-02 | Containers reach neither other stacks nor host, LAN or metadata | Stack A (probe) and B (target with database). From A the following must fail: B by service name and IP, host gateway ports including the API, LAN client, 169.254.169.254, the published loopback port of B, the Docker socket as a path. The same during a build. Additionally `docker inspect`: `Privileged: false`, `CapAdd` empty, `no-new-privileges` set, no host namespaces | Security |
+| SEC-03 | Token rights are enforced and everything is logged | Table-based API tests over role, scope, endpoint and target: agent may not destroy beta, may not set beta secrets, may not restore backups, may not read the audit log (403 each); project token does not see foreign projects (404); revoked and expired tokens → 401; rate limit → 429; for every call an audit entry exists | Security |
+| SEC-04 | TLS is correct and without side effects | see FEAS-07; additionally: no HSTS header on environments, valid chain, no certificate for foreign names | Control |
+| SEC-05 | Resource limits protect the host | Fork bomb is stopped by the process limit; memory hog is terminated in the container; CPU hog stays under the limit; log rotation takes effect; disk guard rejects new deployments at 92 %, the platform remains reachable | Operations |
+| SEC-06 | The first contact is protected against tampering | Agent installer with wrong fingerprint aborts before the token is sent; a simulated attacker serving a foreign CA leads to an abort; with the correct fingerprint the installation completes; the token does not appear in the process list during installation | Installer, Security |
+| SEC-07 | Names can abuse neither platform routes nor special characters | Unit tests: valid names accepted; `CA`, `ca`, `api`, `a_b`, `-x`, `x-`, 64 characters, Unicode, Punycode, empty → rejected, `api` with `reserved_name` | Control |
+| SEC-08 | Secrets do not leak via API or logs | Set a secret with a unique marker; the marker must not appear in: API responses (secrets, status, deployment, logs), audit log, aiployd journal, Caddy logs, build logs. It may only be in the container environment | Security |
+| SEC-09 | The platform recovers from crashes and restarts | Terminate aiployd in the middle of a deployment: after the restart the deployment is `failed`, the environment consistent, the Caddy configuration matches Docker, a renewed deployment succeeds; host restart: all environments healthy again; `backup-state` and restoration on a fresh VM: projects, tokens, secrets and CA fingerprint identical | Operations |
+| SEC-10 | Tampered artifacts are detected | Change one byte in the release archive → installer aborts with checksum error; a proxy serving a different file leads to an abort; the version comes from the URL; Docker and Caddy keys are verified by apt | Installer |
 
-## Betrieb
+## Operations
 
-| ID | Behauptung | Nachweis | Eigentümer |
+| ID | Claim | Evidence | Owner |
 |---|---|---|---|
-| OPS-01 | Rollback stellt den letzten guten Stand wieder her | V1 gut, V2 defekt in preview → automatischer Rollback, V1 gesund; manueller Rollback in dev auf den vorherigen SHA → kein Build (kein neues Build-Log), gesund | Steuerung |
-| OPS-02 | beta-Backups lassen sich wiederherstellen | Markierung in ein beta-Volume schreiben, Backup auslösen, Umgebung zerstören und neu anlegen, Wiederherstellung: Markierung vorhanden; Wiederherstellung mit Agent-Token → 403 | Betrieb |
-| OPS-03 | TTL und Aufräumen funktionieren | Inaktivität simulieren: dev wird nach 7 Tagen zerstört, Volumes erst nach weiteren 7 Tagen gelöscht; preview nach 14 Tagen ohne Commit; beta nie; Image-Aufbewahrung behält die letzten 5 Stände | Betrieb |
-| OPS-04 | Upgrades sind sicher | Upgrade mit laufenden Umgebungen: nur ein Neustart, Migrationen vorwärts, Umgebungen danach gesund; Rücksturz auf die vorherige Binary-Version mit der gesicherten Datenbank funktioniert | Installer, Betrieb |
+| OPS-01 | Rollback restores the last good state | V1 good, V2 defective in preview → automatic rollback, V1 healthy; manual rollback in dev to the previous SHA → no build (no new build log), healthy | Control |
+| OPS-02 | beta backups can be restored | Write a marker into a beta volume, trigger backup, destroy and recreate the environment, restore: marker present; restoration with agent token → 403 | Operations |
+| OPS-03 | TTL and cleanup work | Simulate inactivity: dev is destroyed after 7 days, volumes deleted only after another 7 days; preview after 14 days without commit; beta never; image retention keeps the last 5 states | Operations |
+| OPS-04 | Upgrades are safe | Upgrade with running environments: only one restart, migrations forward, environments healthy afterwards; rollback to the previous binary version with the backed-up database works | Installer, Operations |
 
-## Budget und Wiederholung
+## Budget and Repetition
 
-- Eine CI-Pipeline auf frischen VMs deckt FEAS-01, FEAS-02, FEAS-03, FEAS-05, FEAS-06, FEAS-07, SEC-02, SEC-03, SEC-06, SEC-09, OPS-01 und OPS-02 ab.
-- Unit-Tests decken SEC-01, SEC-07, SEC-08 sowie die Zustandsmaschine und den Reconciler ab.
-- Manuell bleiben: ACME-Modus, Prüfung des Bedrohungsmodells gegen die Implementierung, Lesen der Installationsprotokolle.
+- One CI pipeline on fresh VMs covers FEAS-01, FEAS-02, FEAS-03, FEAS-05, FEAS-06, FEAS-07, SEC-02, SEC-03, SEC-06, SEC-09, OPS-01 and OPS-02.
+- Unit tests cover SEC-01, SEC-07, SEC-08 as well as the state machine and the reconciler.
+- Manual remains: ACME mode, review of the threat model against the implementation, reading the installation logs.
 
-Nachweise veralten, wenn sich der Policy-Validator, das Firewall-Skript, der Installer, die Caddy-Konfiguration oder eine Docker-Hauptversion ändert. Dann wird die betroffene Gruppe wiederholt.
+Evidence becomes stale when the policy validator, the firewall script, the installer, the Caddy configuration or a Docker major version changes. Then the affected group is repeated.
 
-## Ergebnisse (2026-12-19, Debian 13 in LXC-Containern 10.10.10.31/.32)
+## Results (2026-12-19, Debian 13 in LXC containers 10.10.10.31/.32)
 
-Alle Läufe unten sind mit den Skripten in `spikes/` und `test/e2e/` reproduzierbar.
-Ehrliche Einordnung: verifiziert ist Debian 13 (trixie) auf amd64 in LXC mit
-systemd. Ubuntu 22.04/24.04/26.04, arm64 und Bare-Metal/VMs sind im Installer
-vorgesehen, aber nicht ausgeführt.
+All runs below are reproducible with the scripts in `spikes/` and `test/e2e/`.
+Honest classification: verified is Debian 13 (trixie) on amd64 in LXC with
+systemd. Ubuntu 22.04/24.04/26.04, arm64 and bare metal/VMs are intended in the
+installer but not executed.
 
-| ID | Ergebnis | Nachweis |
+| ID | Result | Evidence |
 |---|---|---|
-| FEAS-01 | erfüllt (Debian 13; Ubuntu statisch) | Beide Installer EXIT=0 auf frischem Debian 13 (.31 Host, .32 Agent, inkl. OpenCode/OMOS), mehrfach idempotent erneut gelaufen und als echte GitHub-Einzeiler von `ai-dok-test/ai-ploy` Release v0.1.0 getestet (Host+Agent EXIT=0, Checksums OK). Ubuntu-Live-Test in dieser Umgebung blockiert (kein KVM, verschachteltes nspawn scheitert am `/proc`-Overmount des äußeren LXC); statisch geprüft: Docker-Suites `jammy`/`noble`/`resolute` und `bookworm`/`trixie` liefern HTTP 200; Installer entfernt Distributions-Dockerpakete vor der CE-Installation |
-| FEAS-02 | erfüllt | Phase-1-E2E (`test/e2e/phase1-api.sh`, `mcp-e2e.py`): Deploy `succeeded`, HTTPS-URL gesund; SSH-Git-Deploy über `root@test-04.lan` erfolgreich; **echte KI-Session**: OpenCode-Agent (Flash-Modell, kostenloses Kontingent) erstellt `minishop` selbst auf .32, deployed per MCP, URL verifiziert (`https://minishop.dev.test-03.lan`, „Hallo von der KI“). Volltest `test/e2e/full-function.sh`: 88/88 PASS über die lokale Domain |
-| OPS-05 | Agenten-Kontext | Installer installiert AGENTS.md-Block (markiert, idempotent), Skill `aiploy` und OMOS-native `orchestrator_append.md`; Briefing-Test: Orchestrator beantwortet URL-Schema, `aiploy.yaml`, dev/preview-Regeln und Fehlercodes ohne Zusatzprompt korrekt |
-| FEAS-03 | erfüllt | Phase-2-E2E 12/12 (`test/e2e/phase2.sh`): main→preview, Beta-Tags→beta, Ref-Ablehnung 409, Auto-Rollback, Pinning + Aufhebung |
-| FEAS-04 | erfüllt | Docker CE 29.10.2 / Compose v5.8.1, Caddy 2.11.9, dnsmasq/restic aus offiziellen Quellen auf Debian 13 installiert |
-| FEAS-05 | erfüllt | Host-Installer mehrfach idempotent; `--uninstall` (Dienste/Units/Binary/Konfiguration entfernt, State bleibt) und `--purge` (State + CA entfernt) auf .31 ausgeführt und geprüft |
-| FEAS-06 | erfüllt (lokal) | Modus `install` auf .31 getestet: dnsmasq liefert lokale Zone (`shop.dev.test-03.lan` → Host-IP) und rekursiert über Upstream; `local-service` aktiv. Echter Internet-Resolver-Test von außerhalb des LANs hier nicht möglich |
-| FEAS-07 | erfüllt | S1-Rauchtest 16/16: Root über HTTP/HTTPS, Fingerabdruck, SAN, Kette zur ausgelieferten Root, 308-Redirect, kein Schlüsselabruf |
-| SEC-01 | erfüllt | S2 auf VM: 60 böswillige Dateien abgelehnt, 15 gutartige akzeptiert, Override-Neutralisierung (`!override`/`!reset`) wirksam; 18 Unit-Tests |
-| SEC-02 | erfüllt | S1b: 26/26 — Host/LAN/Metadaten/fremder Stack/Socket aus Containern gesperrt, vor und nach Docker-Neustart |
-| SEC-03 | erfüllt | Go-API-Tests (Scope, beta-Rechte, Public-Exposure erzwingt Token, Cross-Projekt-Rollback 404) + E2E (beta-Backup/-Restore nur operator); Explorer-Spot-Review eingearbeitet |
-| SEC-04 | erfüllt | siehe FEAS-07; kein HSTS auf Umgebungen (Caddy-Default ohne HSTS-Header) |
-| SEC-05 | erfüllt | Live-Stresstest: Fork-Bombe im Worker durch `pids_limit=256` bei 255 Prozessen gedeckelt, Host und Nachbar-Stack bleiben gesund; Memory-Limit per `docker inspect` (1 GiB) nachgewiesen |
-| SEC-06 | erfüllt | Agent-Installer: falscher Fingerabdruck → Abbruch vor Trust-Installation; richtiger → OK (Verifikation auf .32) |
-| SEC-07 | erfüllt | API-Tests: ungültige und reservierte Namen, `repo_url`-/`compose_path`-Validierung (private IP-Literale und `../`-Pfade → 400, live auf .31 geprüft) |
-| SEC-08 | erfüllt | Marker-Test: Secret-Wert in keiner API-Logantwort (Maskierung `***`), nicht in Build-Logs, nicht im aiployd-Journal; aufgelöste Config mit Secrets wird nach der Prüfung gelöscht |
-| SEC-09 | erfüllt | Reboot-Tests .31/.32: alle Dienste und Container zurück, Routen/HTTPS OK; Restore-Drill (Purge → frische Installation → `backup-state` zurück inkl. WAL-Beachtung, CA-Fingerabdruck gleich, alte Tokens gültig, HTTPS OK). Lücke beim Boot: Firewall-Regeln kommen per Service sofort, Timer-Refresh nach 30 s |
-| SEC-10 | erfüllt | Release-Download mit SHA-256-Prüfsummen (`aiployd-amd64: OK`, `aiploy-amd64: OK`) für beide Installer |
-| OPS-01 | erfüllt | Rollback in Phase 2 (Auto) und beta (manuell, pinning) |
-| OPS-02 | erfüllt | restic-Backup und Restore mit Marker-Beweis (`test/e2e/phase34.sh`, 13/13) |
-| OPS-03 | erfüllt | TTL-Cleanup für dev im E2E-Lauf (8 Tage alt → zerstört, beta unberührt) |
-| OPS-04 | teilweise | Installer-Re-Runs mit Binary-Update verifiziert; DB-Migrationstest über Versionen steht aus (aktuell v1-Schema). Caddyfile-Rechte-Bug (0640 root) gefunden und behoben (Gruppe `caddy`) |
+| FEAS-01 | met (Debian 13; Ubuntu static) | Both installers EXIT=0 on fresh Debian 13 (.31 host, .32 agent, incl. OpenCode/OMOS), run repeatedly idempotently and tested as real GitHub one-liners from `ai-dok-test/ai-ploy` release v0.1.0 (host+agent EXIT=0, checksums OK). Ubuntu live test blocked in this environment (no KVM, nested nspawn fails on the `/proc` overmount of the outer LXC); statically checked: Docker suites `jammy`/`noble`/`resolute` and `bookworm`/`trixie` return HTTP 200; installer removes distribution Docker packages before CE installation |
+| FEAS-02 | met | Phase 1 E2E (`test/e2e/phase1-api.sh`, `mcp-e2e.py`): deploy `succeeded`, HTTPS URL healthy; SSH Git deploy via `root@test-04.lan` successful; **real AI session**: OpenCode agent (flash model, free quota) creates `minishop` itself on .32, deploys via MCP, URL verified (`https://minishop.dev.test-03.lan`, "Hello from the AI"). Full test `test/e2e/full-function.sh`: 88/88 PASS over the local domain |
+| OPS-05 | Agent context | Installer installs AGENTS.md block (marked, idempotent), skill `aiploy` and OMOS-native `orchestrator_append.md`; briefing test: orchestrator answers URL schema, `aiploy.yaml`, dev/preview rules and error codes correctly without an additional prompt |
+| FEAS-03 | met | Phase 2 E2E 12/12 (`test/e2e/phase2.sh`): main→preview, beta tags→beta, ref rejection 409, auto rollback, pinning + unpinning |
+| FEAS-04 | met | Docker CE 29.10.2 / Compose v5.8.1, Caddy 2.11.9, dnsmasq/restic installed from official sources on Debian 13 |
+| FEAS-05 | met | Host installer repeatedly idempotent; `--uninstall` (services/units/binary/configuration removed, state remains) and `--purge` (state + CA removed) executed and checked on .31 |
+| FEAS-06 | met (local) | Mode `install` tested on .31: dnsmasq serves local zone (`shop.dev.test-03.lan` → host IP) and recurses via upstream; `local-service` active. Real internet resolver test from outside the LAN not possible here |
+| FEAS-07 | met | S1 smoke test 16/16: root via HTTP/HTTPS, fingerprint, SAN, chain to served root, 308 redirect, no key retrieval |
+| SEC-01 | met | S2 on VM: 60 malicious files rejected, 15 benign accepted, override neutralization (`!override`/`!reset`) effective; 18 unit tests |
+| SEC-02 | met | S1b: 26/26 — host/LAN/metadata/foreign stack/socket blocked from containers, before and after Docker restart |
+| SEC-03 | met | Go API tests (scope, beta rights, public exposure enforces token, cross-project rollback 404) + E2E (beta backup/restore operator only); Explorer spot review incorporated |
+| SEC-04 | met | see FEAS-07; no HSTS on environments (Caddy default without HSTS header) |
+| SEC-05 | met | Live stress test: fork bomb in worker capped by `pids_limit=256` at 255 processes, host and neighbor stack remain healthy; memory limit proven via `docker inspect` (1 GiB) |
+| SEC-06 | met | Agent installer: wrong fingerprint → abort before trust installation; correct → OK (verification on .32) |
+| SEC-07 | met | API tests: invalid and reserved names, `repo_url`/`compose_path` validation (private IP literals and `../` paths → 400, checked live on .31) |
+| SEC-08 | met | Marker test: secret value in no API log response (masking `***`), not in build logs, not in aiployd journal; resolved config with secrets is deleted after the check |
+| SEC-09 | met | Reboot tests .31/.32: all services and containers back, routes/HTTPS OK; restore drill (purge → fresh installation → `backup-state` back incl. WAL handling, CA fingerprint identical, old tokens valid, HTTPS OK). Gap at boot: firewall rules arrive immediately via service, timer refresh after 30 s |
+| SEC-10 | met | Release download with SHA-256 checksums (`aiployd-amd64: OK`, `aiploy-amd64: OK`) for both installers |
+| OPS-01 | met | Rollback in Phase 2 (auto) and beta (manual, pinning) |
+| OPS-02 | met | restic backup and restore with marker proof (`test/e2e/phase34.sh`, 13/13) |
+| OPS-03 | met | TTL cleanup for dev in the E2E run (8 days old → destroyed, beta untouched) |
+| OPS-04 | partial | Installer re-runs with binary update verified; DB migration test across versions outstanding (currently v1 schema). Caddyfile permissions bug (0640 root) found and fixed (group `caddy`) |
 
-## Was außerhalb der Reichweite liegt
+## What Is Out of Scope
 
-- **Container-Ausbruch durch unbekannte Kernel- oder Laufzeit-Schwachstellen.** Dagegen gibt es keinen Test, nur die Härtung aus `docs/spec/06-sicherheit.md`.
-- **Distributionen und Architekturen außerhalb der Matrix.**
-- **Verhalten unter Last.** v1 zielt auf wenige Projekte auf einem Host.
-- **Der Dokploy-Pfad.** Er wird nur geprüft, falls Option B weiterverfolgt wird.
-- **Eine unabhängige Prüfung der Architekturentscheidung durch Subagenten.** In dieser Umgebung startet der Explorer weiterhin nicht (Modellverweis im OMOS-Preset auf nicht vorhandene Provider; siehe `docs/research/agent-maschine.md`). Die Entscheidung stützt sich stattdessen auf die drei ausgeführten Spikes.
+- **Container escape through unknown kernel or runtime vulnerabilities.** There is no test against this, only the hardening from `docs/spec/06-sicherheit.md`.
+- **Distributions and architectures outside the matrix.**
+- **Behavior under load.** v1 targets a few projects on one host.
+- **The Dokploy path.** It is only checked if Option B is pursued further.
+- **An independent review of the architecture decision by subagents.** In this environment the explorer still does not start (model reference in the OMOS preset points to a non-existent provider; see `docs/research/agent-maschine.md`). The decision instead rests on the three executed spikes.

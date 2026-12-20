@@ -1,72 +1,72 @@
-# Umsetzungsplan
+# Implementation Plan
 
-Bezug: `docs/intent/ai-ploy.md`, `docs/adr/0001-plattform-basis.md`, `docs/spec/*.md`
+Reference: `docs/intent/ai-ploy.md`, `docs/adr/0001-plattform-basis.md`, `docs/spec/*.md`
 
-Reihenfolge nach Risiko: Die riskantesten Annahmen werden zuerst geprüft, nicht die bequemsten Funktionen gebaut.
+Order by risk: the riskiest assumptions are tested first, not the most convenient features built.
 
-**Status 2026-12-19: Phase 0–4 gebaut und in LXC-Containern (Debian 13) verifiziert, Phase 5 (Abschluss) im Wesentlichen erreicht.** Nachweise und offene Punkte: `docs/plan/phase1-fortschritt.md` und `docs/plan/verifikation.md`. Ubuntu/arm64-Matrix und ACME-Gegentest mit echter Domain stehen noch aus.
+**Status 2026-12-19: Phases 0–4 built and verified in LXC containers (Debian 13), Phase 5 (completion) essentially reached.** Evidence and open items: `docs/plan/phase1-fortschritt.md` and `docs/plan/verifikation.md`. The Ubuntu/arm64 matrix and an ACME counter-test with a real domain are still outstanding.
 
-## Phase 0 — Spikes und Fundament
+## Phase 0 — Spikes and Foundation
 
-Kein Produktcode. Ziel: die Entscheidung aus ADR 0001 belastbar machen und das Testfundament legen.
+No product code. Goal: make the decision from ADR 0001 robust and lay the test foundation.
 
-| Spike | Frage | Ergebnis |
+| Spike | Question | Result |
 |---|---|---|
-| S1 | Caddy `tls internal` plus Admin-API plus Compose-Stack ergibt auf einer frischen Debian-13-VM eine erreichbare HTTPS-URL | URL erreichbar, CA herunterladbar, Konfiguration zur Laufzeit über die API ersetzt |
-| S1b | Die Container-Netzregeln (`DOCKER-USER`, `INPUT`) greifen auf der installierten Docker-Version | Container erreicht weder Host-API noch LAN noch ein zweites Stack-Netz; die Regeln überstehen einen Docker-Neustart |
-| S2 | Der Policy-Validator lehnt einen Korpus böswilliger Compose-Dateien vollständig ab, und der Override neutralisiert gefährliche Felder auch ohne Validator | mindestens 30 böswillige Dateien abgelehnt, 10 gutartige Stacks akzeptiert; mit abgeschaltetem Validator bleibt ein gefährlicher Stack wirkungslos |
-| S3 | Rootless Docker mit Caddy auf dem Host | Entscheidung mit gemessenem Aufwand und Nutzen (optional) |
-| S4 | Nur falls Option B weiterverfolgt wird: Dokploy per API steuern, lokales Zertifikat, Isolation, Logs | Vergleich zu S1 mit Zahlen |
+| S1 | Caddy `tls internal` plus Admin API plus Compose stack yields a reachable HTTPS URL on a fresh Debian 13 VM | URL reachable, CA downloadable, configuration replaced at runtime via the API |
+| S1b | The container network rules (`DOCKER-USER`, `INPUT`) take effect on the installed Docker version | Container reaches neither host API nor LAN nor a second stack network; the rules survive a Docker restart |
+| S2 | The policy validator rejects a corpus of malicious Compose files completely, and the override neutralizes dangerous fields even without the validator | at least 30 malicious files rejected, 10 benign stacks accepted; with the validator switched off a dangerous stack remains ineffective |
+| S3 | Rootless Docker with Caddy on the host | Decision with measured effort and benefit (optional) |
+| S4 | Only if Option B is pursued further: control Dokploy via API, local certificate, isolation, logs | Comparison to S1 with numbers |
 
-Zusätzlich: Repository-Gerüst (Go-Modul, Lint, Migrationen), Release-Pipeline mit Artefakten und Prüfsummen, Testumgebung mit drei VMs (Agent, Host, Client) in einem isolierten Netz.
+Additionally: repository scaffolding (Go module, lint, migrations), release pipeline with artifacts and checksums, test environment with three VMs (agent, host, client) in an isolated network.
 
-**Exit:** S1 und S2 grün; ADR bestätigt oder angepasst; Testumgebung läuft in CI.
+**Exit:** S1 and S2 green; ADR confirmed or adjusted; test environment running in CI.
 
-## Phase 1 — Der dünnste nutzbare Pfad
+## Phase 1 — The Thinnest Usable Path
 
-Ein Agent legt ein Projekt an, deployt nach dev und bekommt eine gesunde HTTPS-URL.
+An agent creates a project, deploys to dev and gets a healthy HTTPS URL.
 
-- **Steuerung:** SQLite-Store mit Migrationen; Token-Authentifizierung; Projekte mit Deploy-Key; Umgebung `dev`; Deployment-Pipeline (Fetch, Validierung, Override, Build, Start, Health-Check); Caddy-Konfiguration aus dem Ist-Zustand; Endpunkte für Status und Logs; minimales Audit-Log.
-- **Client:** `aiploy mcp` mit `project_create`, `project_verify`, `env_deploy`, `deployment_status`, `env_logs`, `whoami`; Konfigurationsdatei; CA-Behandlung.
-- **Installer:** `install-host.sh` (Docker, Caddy, aiployd, Token, Selbsttest) und `install-agent.sh` (OpenCode, Bun, OMOS, Client, CA, MCP-Eintrag).
-- **Doku:** Schnellstart.
+- **Control:** SQLite store with migrations; token authentication; projects with deploy key; environment `dev`; deployment pipeline (fetch, validation, override, build, start, health check); Caddy configuration from the actual state; endpoints for status and logs; minimal audit log.
+- **Client:** `aiploy mcp` with `project_create`, `project_verify`, `env_deploy`, `deployment_status`, `env_logs`, `whoami`; configuration file; CA handling.
+- **Installer:** `install-host.sh` (Docker, Caddy, aiployd, token, self-test) and `install-agent.sh` (OpenCode, Bun, OMOS, client, CA, MCP entry).
+- **Docs:** quick start.
 
-**Exit:** Auf einer frischen Debian-13-VM und einer frischen Ubuntu-24.04-VM installieren die beiden Einzeiler; ein Agent legt ein Projekt an, deployt einen Compose-Stack nach dev und erhält eine HTTPS-URL, unter der die App gesund läuft; Status und Logs sind lesbar.
+**Exit:** On a fresh Debian 13 VM and a fresh Ubuntu 24.04 VM the two one-liners install; an agent creates a project, deploys a Compose stack to dev and receives an HTTPS URL under which the app runs healthy; status and logs are readable.
 
-## Phase 2 — Kanäle und Reconciliation
+## Phase 2 — Channels and Reconciliation
 
-- Umgebungen `preview` und `beta`; Reconciler mit Polling; Tag-Muster für beta; Pin und automatischer Rollback; Drift-Anzeige; `reconcile`-Endpunkt.
-- Rollback-Endpunkt und Aufbewahrung der letzten fünf Image-Stände.
+- Environments `preview` and `beta`; reconciler with polling; tag pattern for beta; pin and automatic rollback; drift display; `reconcile` endpoint.
+- Rollback endpoint and retention of the last five image states.
 
-**Exit:** Ein Commit auf `main` erscheint in preview, ein Beta-Tag in beta, jeweils spätestens im nächsten Intervall und sofort nach Anstoß. Ein fehlerhafter Commit lässt preview auf dem letzten guten Stand und meldet den Fehler. Der Agent kann den Ref in preview und beta nicht wählen.
+**Exit:** A commit on `main` appears in preview, a beta tag in beta, in each case at the latest in the next interval and immediately after a trigger. A faulty commit leaves preview at the last good state and reports the error. The agent cannot choose the ref in preview and beta.
 
-## Phase 3 — Härtung
+## Phase 3 — Hardening
 
-- Vollständiger Policy-Validator gegen den Korpus; `!reset` im Override; Netzwerk-Isolation und Firewall-Unit; Ressourcenlimits, Quoten, Plattenwächter.
-- Secrets: Verschlüsselung, Env-Datei, keine Rückgabe.
-- Reservierte Namen; Projekt-Scopes für Tokens; Rate-Limits; Soft-Delete mit Volumen-Aufbewahrung; Zugangsschutz `token`; vollständiges Audit-Log.
+- Complete policy validator against the corpus; `!reset` in the override; network isolation and firewall unit; resource limits, quotas, disk guard.
+- Secrets: encryption, env file, no return.
+- Reserved names; project scopes for tokens; rate limits; soft delete with volume retention; access protection `token`; complete audit log.
 
-**Exit:** SEC-01 bis SEC-08 grün (siehe `docs/plan/verifikation.md`).
+**Exit:** SEC-01 to SEC-08 green (see `docs/plan/verifikation.md`).
 
-## Phase 4 — Betrieb
+## Phase 4 — Operations
 
-- TTL und Aufräumen (Images, Build-Cache, Logs, verwahrte Volumes).
-- Backups der beta-Volumes mit restic, Wiederherstellung.
-- DNS-Modi `install` und `external` einschließlich systemd-resolved; TLS-Modi `internal` und `acme`; Exposition `lan` und `public`.
+- TTL and cleanup (images, build cache, logs, retained volumes).
+- Backups of the beta volumes with restic, restoration.
+- DNS modes `install` and `external` including systemd-resolved; TLS modes `internal` and `acme`; exposure `lan` and `public`.
 - `aiploy doctor`, `--upgrade`, `--uninstall`, `aiploy backup-state`.
 
-**Exit:** FEAS-05, FEAS-06, FEAS-07, OPS-01 bis OPS-04 grün.
+**Exit:** FEAS-05, FEAS-06, FEAS-07, OPS-01 to OPS-04 green.
 
-## Phase 5 — Abschluss
+## Phase 5 — Completion
 
-- Vollständige Testmatrix auf Debian 12/13 und Ubuntu 22.04/24.04/26.04.
-- Abgleich des Bedrohungsmodells mit der Implementierung.
-- Runbook: Backup und Wiederherstellung, Token-Rotation, CA-Rotation, Vorfallreaktion.
-- Release v0.1.0 mit Prüfsummen und README.
+- Complete test matrix on Debian 12/13 and Ubuntu 22.04/24.04/26.04.
+- Reconciliation of the threat model with the implementation.
+- Runbook: backup and restoration, token rotation, CA rotation, incident response.
+- Release v0.1.0 with checksums and README.
 
-**Exit:** Alle Nachweise aus `docs/plan/verifikation.md` liegen vor; die bekannten Restrisiken sind dokumentiert.
+**Exit:** All evidence from `docs/plan/verifikation.md` is available; the known residual risks are documented.
 
-## Abhängigkeiten
+## Dependencies
 
 ```
 S1 ──▶ Phase 1 ──▶ Phase 2 ──┐
@@ -74,15 +74,15 @@ S2 ──▶ Phase 3 ──────────────┼──▶ Phas
             Phase 4 ──────────┘
 ```
 
-Phase 3 und Phase 4 lassen sich teilweise parallel bearbeiten, sobald Phase 1 steht. Innerhalb einer Phase sind vier Spuren mit getrennten Schreibbereichen sinnvoll: Steuerung, Client, Installer, Tests.
+Phase 3 and Phase 4 can partly be worked on in parallel as soon as Phase 1 is in place. Within a phase, four tracks with separate write areas make sense: control, client, installer, tests.
 
-## Was vor Phase 1 entschieden sein muss
+## What Must Be Decided Before Phase 1
 
-- Name des GitHub-Kontos oder der Organisation für Releases (steht in den Einzeilern).
-- Provider und Preset für die Agent-Maschine (`--preset`).
-- Ob arm64 unterstützt werden muss (ändert die Release-Artefakte und die Testmatrix).
-- Wie die Backup-Passphrase verwaltet wird.
+- Name of the GitHub account or organization for releases (appears in the one-liners).
+- Provider and preset for the agent machine (`--preset`).
+- Whether arm64 needs to be supported (changes the release artifacts and the test matrix).
+- How the backup passphrase is managed.
 
-## Nicht in v1
+## Not in v1
 
-production, Dashboard für Menschen, mehrere Nutzer, Webhooks, Cluster und Skalierung, Backups für dev und preview, private Container-Registries, Blue-Green-Deployments.
+production, dashboard for humans, multiple users, webhooks, cluster and scaling, backups for dev and preview, private container registries, blue-green deployments.

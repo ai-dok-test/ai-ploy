@@ -1,65 +1,65 @@
-# ADR 0001: Basis der Plattform — Eigenbau auf Docker Compose und Caddy
+# ADR 0001: Platform basis — custom build on Docker Compose and Caddy
 
-- Status: bestätigt durch die Phase-0-Spikes S1, S1b und S2 (2026-12-19, Debian 13, zwei LXC-Container)
-- Ergebnisse und Korrekturen aus den Spikes: `docs/plan/phase0.md`
-- Bezug: `docs/intent/ai-ploy.md`, `docs/research/*.md`
+- Status: confirmed by the phase-0 spikes S1, S1b, and S2 (2026-12-19, Debian 13, two LXC containers)
+- Results and corrections from the spikes: `docs/plan/phase0.md`
+- Reference: `docs/intent/ai-ploy.md`, `docs/research/*.md`
 
-## Kontext
+## Context
 
-Der Intent verlangt eine Plattform, die Agents vollständig per API bedienen, mit HTTPS über eine eigene CA für rein lokale Domains, mit Umgebungen als docker-compose-Stacks, mit Isolation zwischen Stacks und mit Reconciliation aus Git-Refs. Production ist nicht Teil von v1 und kommt später auf einen eigenen Server. Die Agent-Maschine ist vom Hosting-Host getrennt, die API ist damit die einzige Grenze.
+The intent requires a platform that agents operate fully via API, with HTTPS via an own CA for purely local domains, with environments as docker-compose stacks, with isolation between stacks, and with reconciliation from Git refs. Production is not part of v1 and comes later on its own server. The agent machine is separated from the hosting host, so the API is the only boundary.
 
-## Kriterien
+## Criteria
 
-1. Die Agenten-API ist ein stabiler Vertrag mit klaren Fehlern, Namensregeln, Quoten und Rechten.
-2. HTTPS mit eigener CA funktioniert ohne öffentliche Erreichbarkeit.
-3. Compose-Dateien verhalten sich so, wie Agents sie schreiben.
-4. Isolation zwischen Stacks und Ressourcenlimits gelten als Standard.
-5. Reconciliation aus `main` und Tags ohne Webhooks.
-6. Kleiner Footprint, per Einzeiler auf frischem Debian/Ubuntu installierbar.
-7. Spätere Trennung von production ohne Umbau der API.
+1. The agent API is a stable contract with clear errors, naming rules, quotas, and permissions.
+2. HTTPS with an own CA works without public reachability.
+3. Compose files behave as agents write them.
+4. Isolation between stacks and resource limits apply as the default.
+5. Reconciliation from `main` and tags without webhooks.
+6. Small footprint, installable via one-liner on fresh Debian/Ubuntu.
+7. Later separation of production without reworking the API.
 
-## Optionen
+## Options
 
-**A. Dokploy allein.** Agents erhalten einen Dokploy-Benutzer mit API-Schlüssel und arbeiten direkt auf der Dokploy-API.
+**A. Dokploy alone.** Agents receive a Dokploy user with an API key and work directly on the Dokploy API.
 
-**B. Dokploy plus eigene API-Schicht.** Eine eigene Steuerung nimmt die Agenten-API entgegen, setzt Regeln durch und steuert Dokploy als Engine im Hintergrund.
+**B. Dokploy plus own API layer.** An own control plane accepts the agent API, enforces rules, and drives Dokploy as an engine in the background.
 
-**C. Eigenbau, dünn.** Docker Compose v2 als Engine, Caddy als Reverse Proxy mit interner CA, eine eigene Steuerung (API, Reconciler, Deployments, Secrets, Backups, Aufräumen), optional ein lokaler DNS-Dienst. Alles Übrige kommt aus bestehenden Open-Source-Bausteinen.
+**C. Custom build, thin.** Docker Compose v2 as engine, Caddy as reverse proxy with internal CA, an own control plane (API, reconciler, deployments, secrets, backups, cleanup), optionally a local DNS service. Everything else comes from existing open-source building blocks.
 
-## Bewertung
+## Assessment
 
-| Kriterium | A: Dokploy | B: Dokploy + Schicht | C: Eigenbau |
+| Criterion | A: Dokploy | B: Dokploy + layer | C: Custom build |
 |---|---|---|---|
-| 1. Agenten-API | Dokploy-Modell, Schlüssel = Benutzer | eigene Schicht, aber über fremdem Datenmodell | eigener Vertrag |
-| 2. Lokale CA | nur über ACME-Resolver oder Default-Zertifikat | gleicher Umweg, zusätzlich eigene CA-Route | Caddy `tls internal`, eingebaut |
-| 3. Compose-Semantik | Swarm: `build`, `depends_on`, `restart`, `container_name` fehlen oder werden ignoriert | wie A | Compose v2 wie erwartet |
-| 4. Isolation und Limits | Opt-in (`isolatedDeployment`), Limits über Swarm | wie A, Defaults müsste die Schicht setzen | per Konstruktion |
-| 5. Reconciliation | fehlt, muss gebaut werden | fehlt, muss gebaut werden | Teil der Steuerung |
-| 6. Footprint | Swarm, PostgreSQL, Redis, Dokploy, Traefik | wie A plus Schicht | Docker, Caddy, ein Binary, optional dnsmasq |
-| 7. Spätere production-Trennung | zweiter Dokploy-Server | wie A | zweiter Hosting-Host, gleiche API |
+| 1. Agent API | Dokploy model, key = user | own layer, but over a foreign data model | own contract |
+| 2. Local CA | only via ACME resolver or default certificate | same detour, plus own CA route | Caddy `tls internal`, built in |
+| 3. Compose semantics | Swarm: `build`, `depends_on`, `restart`, `container_name` missing or ignored | like A | Compose v2 as expected |
+| 4. Isolation and limits | opt-in (`isolatedDeployment`), limits via Swarm | like A, the layer would have to set defaults | by construction |
+| 5. Reconciliation | missing, must be built | missing, must be built | part of the control plane |
+| 6. Footprint | Swarm, PostgreSQL, Redis, Dokploy, Traefik | like A plus layer | Docker, Caddy, one binary, optionally dnsmasq |
+| 7. Later production separation | second Dokploy server | like A | second hosting host, same API |
 
-## Entscheidung
+## Decision
 
-**Option C.** Die Agenten-API wird in jedem Fall gebaut; bei C ist sie die Steuerung selbst, bei B eine Übersetzungsschicht über einem fremden Modell mit eigener Versionsbindung. Dazu kommen drei Punkte, die bei B auf ungeprüften Pfaden laufen: Swarm-Semantik für Compose-Dateien, eine lokale CA über einen Traefik-ACME-Resolver und Isolation als Standard statt als Opt-in.
+**Option C.** The agent API is built in any case; with C it is the control plane itself, with B a translation layer over a foreign model with its own version binding. Add to that three points that run on unverified paths with B: Swarm semantics for Compose files, a local CA via a Traefik ACME resolver, and isolation as the default instead of opt-in.
 
-**Rückfalloption B**, wenn in Phase 0 einer der folgenden Punkte eintritt:
+**Fallback option B**, if in phase 0 one of the following points occurs:
 
-- Der Compose-Policy-Validator (Spike S2) lässt sich nicht wasserdicht machen.
-- Der Aufwand für Deployment, Logs, Status und Rollback wird deutlich höher als erwartet.
-- Der Betreiber wünscht doch eine menschliche Oberfläche mit fertigen Backups und Vorlagen.
+- The Compose policy validator (spike S2) cannot be made watertight.
+- The effort for deployment, logs, status, and rollback turns out significantly higher than expected.
+- The operator after all wants a human interface with ready-made backups and templates.
 
-Die Agenten-API bleibt in beiden Fällen gleich; die Engine dahinter ist austauschbar.
+The agent API remains the same in both cases; the engine behind it is interchangeable.
 
-## Konsequenzen
+## Consequences
 
-- Zu bauen: Steuerung (`aiployd`), Agenten-Client (MCP-Server, optional CLI), zwei Installer, Compose-Policy-Validator, Reconciler, Backup und Aufräumen, Tests.
-- Technologie: Go für Steuerung und Client (ein Binary, keine Laufzeitabhängigkeit), SQLite für den Zustand, Caddy als systemd-Dienst auf dem Host, Docker rootful in v1 mit strikten Container-Vorgaben.
-- Rootless Docker ist eine Härtungsoption für später (Spike S3), nicht für v1.
-- Sicherheitskritisch sind der Policy-Validator, die Netzwerkgrenzen und die Token-Rechte. Diese drei Teile bekommen eigene Testreihen (siehe `docs/plan/verifikation.md`).
+- To build: control plane (`aiployd`), agent client (MCP server, optional CLI), two installers, Compose policy validator, reconciler, backup and cleanup, tests.
+- Technology: Go for control plane and client (one binary, no runtime dependency), SQLite for state, Caddy as a systemd service on the host, Docker rootful in v1 with strict container requirements.
+- Rootless Docker is a hardening option for later (spike S3), not for v1.
+- Security-critical are the policy validator, the network boundaries, and the token permissions. These three parts get their own test suites (see `docs/plan/verifikation.md`).
 
-## Offene Punkte
+## Open points
 
-- S1: Caddy `tls internal` plus Admin-API plus Compose-Stack ergibt auf einer frischen Debian-13-VM eine erreichbare HTTPS-URL.
-- S2: Der Policy-Validator lehnt einen Korpus böswilliger Compose-Dateien vollständig ab.
-- S3: Rootless Docker mit Caddy auf dem Host ist machbar und bringt welchen Gewinn?
-- S4: Nur falls B weiterverfolgt wird: Dokploy per API steuern, lokales Zertifikat, Isolation, Logs.
+- S1: Caddy `tls internal` plus admin API plus Compose stack yields a reachable HTTPS URL on a fresh Debian 13 VM.
+- S2: The policy validator rejects a corpus of malicious Compose files completely.
+- S3: Rootless Docker with Caddy on the host is feasible and what is the benefit?
+- S4: Only if B is pursued further: drive Dokploy via API, local certificate, isolation, logs.

@@ -1,87 +1,87 @@
-# Spezifikation 04: Deployments
+# Specification 04: Deployments
 
-Bezug: `docs/spec/01-systemarchitektur.md`, `docs/spec/03-datenmodell-und-zustande.md`
+Reference: `docs/spec/01-systemarchitektur.md`, `docs/spec/03-datenmodell-und-zustande.md`
 
-## Vertrag zwischen Repository und Plattform
+## Contract between Repository and Platform
 
-Das Repository des Projekts enthält:
+The project repository contains:
 
-- `compose.yaml` (oder der Pfad aus `compose_path`) mit allen Services der Umgebung.
-- `aiploy.yaml` im Wurzelverzeichnis mit den Angaben, die die Plattform nicht aus der Compose-Datei ableiten kann.
-- Dockerfiles für Services mit `build:`.
+- `compose.yaml` (or the path from `compose_path`) with all services of the environment.
+- `aiploy.yaml` in the root directory with the details the platform cannot derive from the compose file.
+- Dockerfiles for services with `build:`.
 
 `aiploy.yaml`:
 
 ```yaml
 version: 1
-service: web              # Service, der HTTP-Verkehr annimmt
-port: 8080                # Container-Port dieses Service
+service: web              # Service that accepts HTTP traffic
+port: 8080                # Container port of this service
 health:
-  path: /healthz          # Standard: /
+  path: /healthz          # Default: /
   interval: 5s
   timeout: 3s
   retries: 12
   start_period: 20s
-beta_tag_pattern: "v*-beta.*"   # optional, Standard wie angegeben
-environments:             # optionale Überschreibungen je Umgebung
+beta_tag_pattern: "v*-beta.*"   # optional, default as shown
+environments:             # optional overrides per environment
   beta:
     health:
       start_period: 60s
 ```
 
-Regeln: `service` muss in der aufgelösten Compose-Datei existieren, `port` liegt zwischen 1 und 65535, `path` beginnt mit `/`. Fehlt die Datei oder ist sie ungültig, endet das Deployment mit `invalid_manifest`.
+Rules: `service` must exist in the resolved compose file, `port` is between 1 and 65535, `path` starts with `/`. If the file is missing or invalid, the deployment ends with `invalid_manifest`.
 
-## Ablauf eines Deployments
+## Flow of a Deployment
 
-1. **Fetch.** Im Checkout-Verzeichnis der Umgebung `git fetch` mit dem Deploy-Key des Projekts, Checkout des Refs, SHA festhalten. Der Checkout wird vor jedem Deployment auf den Stand des Refs gebracht; Änderungen des Agenten am Host sind nicht vorgesehen.
-2. **Auflösen.** `docker compose -f <compose> config --format json` mit der Env-Datei der Umgebung. Das Ergebnis ist die Wahrheit über Services, Images, Volumes, Netze und Schlüssel — YAML-Anker, `extends`, `include` und Interpolation sind darin bereits aufgelöst.
-3. **Prüfen.** Der Policy-Validator läuft gegen das aufgelöste Ergebnis (Regeln unten). Bei Verstoß: Abbruch mit `policy_violation` und einer Liste aus Service, Regel und Wert.
-4. **Override erzeugen.** Siehe unten.
-5. **Build.** `docker compose … build --progress=plain`; das Log geht in `/var/lib/aiploy/logs/<deployment>.build.log`. Fehler → `build_failed` mit den letzten 50 Zeilen.
-6. **Start.** `docker compose … up -d --remove-orphans --wait --wait-timeout 120`. Fehler → `start_failed`.
-7. **Port lesen.** `docker compose … port <service> <port>` liefert den veröffentlichten Loopback-Port.
-8. **Health-Check.** HTTP-Proben gegen `http://127.0.0.1:<port><health.path>` mit `Host: <umgebungs-host>`. Status unter 400 gilt als gesund. Nach `start_period` beginnen, dann `retries` Versuche im Abstand `interval`, insgesamt höchstens 5 Minuten.
-9. **Abschluss.** Bei Erfolg: Umgebung `ready`, Caddy-Konfiguration neu laden, URL liefern. Bei Fehlschlag: `health_check_failed` mit Anzahl der Versuche, letztem Status, gekürztem Antwortkörper und den letzten 50 Laufzeit-Logzeilen.
+1. **Fetch.** In the environment's checkout directory, `git fetch` with the project's deploy key, checkout of the ref, record SHA. Before every deployment the checkout is brought to the state of the ref; changes by the agent on the host are not intended.
+2. **Resolve.** `docker compose -f <compose> config --format json` with the environment's env file. The result is the truth about services, images, volumes, networks and keys — YAML anchors, `extends`, `include` and interpolation are already resolved in it.
+3. **Check.** The policy validator runs against the resolved result (rules below). On violation: abort with `policy_violation` and a list of service, rule and value.
+4. **Generate override.** See below.
+5. **Build.** `docker compose … build --progress=plain`; the log goes to `/var/lib/aiploy/logs/<deployment>.build.log`. Failure → `build_failed` with the last 50 lines.
+6. **Start.** `docker compose … up -d --remove-orphans --wait --wait-timeout 120`. Failure → `start_failed`.
+7. **Read port.** `docker compose … port <service> <port>` returns the published loopback port.
+8. **Health check.** HTTP probes against `http://127.0.0.1:<port><health.path>` with `Host: <environment-host>`. Status below 400 counts as healthy. Start after `start_period`, then `retries` attempts at `interval`, at most 5 minutes total.
+9. **Finish.** On success: environment `ready`, reload Caddy configuration, return URL. On failure: `health_check_failed` with number of attempts, last status, truncated response body and the last 50 runtime log lines.
 
-## Policy-Validator
+## Policy Validator
 
-Der Validator prüft das aufgelöste Compose-Ergebnis. Er ist die wichtigste Sicherheitsgrenze zwischen Agent und Host: Eine Compose-Datei, die `privileged` oder einen Socket-Mount verlangt, wäre sonst Root-Zugriff auf den Host.
+The validator checks the resolved compose result. It is the most important security boundary between agent and host: a compose file requesting `privileged` or a socket mount would otherwise grant root access to the host.
 
-| Regel | Entscheidung | Grund |
+| Rule | Decision | Reason |
 |---|---|---|
-| `privileged: true` | ablehnen | Root auf dem Host |
-| `network_mode` (jeder Wert) | ablehnen | `host` umgeht die Isolation, `container:`/`service:` ist unnötig |
-| `pid`, `ipc`, `userns_mode`, `cgroup` mit Wert `host` | ablehnen | Ausbruch aus dem Container |
-| `devices`, `device_cgroup_rules`, `volumes_from` | ablehnen | Zugriff auf Host-Geräte und fremde Container |
-| `cap_add` (jeder Wert) | ablehnen | zusätzliche Linux-Capabilities |
-| `security_opt` (jeder Wert) | ablehnen | könnte seccomp oder AppArmor abschalten |
-| `sysctls`, `extra_hosts`, `links` | ablehnen | Kernel- und Namensmanipulation |
-| `ulimits` außer `nofile` | ablehnen | sonst lassen sich Prozessgrenzen aushebeln |
-| `ports` | ablehnen | die Plattform veröffentlicht genau einen Port |
-| `oom_kill_disable`, `oom_score_adj`, `mem_swappiness` | ablehnen | Schutz des Hosts vor Speichererschöpfung |
-| Volumes vom Typ `bind` | nur relativ, nach Auflösung innerhalb des Checkouts | kein Zugriff auf Host-Pfade |
-| Volumes mit `external: true` oder `driver_opts` | ablehnen | Zugriff auf fremde Stacks oder Host-Geräte |
-| Netze mit `external: true`, `driver_opts`, eigener `subnet` | ablehnen | Verbindung zu fremden Stacks, vorhersagbare Adressen |
-| `build.network: host`, `build.extra_hosts` | ablehnen | Host-Zugriff während des Builds |
-| `build.context` außerhalb des Repositories | ablehnen | kein Zugriff auf Host-Pfade |
-| `env_file`, `configs` außerhalb des Repositories | ablehnen | kein Zugriff auf Host-Dateien |
-| Image von `localhost`, `127.0.0.1`, `host.docker.internal` oder einer privaten IP | ablehnen | kein Zugriff auf Dienste des Hosts |
-| Labels mit Präfix `aiploy.` oder `com.docker.compose.` | ablehnen | gehören der Plattform |
-| `deploy.replicas` über 3 je Service, über 6 je Stack | ablehnen | Ressourcengrenze |
-| `deploy.placement`, `deploy.mode: global` | ablehnen | Ein-Host-Betrieb |
-| `shm_size` über 256 MB | ablehnen | Ressourcengrenze |
-| mehr als 10 Services, Compose-Datei über 1 MB | ablehnen | Ressourcengrenze |
-| `expose`, `depends_on`, `healthcheck`, `command`, `entrypoint`, `environment`, `read_only`, `user`, `working_dir`, `init`, `tmpfs`, `cap_drop` | erlauben | unkritisch |
+| `privileged: true` | reject | root on the host |
+| `network_mode` (any value) | reject | `host` bypasses isolation, `container:`/`service:` is unnecessary |
+| `pid`, `ipc`, `userns_mode`, `cgroup` with value `host` | reject | escape from the container |
+| `devices`, `device_cgroup_rules`, `volumes_from` | reject | access to host devices and foreign containers |
+| `cap_add` (any value) | reject | additional Linux capabilities |
+| `security_opt` (any value) | reject | could disable seccomp or AppArmor |
+| `sysctls`, `extra_hosts`, `links` | reject | kernel and naming manipulation |
+| `ulimits` other than `nofile` | reject | otherwise process limits can be bypassed |
+| `ports` | reject | the platform publishes exactly one port |
+| `oom_kill_disable`, `oom_score_adj`, `mem_swappiness` | reject | protection of the host against memory exhaustion |
+| Volumes of type `bind` | relative only, within the checkout after resolution | no access to host paths |
+| Volumes with `external: true` or `driver_opts` | reject | access to foreign stacks or host devices |
+| Networks with `external: true`, `driver_opts`, custom `subnet` | reject | connection to foreign stacks, predictable addresses |
+| `build.network: host`, `build.extra_hosts` | reject | host access during the build |
+| `build.context` outside the repository | reject | no access to host paths |
+| `env_file`, `configs` outside the repository | reject | no access to host files |
+| Image from `localhost`, `127.0.0.1`, `host.docker.internal` or a private IP | reject | no access to host services |
+| Labels with prefix `aiploy.` or `com.docker.compose.` | reject | belong to the platform |
+| `deploy.replicas` above 3 per service, above 6 per stack | reject | resource limit |
+| `deploy.placement`, `deploy.mode: global` | reject | single-host operation |
+| `shm_size` above 256 MB | reject | resource limit |
+| more than 10 services, compose file above 1 MB | reject | resource limit |
+| `expose`, `depends_on`, `healthcheck`, `command`, `entrypoint`, `environment`, `read_only`, `user`, `working_dir`, `init`, `tmpfs`, `cap_drop` | allow | harmless |
 
-Zusätzlich zur Prüfung setzt der Override gefährliche Felder hart zurück: `privileged`, `network_mode`, `sysctls` per `!reset null`, `devices`, `cap_add`, `extra_hosts` per `!reset []`, die Felder mit gültigen Ersatzwerten (`ports`, `security_opt`) per `!override`. Der Validator ist die erste, der Override die zweite Verteidigungslinie. (Befund aus Spike S2: `!reset` mit Wert löscht den Schlüssel, statt ihn zu ersetzen; `!override` ersetzt Listen statt zu mergen.)
+In addition to validation, the override hard-resets dangerous fields: `privileged`, `network_mode`, `sysctls` via `!reset null`, `devices`, `cap_add`, `extra_hosts` via `!reset []`, the fields with valid replacement values (`ports`, `security_opt`) via `!override`. The validator is the first line of defense, the override the second. (Finding from spike S2: `!reset` with a value deletes the key instead of replacing it; `!override` replaces lists instead of merging them.)
 
-Zusätzlich zum aufgelösten Ergebnis scannt der Validator die Rohdateien des Agenten (inklusive per `include`/`extends` eingebundener Dateien) auf Schlüssel, die `docker compose config` verwirft: `env_file` außerhalb des Repositories und `mem_swappiness`. Compose v5 lässt beide aus der Ausgabe fallen, liest `env_file` zur Laufzeit aber weiterhin von der Platte — ohne den Roh-Scan wäre das eine Lücke.
+In addition to the resolved result, the validator scans the agent's raw files (including files pulled in via `include`/`extends`) for keys that `docker compose config` discards: `env_file` outside the repository and `mem_swappiness`. Compose v5 drops both from the output but still reads `env_file` from disk at runtime — without the raw scan this would be a gap.
 
-Der Validator läuft mit Zeitlimit (30 Sekunden) und ohne Netzwerkzugriff. Verstöße werden mit Klartext gemeldet, damit der Agent die Datei selbst korrigieren kann.
+The validator runs with a time limit (30 seconds) and without network access. Violations are reported in plain text so the agent can fix the file itself.
 
 ## Override
 
-Die Plattform erzeugt je Deployment eine zweite Compose-Datei, die der Agent nie sieht:
+The platform generates a second compose file per deployment that the agent never sees:
 
 ```yaml
 name: aiploy-shop-preview
@@ -119,18 +119,18 @@ services:
     dns: ["10.0.0.10"]
 ```
 
-Regeln:
+Rules:
 
-- **Image-Referenzen.** Services mit `build:` erhalten `image: aiploy-<project>-<env>-<service>:<sha>`. Services ohne `build:` werden beim ersten Deployment auf ihren Digest aufgelöst und gepinnt; die Referenz wird gespeichert. So braucht ein Rollback keinen Build und kein erneutes Ziehen.
-- **Ressourcenlimits.** Je Service: `mem_limit` = Minimum aus Wunsch des Agenten (`deploy.resources.limits.memory`) und 4 GB, Standard 1 GB; `cpus` = Minimum aus Wunsch und 4, Standard 1; `pids_limit` Standard 256, höchstens 1024. Die Summe je Stack darf 6 GB und 4 CPUs nicht überschreiten, sonst `policy_violation`.
-- **Sicherheit.** `no-new-privileges`, `cap_drop: [NET_RAW]`, dazu die Docker-Standardprofile für seccomp und AppArmor.
-- **Logging.** `json-file` mit 10 MB × 3 Dateien je Container.
-- **DNS.** Der Resolver der Plattform (Host-IP bei mitinstalliertem dnsmasq, sonst der externe DNS-Server), damit Apps lokale Domains auflösen können.
-- **Ports.** Nur der Web-Service, nur auf `127.0.0.1`, zufälliger Host-Port.
+- **Image references.** Services with `build:` receive `image: aiploy-<project>-<env>-<service>:<sha>`. Services without `build:` are resolved to their digest on the first deployment and pinned; the reference is stored. This way a rollback needs no build and no re-pull.
+- **Resource limits.** Per service: `mem_limit` = minimum of the agent's request (`deploy.resources.limits.memory`) and 4 GB, default 1 GB; `cpus` = minimum of request and 4, default 1; `pids_limit` default 256, at most 1024. The sum per stack must not exceed 6 GB and 4 CPUs, otherwise `policy_violation`.
+- **Security.** `no-new-privileges`, `cap_drop: [NET_RAW]`, plus the Docker default profiles for seccomp and AppArmor.
+- **Logging.** `json-file` with 10 MB × 3 files per container.
+- **DNS.** The platform's resolver (host IP if dnsmasq is installed, otherwise the external DNS server), so apps can resolve local domains.
+- **Ports.** Only the web service, only on `127.0.0.1`, random host port.
 
 ## Secrets
 
-Secrets werden als Env-Datei `/var/lib/aiploy/work/<project>/<env>/.aiploy.env` (Modus 0600) bereitgestellt und mit `--env-file` an Compose übergeben. Der Agent referenziert sie in seiner Compose-Datei mit `${NAME}`:
+Secrets are provided as env file `/var/lib/aiploy/work/<project>/<env>/.aiploy.env` (mode 0600) and passed to compose with `--env-file`. The agent references them in its compose file with `${NAME}`:
 
 ```yaml
 services:
@@ -144,48 +144,48 @@ services:
       DATABASE_URL: postgres://app:${POSTGRES_PASSWORD}@db:5432/app
 ```
 
-Nach `up` wird die Datei gelöscht. Die Werte stehen weiterhin in der Container-Konfiguration und sind für jeden mit Docker-Socket-Zugriff sichtbar — das ist auf dem Host nur root und aiployd.
+After `up`, the file is deleted. The values remain in the container configuration and are visible to anyone with Docker socket access — on the host that is only root and aiployd.
 
-Plattform-Secrets stehen in v1 nur zur Laufzeit zur Verfügung, nicht im Build. Geheimnisse in `build.args` sind ein Fehler des Agenten; die Plattform warnt, wenn ein `build.args`-Schlüssel dem Namen eines Secrets entspricht.
+Platform secrets are available in v1 only at runtime, not in the build. Secrets in `build.args` are an agent error; the platform warns when a `build.args` key matches the name of a secret.
 
-## Netzwerk
+## Network
 
-- Jede Umgebung hat ihr eigenes Compose-Netz `aiploy-<project>-<env>_default`. Es gibt kein gemeinsames Netz zwischen Umgebungen.
-- Der Web-Service wird auf `127.0.0.1` veröffentlicht; Caddy leitet dorthin weiter. Andere Services sind von außen nicht erreichbar.
-- **Host-Firewall** (vom Installer gesetzt, in `DOCKER-USER` und `INPUT`):
-  - Container dürfen den Host nicht erreichen (`INPUT` aus den Docker-Subnetzen verwerfen), ausgenommen DNS auf Port 53 zum Resolver der Plattform.
-  - Container dürfen das LAN nicht erreichen (`DOCKER-USER`: Ziel 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 verwerfen).
-  - Container dürfen andere Docker-Netze nicht erreichen.
-  - Internet-Zugriff bleibt erlaubt, damit Apps externe Dienste nutzen können.
-- IPv6 wird für Docker deaktiviert, solange keine eigenen Regeln dafür bestehen.
+- Each environment has its own compose network `aiploy-<project>-<env>_default`. There is no shared network between environments.
+- The web service is published on `127.0.0.1`; Caddy forwards to it. Other services are not reachable from outside.
+- **Host firewall** (set by the installer, in `DOCKER-USER` and `INPUT`):
+  - Containers may not reach the host (drop `INPUT` from Docker subnets), except DNS on port 53 to the platform's resolver.
+  - Containers may not reach the LAN (`DOCKER-USER`: drop destination 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16).
+  - Containers may not reach other Docker networks.
+  - Internet access remains allowed so apps can use external services.
+- IPv6 is disabled for Docker as long as no dedicated rules exist for it.
 
 ## Rollback
 
-Jedes erfolgreiche Deployment speichert seine Image-Referenzen. Ein Rollback erzeugt ein neues Deployment mit `source=rollback`:
+Every successful deployment stores its image references. A rollback creates a new deployment with `source=rollback`:
 
-- Override mit den gespeicherten Referenzen und `pull_policy: never`.
-- `docker compose up -d --remove-orphans` ohne Build.
-- Health-Check wie gewohnt.
+- Override with the stored references and `pull_policy: never`.
+- `docker compose up -d --remove-orphans` without a build.
+- Health check as usual.
 
-Die letzten 5 erfolgreichen Image-Stände je Service und Umgebung werden aufbewahrt. In `preview` und `beta` löst ein fehlgeschlagenes Deployment automatisch einen Rollback aus; in `dev` entscheidet der Agent.
+The last 5 successful image states per service and environment are kept. In `preview` and `beta`, a failed deployment automatically triggers a rollback; in `dev`, the agent decides.
 
 ## Logs
 
-- **Build:** Datei je Deployment, 30 Tage oder die letzten 50 Deployments je Umgebung.
-- **Laufzeit:** `docker compose logs --no-color --timestamps --tail N [service]`, Standard 200 Zeilen, höchstens 5000.
-- Die API kürzt lange Ausgaben und meldet `truncated: true`.
+- **Build:** file per deployment, 30 days or the last 50 deployments per environment.
+- **Runtime:** `docker compose logs --no-color --timestamps --tail N [service]`, default 200 lines, at most 5000.
+- The API truncates long output and reports `truncated: true`.
 
-## Backups der beta-Volumes
+## Backups of beta Volumes
 
-- Zeitplan: täglich um 03:00 Uhr, zusätzlich manuell durch `operator`.
-- Je benanntem Volume der beta-Umgebung: `docker run --rm -v <volume>:/data:ro <alpine> tar -czf - -C /data .` in `restic backup --stdin`.
-- Repository: lokal `/var/lib/aiploy/backups`, optional S3 oder SFTP; Passphrase aus dem Installer.
-- Aufbewahrung: 7 tägliche und 4 wöchentliche Snapshots.
-- Wiederherstellung: Umgebung `restoring`, Stack stoppen, Snapshot in das Volume entpacken, Stack starten, Health-Check. Nur `operator`.
+- Schedule: daily at 03:00, additionally manual by `operator`.
+- Per named volume of the beta environment: `docker run --rm -v <volume>:/data:ro <alpine> tar -czf - -C /data .` piped into `restic backup --stdin`.
+- Repository: local `/var/lib/aiploy/backups`, optionally S3 or SFTP; passphrase from the installer.
+- Retention: 7 daily and 4 weekly snapshots.
+- Restore: environment `restoring`, stop stack, extract snapshot into the volume, start stack, health check. Only `operator`.
 
-## Bekannte Grenzen in v1
+## Known Limitations in v1
 
-- Kein Blue-Green: ein Deployment ersetzt die Container in place, mit kurzer Unterbrechung.
-- Keine Build-Secrets aus der Plattform.
-- Kein automatischer Neustart bei Absturz des Health-Checks zur Laufzeit; `restart: unless-stopped` und der Reconciler decken die häufigsten Fälle ab.
-- Private Container-Registries mit Zugangsdaten sind nicht vorgesehen.
+- No blue-green: a deployment replaces the containers in place, with a brief interruption.
+- No build secrets from the platform.
+- No automatic restart on runtime health check crash; `restart: unless-stopped` and the reconciler cover the most common cases.
+- Private container registries with credentials are not supported.

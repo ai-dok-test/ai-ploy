@@ -1,242 +1,241 @@
-# Plan: Noch fehlende Features
+# Plan: Still Missing Features
 
-Stand: 2026-12-20. Grundlage: `docs/intent/ai-ploy.md` (v1 ist gebaut und verifiziert),
-`docs/plan/verifikation.md` (Ergebnisse je ID), `docs/plan/phase1-fortschritt.md`.
+As of: 2026-12-20. Basis: `docs/intent/ai-ploy.md` (v1 is built and verified),
+`docs/plan/verifikation.md` (results per ID), `docs/plan/phase1-fortschritt.md`.
 
-Prioritäten: **P0** = vor Produktivnutzung mit echter Domain/Produktivdaten,
-**P1** = spürbare Verbesserung im Alltag, **P2** = Härtung, **P3** = optional/später.
-Aufwand in AI-Arbeitstagen (human+AI), grobe Größenordnung: S ≤ 0,5 · M 1–2 · L 3–5.
+Priorities: **P0** = before productive use with real domain/productive data,
+**P1** = noticeable improvement in everyday use, **P2** = hardening, **P3** = optional/later.
+Effort in AI working days (human+AI), rough magnitude: S ≤ 0.5 · M 1–2 · L 3–5.
 
-> **Betreiberentscheidungen (20.12.2026):**
-> - **Öffentliche Domains (A2, ACME live/DNS-01):** Feature bleibt im Plan
->   **enthalten**, wird aber vorerst **nicht weiter geplant oder getestet**.
->   Eine öffentliche Anbindung ist derzeit nicht nötig; der Betrieb läuft
->   über die lokale Domain mit eigener CA. A2 ist daher aus der aktiven
->   Reihenfolge genommen und als „zurückgestellt“ markiert.
-> - **Ununterbrochene Releases (B1, Blue-Green):** Bleiben **aktiv im Plan —
->   für den lokalen Betrieb** (lokale Domain, eigene CA). Keine öffentliche
->   Anbindung dafür nötig; Planung und Tests laufen lokal weiter.
-
----
-
-## Phase A — Produktivvorbereitung (P0)
-
-### A1. Production-Umgebung auf eigenem Server (L)
-
-- **Ziel:** `production` als vierte Stufe der Leiter dev → preview → beta → production.
-  URL `<projekt>.<domain>`, Quelle ist der neueste **stabile** Release-Tag (`v*` ohne `-beta`),
-  Auslösen nur durch Menschen (operator), kein Agent-Zugriff.
-- **Umfang:** Eigene Hosting-Maschine (getrennte Installation, eigene CA/DB oder gleiche
-  Plattform mit getrennter Instanz), Agent-Token der Dev-Instanz wird dort nicht akzeptiert.
-  In: Reconciler-Ziel „stabiler Tag“, manuelles `promote` (operator) von beta auf production,
-  getrennte Secrets/Backups. Out: automatische Promotion ohne Menschen.
-- **Schritte:**
-  1. Separation klären: eigene aiployd-Instanz + eigene Domain-Konfiguration auf Server 3
-     (kein Multi-Host in einer Instanz).
-  2. Kanalsemantik: stabiler Tag = `v*` ohne Suffix `-alpha/-beta/-rc`; Soll-Stand per
-     Reconciler nur nach explizitem operator-„Promote“-Signal (Pin auf Tag).
-  3. Rechte: Agents erhalten auf der Prod-Instanz **keinen** Token; operator-Token nur für
-     Menschen; Deploy/Status nur lesend für Agents ist nicht vorgesehen (kein Token = kein Zugriff).
-  4. Backup/Restore wie auf der Dev-Instanz (State + restic, getrennt aufbewahren).
-- **Abnahme:** Auf einem dritten Host (oder LXC zu Testzwecken): Agent-Token der Dev-Instanz
-  wird mit 401 abgewiesen; operator promoted einen stabilen Tag; App unter
-  `https://<projekt>.<domain>` gesund; alter Stand per Rollback erreichbar.
-- **Abhängigkeiten:** Langt A5 (CI/Release) für reproduzierbare Installationen auf Server 3.
-
-### A2. ACME live + DNS-01 (M) — ZURÜCKGESTELLT (siehe Hinweis oben)
-
-- **Ziel:** Echte, öffentlich vertraute Zertifikate für `<projekt>.<domain>` (und Subdomains)
-  ohne installierte eigene CA — Voraussetzung für öffentliche Domains.
-- **Stand:** `tls_mode: acme` ist im Installer und in der Caddy-Renderung verdrahtet
-  (HTTP-01 per Caddy-Automatik), aber nie gegen eine echte Domain getestet.
-- **Schritte:**
-  1. Testdomain auf die Testmaschine zeigen lassen, Ports 80/443 von außen erreichbar machen.
-  2. Installer-Lauf mit `--exposure public --tls acme --acme-email …` auf einer Testinstanz;
-     Zertifikatsausstellung, Erneuerung (kurze Rate-Limit-Fenster beachten) und Redirect prüfen.
-  3. DNS-01-Provider anbinden (z. B. Cloudflare/Hetzner per Caddy-DNS-Modul bzw.
-     `acme_dns` in Caddy-JSON), damit Wildcards (`*.<domain>`, `*.dev.<domain>` …) funktionieren.
-  4. Dokumentieren: interne CA bleibt für LAN; ACME wird Standard für öffentlich erreichbare.
-- **Abnahme:** `https://<projekt>.<domain>` und `https://<projekt>.prev.<domain>` mit
-  öffentlich vertrautem Zertifikat von einem externen Client ohne CA-Import; Erneuerung läuft.
-- **Risiko:** Rate-Limits von Let's Encrypt bei Tests — dafür Staging-CA zuerst nutzen.
-
-### A3. Ubuntu-Matrix live (S)
-
-- **Ziel:** Host- und Agent-Installer auf Ubuntu 22.04 / 24.04 / 26.04 (amd64, optional arm64)
-  gegen echte oder emulierte Maschinen verifizieren statt nur statisch.
-- **Schritte:** Pro Version eine frische VM/LXC (Proxmox-Host), beide Einzeiler ausführen,
-  `aiploy doctor`, Mini-Deploy wie in `test/e2e/phase1-api.sh`. Abweichungen (Paketnamen,
-  systemd-resolved-Rolle, Docker-Suite) fixen und im Installer abbilden.
-- **Abnahme:** Matrix-Tabelle in `docs/plan/verifikation.md` mit Ergebnis je Version = „ausgeführt“.
-- **Hinweis:** In der aktuellen Umgebung mangels KVM/nspawn nicht möglich — braucht echte VM.
-
-### A4. Provider-Auth auf der Agent-Maschine persistent machen (S)
-
-- **Ziel:** Unattended Agenten-Läufe ohne manuelles Env-Setzen je Session.
-- **Stand:** Der OpenCode-Key wird per Session als `OPENCODE_API_KEY` übergeben;
-  die v2-Auth liegt in der SQLite-DB (`opencode auth login` ist interaktiv).
-- **Schritte:** Auth-Eintrag über die supported Oberfläche setzen
-  (`opencode auth` non-interaktiv bzw. dokumentierter Import), alternativ ein
-  systemd-User-Service der Agenten-Sessions mit fester Env-Datei (chmod 0600).
-  Danach einen echten LLM-Lauf (günstiges Modell) gegen die MCP-Werkzeuge als Regressionstest.
-- **Abnahme:** `opencode auth list` zeigt den Provider danach auch in frischer Shell;
-  Agenten-Lauf ohne manuelles Export funktioniert.
-
-### A5. CI/CD für dieses Repo (M)
-
-- **Ziel:** Jeder Push baut beide Binaries (amd64/arm64), laufen Go-Tests + Shell-Syntaxchecks,
-  und Tags (`v*`) erzeugen automatisch das Release mit SHA256SUMS.
-- **Schritte:** GitHub-Actions-Workflow: `go vet`, `go test ./...`, `bash -n` aller Skripte,
-  Policy-Korpus lokal (`bun spikes/s2-policy/local-check.js` plus Python-Unit-Tests),
-  bei Tag: `scripts/build-release.sh` + `gh release` mit Assets.
-- **Abnahme:** Push auf `main` ⇒ grüner Lauf; Tag `v0.1.1` ⇒ Release-Assets ohne Handarbeit.
-- **Abhängigkeit:** Benötigt keine Secrets im Repo (öffentliches Release), nur Standard-Token der Action.
-
-### A6. DB-Migrationsframework (S)
-
-- **Ziel:** Schemaänderungen über Versionen hinweg sicher anwenden.
-- **Stand:** Aktuell `CREATE TABLE IF NOT EXISTS` (v1); eine DB aus v0.1.0 würde neue
-  Spalten/Tabellen nicht automatisch bekommen.
-- **Schritte:** `schema_migrations`-Tabelle (Version, angewandt am), nummerierte Migrationen
-  als SQL-Strings im Binary, Backup vor jeder Migration (`aiploy.db.bak-<version>`),
-  Abbruch bei unbekannter höherer Version.
-- **Abnahme:** Test mit v1-DB + Code, der v2 migriert: Daten bleiben, zweiter Start ist No-op.
-
-### A7. Off-Host-Backups (S)
-
-- **Ziel:** State-Backup und restic-Repository befinden sich nicht nur auf dem Host selbst.
-- **Schritte:** `aiployd backup-state` in einen Zielpfad schreiben, der per SFTP/rsync
-  auf einen Ablageort synchronisiert wird (Skript + systemd-Timer oder cron);
-  restic-Repository direkt auf SFTP/S3 schreiben (`RESTIC_REPOSITORY=sftp:…`).
-  Passphrase separat verwahren (bereits in `.secrets/` dokumentiert).
-- **Abnahme:** Backup-Verzeichnis auf der Ablage vorhanden; Restore-Vergleichscheck
-  (`restic check`, DB öffnet sich) dokumentiert.
+> **Operator decisions (20.12.2026):**
+> - **Public domains (A2, ACME live/DNS-01):** Feature remains **included** in the plan
+>   but is for now **not planned or tested further**.
+>   A public connection is currently not needed; operation runs
+>   over the local domain with its own CA. A2 is therefore removed from the active
+>   order and marked as "deferred".
+> - **Uninterrupted releases (B1, blue-green):** Remain **active in the plan —
+>   for local operation** (local domain, own CA). No public
+>   connection is needed for this; planning and tests continue locally.
 
 ---
 
-## Phase B — Deployment- und Betriebsverbesserung (P1)
+## Phase A — Production Preparation (P0)
 
-### B1. Blue-Green-Deployments (L) — aktiv für Lokalbetrieb (lokale Domain)
+### A1. Production Environment on Own Server (L)
 
-- **Ziel:** Neue Version ohne Downtime ausspielen: erst neuen Stack auf Ersatz-Port starten,
-  Health-Check, dann Route im Proxy atomar umschalten, alten Stack herunterfahren.
-- **Ansatz:** Pro Umgebung zwei Farb-Slots (z. B. Port-Paare), Caddy-Route zeigt auf den
-  aktiven Slot; Umschalten per Reload (bereits vorhanden). Rollback = Slot zurückschalten.
-- **Abnahme:** Während eines Deploys mit künstlicher Verzögerung bleibt die URL durchgehend
-  mit 200 erreichbar; Umschaltzeit im Log messbar < 1 s.
-- **Hinweis:** Stateful Services (DB im selben Stack) brauchen Volume-Sharing oder
-  gelten als Ausnahme (nur Web-Service blue/green, Rest wird neu gestartet).
+- **Goal:** `production` as the fourth rung of the ladder dev → preview → beta → production.
+  URL `<project>.<domain>`, source is the newest **stable** release tag (`v*` without `-beta`),
+  triggered only by humans (operator), no agent access.
+- **Scope:** Own hosting machine (separate installation, own CA/DB or same
+  platform with a separate instance), agent token of the dev instance is not accepted there.
+  In: reconciler target "stable tag", manual `promote` (operator) from beta to production,
+  separate secrets/backups. Out: automatic promotion without humans.
+- **Steps:**
+  1. Clarify separation: own aiployd instance + own domain configuration on server 3
+     (no multi-host in one instance).
+  2. Channel semantics: stable tag = `v*` without suffix `-alpha/-beta/-rc`; desired state via
+     reconciler only after explicit operator "promote" signal (pin to tag).
+  3. Rights: agents receive **no** token on the prod instance; operator token only for
+     humans; deploy/status read-only for agents is not intended (no token = no access).
+  4. Backup/restore as on the dev instance (state + restic, store separately).
+- **Acceptance:** On a third host (or LXC for testing): agent token of the dev instance
+  is rejected with 401; operator promotes a stable tag; app healthy under
+  `https://<project>.<domain>`; previous state reachable via rollback.
+- **Dependencies:** Needs A5 (CI/release) for reproducible installations on server 3.
 
-### B2. Deployment-Cancel + Queue-Semantik (M)
+### A2. ACME Live + DNS-01 (M) — DEFERRED (see note above)
 
-- **Ziel:** `POST /v1/deployments/{id}/cancel` implementieren; wartende Deployments werden
-  durch neuere ersetzt (superseded), laufende an Phasengrenzen abgebrochen.
-- **Abnahme:** Cancel während Build/Health ⇒ Zustand `canceled`, Stack bleibt auf letztem
-  guten Stand; zweiter Deploy-Aufruf während laufendem Deployment ⇒ erstes wird superseded.
+- **Goal:** Real, publicly trusted certificates for `<project>.<domain>` (and subdomains)
+  without an installed own CA — prerequisite for public domains.
+- **Status:** `tls_mode: acme` is wired into the installer and the Caddy rendering
+  (HTTP-01 via Caddy automation), but never tested against a real domain.
+- **Steps:**
+  1. Point test domain to the test machine, make ports 80/443 reachable from outside.
+  2. Installer run with `--exposure public --tls acme --acme-email …` on a test instance;
+     check certificate issuance, renewal (mind short rate-limit windows) and redirect.
+  3. Connect DNS-01 provider (e.g. Cloudflare/Hetzner via Caddy DNS module or
+     `acme_dns` in Caddy JSON) so that wildcards (`*.<domain>`, `*.dev.<domain>` …) work.
+  4. Document: internal CA remains for LAN; ACME becomes standard for publicly reachable ones.
+- **Acceptance:** `https://<project>.<domain>` and `https://<project>.prev.<domain>` with
+  publicly trusted certificate from an external client without CA import; renewal runs.
+- **Risk:** Rate limits of Let's Encrypt during tests — use staging CA first for this.
 
-### B3. Laufzeit-Monitoring + Auto-Rollback bei Degradation (M)
+### A3. Ubuntu Matrix Live (S)
 
-- **Ziel:** Nach einem erfolgreichen Deploy erkannte Fehler zur Laufzeit
-  (Health-Probe schlägt wiederholt fehl, Container stirbt im Restart-Loop)
-  führen zu Alarm + optionalem Auto-Rollback (nur preview/beta).
-- **Schritte:** Periodische Health-Probes aller `ready`-Umgebungen in aiployd,
-  Zähler für Fehlschläge, Schwelle konfigurierbar; Ereignis ins Audit-Log;
-  optional Webhook/Benachrichtigung an einen konfigurierten Endpoint.
-- **Abnahme:** App wird nach Deploy „kaputt gemacht“ ⇒ nach Schwelle Rollback + Audit-Eintrag;
-  gesunde App bleibt unberührt.
+- **Goal:** Verify host and agent installers on Ubuntu 22.04 / 24.04 / 26.04 (amd64, optional arm64)
+  against real or emulated machines instead of only statically.
+- **Steps:** Per version a fresh VM/LXC (Proxmox host), run both one-liners,
+  `aiploy doctor`, mini deploy as in `test/e2e/phase1-api.sh`. Fix deviations (package names,
+  systemd-resolved role, Docker suite) and reflect in the installer.
+- **Acceptance:** Matrix table in `docs/plan/verifikation.md` with result per version = "executed".
+- **Note:** Not possible in the current environment for lack of KVM/nspawn — needs a real VM.
 
-### B4. Per-Branch-dev-Umgebungen mit TTL (M)
+### A4. Make Provider Auth on the Agent Machine Persistent (S)
 
-- **Ziel:** `aiploy_env_create {env:"dev", branch:"feature/x"}` ⇒ eigene URL
-  `https://<projekt>.dev-<branch-slug>.<domain>`, mehrere parallel existierende
-  Dev-Umgebungen pro Projekt, automatisches Zerstören nach TTL (z. B. 7 Tage).
-- **Voraussetzung:** Umgebungs-Constraint (project, kind) auf (project, kind, branch)
-  aufweiten; Migration aus A6 nutzen.
-- **Abnahme:** Zwei Branches gleichzeitig deployt und über getrennte URLs erreichbar;
-  TTL-Cleanup zerstört nur abgelaufene Branch-Umgebungen.
+- **Goal:** Unattended agent runs without manual env setting per session.
+- **Status:** The OpenCode key is passed per session as `OPENCODE_API_KEY`;
+  v2 auth is in the SQLite DB (`opencode auth login` is interactive).
+- **Steps:** Set the auth entry via the supported surface
+  (`opencode auth` non-interactively or documented import), alternatively a
+  systemd user service of the agent sessions with a fixed env file (chmod 0600).
+  Then a real LLM run (cheap model) against the MCP tools as a regression test.
+- **Acceptance:** `opencode auth list` shows the provider afterwards also in a fresh shell;
+  agent run without manual export works.
 
-### B5. MCP-Werkzeuge für Backups + Health (S)
+### A5. CI/CD for This Repo (M)
 
-- **Ziel:** `aiploy_backup_list` (alle Rollen), `aiploy_backup_create` und
-  `aiploy_backup_restore` (nur operator) sowie `aiploy_health` als MCP-Werkzeuge,
-  damit Agenten den vollen Zyklus ohne CLI/API-Umweg abbilden können.
+- **Goal:** Every push builds both binaries (amd64/arm64), runs Go tests + shell syntax checks,
+  and tags (`v*`) automatically create the release with SHA256SUMS.
+- **Steps:** GitHub Actions workflow: `go vet`, `go test ./...`, `bash -n` of all scripts,
+  policy corpus locally (`bun spikes/s2-policy/local-check.js` plus Python unit tests),
+  on tag: `scripts/build-release.sh` + `gh release` with assets.
+- **Acceptance:** Push to `main` ⇒ green run; tag `v0.1.1` ⇒ release assets without manual work.
+- **Dependency:** Needs no secrets in the repo (public release), only standard token of the action.
 
-### B6. Optional: Webhook-Beschleunigung (S)
+### A6. DB Migration Framework (S)
 
-- **Ziel:** GitHub-Webhook als zusätzlicher Trigger neben Polling (Latenz von ~2 min auf
-  Sekunden senken), Polling bleibt Fallback für lokale/offline Setups.
-- **Voraussetzung:** Öffentlich erreichbarer Endpoint oder Relay; Signaturprüfung (HMAC).
-- **Abnahme:** Push auf `main` löst preview-Deploy innerhalb ~15 s aus; ohne Webhook
-  funktioniert Polling unverändert.
+- **Goal:** Apply schema changes safely across versions.
+- **Status:** Currently `CREATE TABLE IF NOT EXISTS` (v1); a DB from v0.1.0 would not
+  automatically get new columns/tables.
+- **Steps:** `schema_migrations` table (version, applied at), numbered migrations
+  as SQL strings in the binary, backup before each migration (`aiploy.db.bak-<version>`),
+  abort on unknown higher version.
+- **Acceptance:** Test with v1 DB + code that migrates to v2: data remains, second start is a no-op.
+
+### A7. Off-Host Backups (S)
+
+- **Goal:** State backup and restic repository are not only on the host itself.
+- **Steps:** Write `aiployd backup-state` to a target path that is synchronized
+  via SFTP/rsync to a storage location (script + systemd timer or cron);
+  write restic repository directly to SFTP/S3 (`RESTIC_REPOSITORY=sftp:…`).
+  Store passphrase separately (already documented in `.secrets/`).
+- **Acceptance:** Backup directory present on the storage; restore comparison check
+  (`restic check`, DB opens) documented.
 
 ---
 
-## Phase C — Härtung (P2)
+## Phase B — Deployment and Operations Improvement (P1)
 
-### C1. Offline-Root-CA mit Intermediate (M)
+### B1. Blue-Green Deployments (L) — active for local operation (local domain)
 
-- Root-Schlüssel offline erzeugen (getrennt aufbewahrt), auf dem Host nur ein
-  rotierbares Intermediate (Caddy-PKI-Optionen `root`/`intermediate`).
-  Rotation eines kompromittierten Intermediates ohne CA-Wechsel auf allen Clients.
-- **Abnahme:** Host ohne Root-Key stellt weiter Zertifikate aus; nach Intermediate-Wechsel
-  akzeptieren Clients (mit alter Root) neue Blattzertifikate.
+- **Goal:** Roll out a new version without downtime: first start new stack on replacement port,
+  health check, then switch route in the proxy atomically, shut down old stack.
+- **Approach:** Two color slots per environment (e.g. port pairs), Caddy route points to the
+  active slot; switching via reload (already present). Rollback = switch slot back.
+- **Acceptance:** During a deploy with artificial delay the URL remains reachable
+  with 200 throughout; switch time measurable in log < 1 s.
+- **Note:** Stateful services (DB in the same stack) need volume sharing or
+  count as an exception (only web service blue/green, rest is restarted).
 
-### C2. Signierte Releases (S)
+### B2. Deployment Cancel + Queue Semantics (M)
 
-- Binaries und Installer mit Minisign/Cosign signieren; Installer prüfen Signatur
-  zusätzlich zur SHA-256-Prüfsumme (die bleibt Pflicht).
+- **Goal:** Implement `POST /v1/deployments/{id}/cancel`; waiting deployments are
+  replaced by newer ones (superseded), running ones aborted at phase boundaries.
+- **Acceptance:** Cancel during build/health ⇒ state `canceled`, stack remains at last
+  good state; second deploy call during running deployment ⇒ first is superseded.
 
-### C3. Egress-Filter für Container (M)
+### B3. Runtime Monitoring + Auto-Rollback on Degradation (M)
 
-- Standardmäßig nur erlaubte Ziele (z. B. nur DNS + konfigurierte Upstreams oder
-  Denylist für Metadaten/LAN ist bereits aktiv — zusätzlich Egress-Allowlist pro
-  Umgebung konfigurierbar). Kompromittierte Apps können keine beliebigen Ziele exfiltrieren.
+- **Goal:** Errors detected at runtime after a successful deploy
+  (health probe fails repeatedly, container dies in restart loop)
+  lead to alarm + optional auto rollback (preview/beta only).
+- **Steps:** Periodic health probes of all `ready` environments in aiployd,
+  counter for failures, threshold configurable; event into audit log;
+  optional webhook/notification to a configured endpoint.
+- **Acceptance:** App is "broken" after deploy ⇒ after threshold rollback + audit entry;
+  healthy app remains untouched.
 
-### C4. Volume- und Ressourcenquotas (M)
+### B4. Per-Branch Dev Environments with TTL (M)
 
-- XFS-Projektquoten oder Größenlimits pro benanntem Volume; Überschreitung ⇒
-  Deployment-Fehler mit klarer Meldung statt voller Platte. Aktuell schützt nur der
-  Plattenwächter des Hosts (ab 92 % keine neuen Deployments).
+- **Goal:** `aiploy_env_create {env:"dev", branch:"feature/x"}` ⇒ own URL
+  `https://<project>.dev-<branch-slug>.<domain>`, multiple simultaneously existing
+  dev environments per project, automatic destruction after TTL (e.g. 7 days).
+- **Prerequisite:** Widen environment constraint (project, kind) to (project, kind, branch);
+  use migration from A6.
+- **Acceptance:** Two branches deployed simultaneously and reachable via separate URLs;
+  TTL cleanup destroys only expired branch environments.
 
-### C5. Rootless Docker evaluieren (L, optional)
+### B5. MCP Tools for Backups + Health (S)
 
-- Spike S3 nachholen: Rootless mit Caddy auf dem Host (Ports 80/443 via sysctl/CAP),
-  BuildKit ohne Root. Entscheidung erst nach gemessenem Aufwand/Nutzen; kein Muss.
+- **Goal:** `aiploy_backup_list` (all roles), `aiploy_backup_create` and
+  `aiploy_backup_restore` (operator only) as well as `aiploy_health` as MCP tools,
+  so agents can map the full cycle without CLI/API detour.
 
-### C6. GitHub App statt Deploy-Keys (M)
+### B6. Optional: Webhook Acceleration (S)
 
-- Feingranulare Installation pro Repo statt einzelner Deploy-Keys;
-  begrenzt die Rechte des Hosts und vereinfacht Rotation.
+- **Goal:** GitHub webhook as additional trigger alongside polling (reduce latency from ~2 min to
+  seconds), polling remains fallback for local/offline setups.
+- **Prerequisite:** Publicly reachable endpoint or relay; signature verification (HMAC).
+- **Acceptance:** Push to `main` triggers preview deploy within ~15 s; without webhook
+  polling works unchanged.
 
-### C7. Private Registry + Build-Secrets (M)
+---
 
-- Registry-Credentials pro Projekt (gespeichert wie Secrets) für `pull` privater Images,
-  BuildKit-Secrets für Builds, die private Quellen brauchen. Aktuell: öffentliche
-  Registries und öffentliche Pakete ohne Zugangsdaten.
+## Phase C — Hardening (P2)
+
+### C1. Offline Root CA with Intermediate (M)
+
+- Generate root key offline (stored separately), only a
+  rotatable intermediate on the host (Caddy PKI options `root`/`intermediate`).
+  Rotation of a compromised intermediate without CA change on all clients.
+- **Acceptance:** Host without root key continues to issue certificates; after intermediate change
+  clients (with old root) accept new leaf certificates.
+
+### C2. Signed Releases (S)
+
+- Sign binaries and installer with Minisign/Cosign; installer verifies signature
+  in addition to the SHA-256 checksum (which remains mandatory).
+
+### C3. Egress Filter for Containers (M)
+
+- By default only allowed destinations (e.g. only DNS + configured upstreams or
+  denylist for metadata/LAN is already active — additionally egress allowlist per
+  environment configurable). Compromised apps cannot exfiltrate to arbitrary destinations.
+
+### C4. Volume and Resource Quotas (M)
+
+- XFS project quotas or size limits per named volume; exceeding ⇒
+  deployment error with clear message instead of full disk. Currently only the
+  host disk guard protects (no new deployments from 92 %).
+
+### C5. Evaluate Rootless Docker (L, optional)
+
+- Catch up on spike S3: rootless with Caddy on the host (ports 80/443 via sysctl/CAP),
+  BuildKit without root. Decision only after measured effort/benefit; not a must.
+
+### C6. GitHub App Instead of Deploy Keys (M)
+
+- Fine-grained installation per repo instead of individual deploy keys;
+  limits the host's rights and simplifies rotation.
+
+### C7. Private Registry + Build Secrets (M)
+
+- Registry credentials per project (stored like secrets) for `pull` of private images,
+  BuildKit secrets for builds that need private sources. Currently: public
+  registries and public packages without credentials.
 
 ---
 
 ## Phase D — Optional (P3)
 
-- **Dashboard (read-only)** für Menschen: Projektübersicht, Deployment-Status,
-  Logs — rein lesend, keine Steuerung (die bleibt Agenten/operator-API vorbehalten).
-- **Mehrere Nutzer / feinere Rollen** statt nur operator/agent/projekt-gescopt.
-- **Metriken/Logs-Export** (Prometheus-Endpoint, Log-Shipping) statt nur Dateien.
-- **Cluster-Modus** (mehrere Hosting-Hosts) — erst relevant bei >1 Host Bedarf.
+- **Dashboard (read-only)** for humans: project overview, deployment status,
+  logs — purely read-only, no control (which remains reserved for agents/operator API).
+- **Multiple users / finer roles** instead of only operator/agent/project-scoped.
+- **Metrics/log export** (Prometheus endpoint, log shipping) instead of only files.
+- **Cluster mode** (multiple hosting hosts) — only relevant when >1 host is needed.
 
 ---
 
-## Empfohlene Reihenfolge
+## Recommended Order
 
-1. **A5 (CI)** + **A6 (Migrationen)** — Fundament, klein und sofort machbar.
-2. **A1 (Production)** auf separater Maschine — größter verbleibender Funktionsblock.
-3. **A3/A4/A7** — Matrix, Agenten-Auth, Off-Host-Backups (Betriebshygiene parallel).
-4. **B2 → B1 → B3** — Cancel, **Blue-Green für den lokalen Betrieb**,
-   Laufzeit-Monitoring (Alltagserlebnis der Agenten).
-5. **B4/B5/B6**, danach **Phase C** nach Bedrohungsannahme.
+1. **A5 (CI)** + **A6 (migrations)** — foundation, small and immediately doable.
+2. **A1 (Production)** on a separate machine — largest remaining feature block.
+3. **A3/A4/A7** — matrix, agent auth, off-host backups (operations hygiene in parallel).
+4. **B2 → B1 → B3** — cancel, **blue-green for local operation**,
+   runtime monitoring (everyday experience of the agents).
+5. **B4/B5/B6**, then **Phase C** according to threat assumptions.
 
-Zurückgestellt (nach Betreiberentscheidung vom 20.12.2026 nicht in der aktiven
-Reihenfolge): **A2** (ACME live/DNS-01, öffentliche Domains). Das Feature
-bleibt als Konzept im Plan enthalten und wird erst auf ausdrücklichen Wunsch
-wieder aufgenommen. **B1 (Blue-Green) ist davon ausgenommen und bleibt aktiv**
-— geplant und getestet wird es gegen die lokale Domain mit eigener CA.
+Deferred (not in the active order per operator decision of 20.12.2026): **A2**
+(ACME live/DNS-01, public domains). The feature remains in the plan as a concept
+and will only be taken up again on explicit request. **B1 (blue-green) is exempt
+from this and remains active** — it is planned and tested against the local domain with its own CA.

@@ -1,74 +1,74 @@
-# Intent: ai-ploy — Agenten-bedienbare Hosting-Plattform für WebApps
+# Intent: ai-ploy — Agent-operable hosting platform for WebApps
 
-Status: bestätigt im Interview am 2026-12-19
+Status: confirmed in the interview on 2026-12-19
 
-Offen: Die Architekturentscheidung (Dokploy, Dokploy + Zusatzsoftware oder Eigenbau) ist bewusst nicht Teil dieses Dokuments.
+Open: The architecture decision (Dokploy, Dokploy + additional software, or custom build) is deliberately not part of this document.
 
-## Ergebnis
+## Outcome
 
-Eine selbstgehostete Hosting-Plattform, über die KI-Coding-Agents per API eigenständig Projekte und Umgebungen anlegen, docker-compose-Stacks deployen, Status und Fehler auslesen und pro Umgebung eine funktionierende HTTPS-URL bekommen. v1 deckt development, preview und beta ab.
+A self-hosted hosting platform through which AI coding agents independently create projects and environments via API, deploy docker-compose stacks, read status and errors, and receive a working HTTPS URL per environment. v1 covers development, preview, and beta.
 
-## Nutzer
+## Users
 
-Du als Betreiber und Reviewer. Die Agents sind die Bediener; Menschen klicken nicht mit.
+You as operator and reviewer. The agents are the operators; humans do not click.
 
-## Warum jetzt
+## Why now
 
-Agents schreiben inzwischen ganze Projekte, aber die letzte Meile fehlt: deployen, URL bekommen, Fehler sehen. (Annahme aus dem Interview, vom Nutzer nicht korrigiert.)
+Agents now write entire projects, but the last mile is missing: deploy, get a URL, see errors. (Assumption from the interview, not corrected by the user.)
 
-## Erfolg
+## Success
 
-Auf zwei frischen Debian/Ubuntu-Maschinen per Einzeiler installiert:
+Installed on two fresh Debian/Ubuntu machines via a one-liner:
 
-1. Agent legt Projekt und Umgebung an.
-2. Agent deployt einen Compose-Stack und bekommt eine HTTPS-URL, unter der die App gesund läuft.
-3. Agent kann Status und Fehler auslesen.
-4. Ein Commit auf `main` landet in preview, ein Beta-Tag in beta.
+1. Agent creates a project and environment.
+2. Agent deploys a Compose stack and receives an HTTPS URL under which the app runs healthily.
+3. Agent can read status and errors.
+4. A commit to `main` lands in preview, a beta tag in beta.
 
-## Grenzen
+## Boundaries
 
-- Zwei Einzeiler (`curl -fsSL <url> | bash`) ohne vorherigen Git-Clone: einer für die Agent-Maschine (OpenCode + OMOS), einer für die Hosting-Maschine (Docker, Reverse Proxy, Steuerung, optional DNS und CA).
-- Nicht-interaktiver Modus für die vollautomatische Initialisierung frischer Maschinen.
-- Domain im Installer wählbar: lokale Domain mit eigenem oder externem DNS, oder echte Domain. Eigene CA, unter `ca.<domain>` herunterladbar.
-- Agents kommen nur über die API an die Hosting-Maschine: kein SSH, kein Docker-Socket.
-- Jede Umgebung ist ein docker-compose-Stack, den der Agent im Repo pflegt.
+- Two one-liners (`curl -fsSL <url> | bash`) without a prior Git clone: one for the agent machine (OpenCode + OMOS), one for the hosting machine (Docker, reverse proxy, control plane, optionally DNS and CA).
+- Non-interactive mode for fully automated initialization of fresh machines.
+- Domain selectable in the installer: local domain with internal or external DNS, or a real domain. Own CA, downloadable under `ca.<domain>`.
+- Agents reach the hosting machine only via the API: no SSH, no Docker socket.
+- Every environment is a docker-compose stack maintained by the agent in the repo.
 
-## Nicht drin (v1)
+## Not included (v1)
 
-- production (später, auf eigenem Server)
-- Dashboard für Menschen
-- mehrere Nutzer
+- production (later, on its own server)
+- Dashboard for humans
+- Multiple users
 - Webhooks
-- Cluster und Skalierung
-- Backup von Projektdaten außer für beta-Volumes
+- Cluster and scaling
+- Backup of project data except for beta volumes
 
-## Umgebungen
+## Environments
 
-| Umgebung | URL | Quelle | Wer entscheidet |
+| Environment | URL | Source | Who decides |
 |---|---|---|---|
-| development | `<project>.dev.<domain>` | Branch nach Wahl des Agenten | Agent |
-| preview | `<project>.prev.<domain>` | HEAD von `main` | Reconciliation, Agent stößt nur an |
-| beta | `<project>.beta.<domain>` | neuester Tag `v*-beta.*` | Reconciliation, Agent stößt nur an |
-| production (später) | `<project>.<domain>` | neuester stabiler Tag | Mensch |
+| development | `<project>.dev.<domain>` | Branch of the agent's choice | Agent |
+| preview | `<project>.prev.<domain>` | HEAD of `main` | Reconciliation, agent only triggers |
+| beta | `<project>.beta.<domain>` | newest tag `v*-beta.*` | Reconciliation, agent only triggers |
+| production (later) | `<project>.<domain>` | newest stable tag | Human |
 
-Leiter: dev → preview → beta → production. Je höher die Stufe, desto weniger darf der Agent entscheiden.
+Ladder: dev → preview → beta → production. The higher the stage, the less the agent may decide.
 
-## Umfang von v1
+## Scope of v1
 
-- Health-Check als Teil des Deploys; Build-Logs bleiben nach dem Deploy abrufbar
-- Rollback auf den letzten guten Stand (Images mit Commit-SHA getaggt)
-- Secrets pro Umgebung, weder im Repo noch in Logs
-- Ressourcenlimits pro Stack und Disk-Schutz (Image- und Build-Cache-Bereinigung)
-- Netzwerk-Isolation zwischen Stacks
-- Zugangsschutz: bei lokaler Domain nur im LAN erreichbar; echte Domain mit öffentlicher IP nur mit Schutz. Keine echten Produktionsdaten in preview.
-- Aufräumen: `destroy` plus TTL für verwaiste dev- und preview-Umgebungen
-- Reservierte Projektnamen (z. B. `ca`, `api`)
-- Volume-Backups für beta
+- Health check as part of the deploy; build logs remain retrievable after the deploy
+- Rollback to the last good state (images tagged with commit SHA)
+- Secrets per environment, neither in the repo nor in logs
+- Resource limits per stack and disk protection (image and build cache cleanup)
+- Network isolation between stacks
+- Access protection: with a local domain reachable only on the LAN; real domain with public IP only with protection. No real production data in preview.
+- Cleanup: `destroy` plus TTL for orphaned dev and preview environments
+- Reserved project names (e.g. `ca`, `api`)
+- Volume backups for beta
 
-## Entscheidungen
+## Decisions
 
-- GitHub ist die Quelle für Code, Branches und Tags; der Hosting-Host liest per read-only Deploy-Key.
-- preview und beta laufen per Reconciliation (Polling): Der Hosting-Host vergleicht den Soll-Stand (HEAD von `main` bzw. neuester Beta-Tag) mit dem Ist-Stand und deployt bei Abweichung. Der Agent darf „jetzt prüfen" auslösen, aber nicht bestimmen, was dort läuft.
-- dev stößt der Agent explizit an, mit dem Branch seiner Wahl. v1 hat eine dev-Umgebung pro Projekt (letzter Aufruf gewinnt); per-Branch-Umgebungen mit TTL sind eine spätere Erweiterung.
-- Kanäle werden über Tag-Pattern definiert, nicht über das GitHub-Release-Objekt. Welcher Beta-Tag der neueste ist, entscheidet das Datum, nicht die Semver-Sortierung.
-- Volume-Backups in v1 für beta; für dev und preview nicht.
+- GitHub is the source for code, branches, and tags; the hosting host reads via read-only deploy key.
+- preview and beta run via reconciliation (polling): the hosting host compares the desired state (HEAD of `main` or newest beta tag) with the actual state and deploys on drift. The agent may trigger "check now" but may not determine what runs there.
+- dev is triggered explicitly by the agent, with the branch of its choice. v1 has one dev environment per project (last call wins); per-branch environments with TTL are a later extension.
+- Channels are defined via tag patterns, not via the GitHub release object. Which beta tag is the newest is decided by the date, not by Semver sorting.
+- Volume backups in v1 for beta; not for dev and preview.

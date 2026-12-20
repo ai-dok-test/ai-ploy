@@ -1,12 +1,12 @@
-# Spezifikation 03: Datenmodell, Zustände und Reconciliation
+# Specification 03: Data Model, States and Reconciliation
 
-Bezug: `docs/spec/01-systemarchitektur.md`, `docs/spec/02-agenten-api.md`
+Reference: `docs/spec/01-systemarchitektur.md`, `docs/spec/02-agenten-api.md`
 
-## Entitäten (SQLite)
+## Entities (SQLite)
 
-| Tabelle | Wichtige Felder |
+| Table | Important fields |
 |---|---|
-| `settings` | `key`, `value` — Domäne, Modi, Versionen, Intervalle |
+| `settings` | `key`, `value` — domain, modes, versions, intervals |
 | `tokens` | `id`, `name`, `hash`, `role` (`operator`/`agent`), `scope_project`, `created_at`, `expires_at`, `revoked_at`, `last_used_at` |
 | `projects` | `id`, `name`, `repo_url`, `default_branch`, `compose_path`, `deploy_key_id`, `state`, `created_at`, `deleted_at` |
 | `deploy_keys` | `id`, `project_id`, `public_key`, `private_key_path`, `created_at`, `rotated_at` |
@@ -18,97 +18,97 @@ Bezug: `docs/spec/01-systemarchitektur.md`, `docs/spec/02-agenten-api.md`
 | `reconcile_state` | `environment_id`, `last_checked_at`, `next_retry_at`, `attempts`, `blocked` |
 | `audit_log` | `id`, `ts`, `token_id`, `action`, `resource`, `status`, `ip`, `detail` |
 
-Geheimnisse werden mit XChaCha20-Poly1305 und eigenem Nonce je Wert verschlüsselt; der Schlüssel liegt in `/var/lib/aiploy/master.key` (32 Byte, Modus 0600, root). Token-Geheimnisse werden nur als SHA-256-Hash gespeichert.
+Secrets are encrypted with XChaCha20-Poly1305 and a dedicated nonce per value; the key lives in `/var/lib/aiploy/master.key` (32 bytes, mode 0600, root). Token secrets are stored only as a SHA-256 hash.
 
-Migrationen sind vorwärtsgerichtetes SQL im Binary. Vor jeder Migration wird `aiploy.db` nach `aiploy.db.bak-<version>` kopiert.
+Migrations are forward-only SQL embedded in the binary. Before every migration, `aiploy.db` is copied to `aiploy.db.bak-<version>`.
 
-## Zustände einer Umgebung
+## States of an environment
 
 ```
 absent ──create──▶ creating ──▶ deploying ──▶ ready
                                    │            │
                                    ▼            ▼
-                                 failed ◀───────┘ (neues Deployment schlägt fehl, kein Rollback)
+                                 failed ◀───────┘ (new deployment fails, no rollback)
                                    │
-        (preview/beta: Auto-Rollback) ──▶ ready
+        (preview/beta: auto-rollback) ──▶ ready
 
-ready/failed ──destroy──▶ destroying ──▶ destroyed ──(Frist)──▶ purged
+ready/failed ──destroy──▶ destroying ──▶ destroyed ──(grace period)──▶ purged
 ready ──restore (beta)──▶ restoring ──▶ ready
 ```
 
-| Zustand | Bedeutung |
+| State | Meaning |
 |---|---|
-| `creating` | Netz, Verzeichnisse und Platzhalter sind angelegt; das erste Deployment steht in der Warteschlange |
-| `ready` | Ein gesundes Deployment ist aktuell |
-| `deploying` | Ein Deployment läuft |
-| `failed` | Das letzte Deployment ist fehlgeschlagen und nichts Gesundes läuft (nur in `dev` möglich) |
-| `destroying` | Container werden entfernt |
-| `destroyed` | Container sind entfernt; Volumes sind `retained` bis `purge_after` |
-| `restoring` | Ein beta-Backup wird wiederhergestellt |
+| `creating` | Network, directories and placeholder are created; the first deployment is queued |
+| `ready` | A healthy deployment is current |
+| `deploying` | A deployment is running |
+| `failed` | The last deployment failed and nothing healthy is running (only possible in `dev`) |
+| `destroying` | Containers are being removed |
+| `destroyed` | Containers are removed; volumes are `retained` until `purge_after` |
+| `restoring` | A beta backup is being restored |
 
-Zusätzlich: `pinned_sha` (Umgebung läuft bewusst auf einem älteren Stand), `last_error` (letzter Fehler, auch wenn die Umgebung wieder `ready` ist), `blocked` (Reconciler hat nach drei Fehlversuchen aufgegeben).
+Additionally: `pinned_sha` (environment intentionally runs an older state), `last_error` (last error, even if the environment is `ready` again), `blocked` (reconciler gave up after three failed attempts).
 
-## Zustände eines Deployments
+## States of a deployment
 
 ```
 queued ──▶ fetching ──▶ validating ──▶ building ──▶ starting ──▶ health_checking ──▶ succeeded
    │           │            │            │            │               │
    └───────────┴────────────┴────────────┴────────────┴───────────────┴──▶ failed
-queued/laufend ──▶ superseded (durch ein neueres Deployment) oder canceled
+queued/running ──▶ superseded (by a newer deployment) or canceled
 ```
 
-| Phase | Was passiert | Fehlercode bei Abbruch |
+| Phase | What happens | Error code on abort |
 |---|---|---|
-| `fetching` | `git fetch`, Checkout des Refs, SHA festhalten | `repo_unreadable`, `ref_not_found` |
-| `validating` | Compose auflösen, Policy prüfen, `aiploy.yaml` lesen | `policy_violation`, `invalid_manifest` |
-| `building` | `docker compose build`, Log in Datei | `build_failed` |
+| `fetching` | `git fetch`, checkout of the ref, record SHA | `repo_unreadable`, `ref_not_found` |
+| `validating` | Resolve compose, check policy, read `aiploy.yaml` | `policy_violation`, `invalid_manifest` |
+| `building` | `docker compose build`, log to file | `build_failed` |
 | `starting` | `docker compose up -d --remove-orphans` | `start_failed` |
-| `health_checking` | HTTP-Proben gegen den veröffentlichten Port | `health_check_failed` |
+| `health_checking` | HTTP probes against the published port | `health_check_failed` |
 
-`source` ist `agent`, `reconciler`, `rollback` oder `selfcheck`. `attempt` zählt Wiederholungen desselben SHA.
+`source` is `agent`, `reconciler`, `rollback` or `selfcheck`. `attempt` counts retries of the same SHA.
 
-Regeln:
+Rules:
 
-- Pro Umgebung läuft höchstens ein Deployment. Ein neuer Auftrag markiert ein laufendes als `superseded` (Abbruch an der nächsten Phasengrenze) und reiht sich selbst ein; ein wartender Auftrag wird ersetzt.
-- Ein Deployment auf einen SHA, der bereits gesund läuft, endet als No-op.
-- Bei Fehlschlag in `preview` oder `beta` startet aiployd automatisch ein Deployment mit `source=rollback` auf `last_good_deployment_id`, ohne Build, mit den gespeicherten Image-Referenzen. Schlägt auch das fehl, bleibt die Umgebung `failed` und der Reconciler versucht es nicht erneut, bis sich der Soll-Stand ändert.
-- In `dev` bleibt der fehlerhafte Stand stehen, damit der Agent Logs lesen und den Zustand untersuchen kann.
+- At most one deployment runs per environment. A new job marks a running one as `superseded` (abort at the next phase boundary) and queues itself; a waiting job is replaced.
+- A deployment to a SHA that is already running healthy ends as a no-op.
+- On failure in `preview` or `beta`, aiployd automatically starts a deployment with `source=rollback` to `last_good_deployment_id`, without a build, using the stored image references. If that also fails, the environment remains `failed` and the reconciler does not retry until the desired state changes.
+- In `dev`, the faulty state remains in place so the agent can read logs and inspect the state.
 
 ## Reconciliation
 
-Intervall: 120 Sekunden, mit Jitter von ±20 %. Für jede Umgebung der Art `preview` oder `beta`, die nicht zerstört ist:
+Interval: 120 seconds, with jitter of ±20%. For every environment of kind `preview` or `beta` that is not destroyed:
 
-1. **Soll-Stand ermitteln.**
+1. **Determine desired state.**
    - `preview`: `git ls-remote <repo> refs/heads/<default_branch>` → SHA.
-   - `beta`: Tags mit dem Muster `v*-beta.*` (pro Projekt einstellbar) auflisten, den neuesten nach Erstellungsdatum des Tags wählen, SHA des zugehörigen Commits nehmen.
-2. **Pin prüfen.** Ist `pinned_sha` gesetzt und der Soll-SHA unverändert, bleibt die Umgebung gepinnt. Ändert sich der Soll-SHA, wird der Pin aufgehoben.
-3. **Abgleichen.** Soll-SHA = aktueller SHA und Umgebung `ready` → nichts tun.
-4. **Wiederholen.** Ist der Soll-SHA gleich dem zuletzt fehlgeschlagenen, wird mit Backoff wiederholt (1, 5, 15 Minuten). Nach drei Versuchen gilt die Umgebung als `blocked`, bis ein neuer Soll-SHA erscheint.
-5. **Deployen.** Sonst ein Deployment mit `source=reconciler` einreihen.
+   - `beta`: list tags matching `v*-beta.*` (configurable per project), choose the newest by tag creation date, take the SHA of the associated commit.
+2. **Check pin.** If `pinned_sha` is set and the desired SHA is unchanged, the environment stays pinned. If the desired SHA changes, the pin is lifted.
+3. **Compare.** Desired SHA = current SHA and environment `ready` → do nothing.
+4. **Retry.** If the desired SHA equals the last failed one, retry with backoff (1, 5, 15 minutes). After three attempts the environment counts as `blocked` until a new desired SHA appears.
+5. **Deploy.** Otherwise queue a deployment with `source=reconciler`.
 
-`POST …/reconcile` setzt `next_retry_at` auf jetzt und löst den nächsten Durchlauf sofort aus. Der Agent stößt damit nur an; der Ref kommt immer aus Schritt 1.
+`POST …/reconcile` sets `next_retry_at` to now and triggers the next run immediately. The agent only triggers this; the ref always comes from step 1.
 
-`dev` wird nicht abgeglichen. Der Agent bestimmt Branch und Zeitpunkt.
+`dev` is not reconciled. The agent determines branch and timing.
 
-## Aktivität, TTL und Aufräumen
+## Activity, TTL and Cleanup
 
-Aktivität ist ein Deployment, eine Secret-Änderung oder ein manueller Rollback. Statusabfragen zählen nicht, sonst hält ein pollender Agent eine Umgebung unbegrenzt am Leben.
+Activity is a deployment, a secret change or a manual rollback. Status queries do not count, otherwise a polling agent would keep an environment alive indefinitely.
 
-| Umgebung | Regel |
+| Environment | Rule |
 |---|---|
-| `dev` | 7 Tage ohne Aktivität → zerstören; Volumes 7 Tage behalten, dann löschen |
-| `preview` | 14 Tage ohne neuen Commit auf `main` → zerstören; Volumes 7 Tage behalten |
-| `beta` | wird nie automatisch zerstört; Volumes bleiben bis zur ausdrücklichen Löschung |
+| `dev` | 7 days without activity → destroy; keep volumes 7 days, then delete |
+| `preview` | 14 days without a new commit on `main` → destroy; keep volumes 7 days |
+| `beta` | never destroyed automatically; volumes remain until explicit deletion |
 
-Der Reconciler legt `preview` neu an, sobald wieder ein Commit auf `main` liegt. Ein zerstörtes `dev` wird nur durch den Agenten neu angelegt.
+The reconciler re-creates `preview` as soon as a commit on `main` appears again. A destroyed `dev` is re-created only by the agent.
 
-Tägliche Wartung:
+Daily maintenance:
 
-- Images je Umgebung: die letzten 5 erfolgreichen Stände behalten, ältere entfernen; ungetaggte Images und Build-Cache älter als 7 Tage entfernen.
-- Build-Logs: 30 Tage oder die letzten 50 Deployments je Umgebung.
-- Audit-Log: 180 Tage.
-- Platte: ab 85 % Füllstand Build-Cache leeren; ab 92 % neue Deployments ablehnen (`quota_exceeded`).
+- Images per environment: keep the last 5 successful states, remove older ones; remove untagged images and build cache older than 7 days.
+- Build logs: 30 days or the last 50 deployments per environment.
+- Audit log: 180 days.
+- Disk: from 85% usage clear build cache; from 92% reject new deployments (`quota_exceeded`).
 
 ## Audit
 
-Jeder API-Aufruf erzeugt einen Eintrag mit Token-ID, Aktion, Ressource, Status, Quell-IP und Zeit. Schreibende Aktionen enthalten zusätzlich die wichtigsten Parameter (ohne Geheimnisse). Das Audit-Log ist nur für `operator` lesbar.
+Every API call creates an entry with token ID, action, resource, status, source IP and time. Write actions additionally include the most important parameters (without secrets). The audit log is readable only by `operator`.

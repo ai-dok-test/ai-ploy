@@ -1,100 +1,100 @@
-# Spezifikation 05: Installer
+# Specification 05: Installer
 
-Bezug: `docs/spec/01-systemarchitektur.md`, `docs/spec/02-agenten-api.md`
+Reference: `docs/spec/01-systemarchitektur.md`, `docs/spec/02-agenten-api.md`
 
-Zwei Einzeiler, beide ohne vorherigen Git-Clone. Jedes Skript lädt ausschließlich Artefakte eines gepinnten GitHub-Releases und prüft deren SHA-256-Prüfsumme.
+Two one-liners, both without a prior Git clone. Each script downloads only artifacts of a pinned GitHub release and verifies their SHA-256 checksum.
 
-## Hosting-Maschine
+## Hosting Machine
 
 ```
 curl -fsSL https://github.com/<org>/ai-ploy/releases/download/<version>/install-host.sh \
   | sudo bash -s -- --domain example.com --dns install
 ```
 
-### Parameter
+### Parameters
 
-| Flag | Umgebungsvariable | Standard | Bedeutung |
+| Flag | Environment variable | Default | Meaning |
 |---|---|---|---|
-| `--domain` | `AIPLOY_DOMAIN` | – (Pflicht) | Basisdomain |
-| `--ip` | `AIPLOY_IP` | erkannte primäre IPv4 | Adresse für DNS-Records |
-| `--dns` | `AIPLOY_DNS` | `install` | `install` oder `external` |
-| `--dns-upstream` | `AIPLOY_DNS_UPSTREAM` | Resolver des Hosts | Upstream-DNS für dnsmasq |
-| `--tls` | `AIPLOY_TLS` | `internal` | `internal` oder `acme` |
-| `--acme-email` | `AIPLOY_ACME_EMAIL` | – | Pflicht bei `acme` |
-| `--exposure` | `AIPLOY_EXPOSURE` | `lan` | `lan` oder `public` |
-| `--allow-public-internal-ca` | – | aus | erlaubt `public` mit interner CA |
-| `--backup-passphrase-file` | – | wird erzeugt | Passphrase für restic |
-| `--backup-repo` | `AIPLOY_BACKUP_REPO` | lokal | restic-Repository |
-| `--unattended` | – | aus | automatische Sicherheitsupdates, Firewall-Grundregeln |
-| `--non-interactive` | – | automatisch ohne TTY | keine Rückfragen |
-| `--dry-run` | – | – | Plan ausgeben, nichts ändern |
-| `--upgrade` | – | – | vorhandene Installation aktualisieren |
-| `--uninstall`, `--purge` | – | – | entfernen, optional mit Daten |
+| `--domain` | `AIPLOY_DOMAIN` | – (required) | Base domain |
+| `--ip` | `AIPLOY_IP` | detected primary IPv4 | Address for DNS records |
+| `--dns` | `AIPLOY_DNS` | `install` | `install` or `external` |
+| `--dns-upstream` | `AIPLOY_DNS_UPSTREAM` | host's resolver | Upstream DNS for dnsmasq |
+| `--tls` | `AIPLOY_TLS` | `internal` | `internal` or `acme` |
+| `--acme-email` | `AIPLOY_ACME_EMAIL` | – | Required with `acme` |
+| `--exposure` | `AIPLOY_EXPOSURE` | `lan` | `lan` or `public` |
+| `--allow-public-internal-ca` | – | off | allows `public` with internal CA |
+| `--backup-passphrase-file` | – | generated | Passphrase for restic |
+| `--backup-repo` | `AIPLOY_BACKUP_REPO` | local | restic repository |
+| `--unattended` | – | off | automatic security updates, basic firewall rules |
+| `--non-interactive` | – | automatic without TTY | no prompts |
+| `--dry-run` | – | – | print plan, change nothing |
+| `--upgrade` | – | – | update existing installation |
+| `--uninstall`, `--purge` | – | – | remove, optionally with data |
 
-Regeln: `--exposure public` verlangt `--tls acme` oder ausdrücklich `--allow-public-internal-ca`; im Modus `public` erhalten alle Umgebungen standardmäßig Zugangsschutz `token`.
+Rules: `--exposure public` requires `--tls acme` or explicitly `--allow-public-internal-ca`; in `public` mode all environments get `token` access protection by default.
 
-### Schritte
+### Steps
 
-1. **Vorprüfung.** root; Betriebssystem Debian 12/13 oder Ubuntu 22.04/24.04/26.04; Architektur amd64 oder arm64; Ports 80 und 443 frei (bei `--dns install` auch 53); mindestens 20 GB freier Plattenplatz; mindestens 2 GB RAM; erreichbare Paketquellen. Sonst Abbruch mit klarer Meldung, ohne Änderung.
-2. **Grundpakete.** `ca-certificates curl gnupg git jq openssl iptables`.
-3. **Docker.** Signierschlüssel nach `/etc/apt/keyrings/docker.asc`, Quelle als deb822-Datei; konkurrierende Distributionspakete nur entfernen, wenn sie installiert sind; `docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin`; `/etc/docker/daemon.json` mit Log-Rotation, `live-restore`, IPv6 aus; Dienst aktivieren. Vorhandene Docker-Installationen werden geprüft (Version, Einstellungen) und nicht blind überschrieben.
-4. **Caddy.** Offizielle Paketquelle, Installation, Basiskonfiguration: Admin-API auf Unix-Socket `/run/caddy/admin.sock`, `skip_install_trust`, CA-Name `aiploy`. Die Konfiguration der Umgebungen erzeugt später aiployd.
-5. **DNS.** Bei `install`: dnsmasq installieren, den Stub-Listener von systemd-resolved abschalten, `/etc/dnsmasq.d/aiploy.conf` schreiben (`address=/<domain>/<ip>`, `address=/dev.<domain>/<ip>`, `address=/prev.<domain>/<ip>`, `address=/beta.<domain>/<ip>`, `local-service`, Upstream-Server), Port 53 nur für das LAN öffnen. Bei `external`: Records ausgeben.
-6. **aiployd.** Verzeichnisse anlegen, Release-Archiv und Prüfsumme laden, prüfen, nach `/usr/local/bin/aiployd` installieren, `/etc/aiploy/config.yaml` schreiben, systemd-Unit mit Härtung aktivieren.
-7. **Firewall.** Regeln für `DOCKER-USER` und `INPUT` aus `/etc/aiploy/firewall.sh` anwenden; eine systemd-Unit wendet sie nach jedem Docker-Start erneut an. SSH bleibt unberührt.
-8. **Initialisierung.** aiployd legt Datenbank, Master-Schlüssel, `operator`- und `agent`-Token an; Caddy erzeugt die interne CA beim ersten Start; das restic-Repository wird initialisiert.
-9. **Selbsttest.** `aiploy selfcheck` deployt das eingebaute Projekt `aiploy-selfcheck`, prüft die HTTPS-URL gegen die eigene CA und zerstört es wieder. Schlägt der Test fehl, endet der Installer mit einem Fehler und einem Hinweis auf `/var/log/aiploy/install.log`.
-10. **Ausgabe.** API-URL, `operator`- und `agent`-Token (einmalig), SHA-256-Fingerabdruck der Root-CA, DNS-Records für Router und Clients, der fertige Befehl für die Agent-Maschine.
+1. **Precheck.** root; operating system Debian 12/13 or Ubuntu 22.04/24.04/26.04; architecture amd64 or arm64; ports 80 and 443 free (with `--dns install` also 53); at least 20 GB free disk space; at least 2 GB RAM; reachable package sources. Otherwise abort with a clear message, without changes.
+2. **Base packages.** `ca-certificates curl gnupg git jq openssl iptables`.
+3. **Docker.** Signing key to `/etc/apt/keyrings/docker.asc`, source as deb822 file; remove competing distribution packages only if installed; `docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin`; `/etc/docker/daemon.json` with log rotation, `live-restore`, IPv6 off; enable service. Existing Docker installations are checked (version, settings) and not overwritten blindly.
+4. **Caddy.** Official package source, installation, base configuration: admin API on Unix socket `/run/caddy/admin.sock`, `skip_install_trust`, CA name `aiploy`. The environment configuration is generated later by aiployd.
+5. **DNS.** With `install`: install dnsmasq, disable the systemd-resolved stub listener, write `/etc/dnsmasq.d/aiploy.conf` (`address=/<domain>/<ip>`, `address=/dev.<domain>/<ip>`, `address=/prev.<domain>/<ip>`, `address=/beta.<domain>/<ip>`, `local-service`, upstream servers), open port 53 only for the LAN. With `external`: output records.
+6. **aiployd.** Create directories, download release archive and checksum, verify, install to `/usr/local/bin/aiployd`, write `/etc/aiploy/config.yaml`, enable systemd unit with hardening.
+7. **Firewall.** Apply rules for `DOCKER-USER` and `INPUT` from `/etc/aiploy/firewall.sh`; a systemd unit applies them again after every Docker start. SSH remains untouched.
+8. **Initialization.** aiployd creates database, master key, `operator` and `agent` tokens; Caddy generates the internal CA on first start; the restic repository is initialized.
+9. **Self-test.** `aiploy selfcheck` deploys the built-in project `aiploy-selfcheck`, checks the HTTPS URL against its own CA and destroys it again. If the test fails, the installer ends with an error and a pointer to `/var/log/aiploy/install.log`.
+10. **Output.** API URL, `operator` and `agent` tokens (one-time), SHA-256 fingerprint of the root CA, DNS records for router and clients, the finished command for the agent machine.
 
-### Idempotenz, Upgrade, Deinstallation
+### Idempotency, Upgrade, Uninstall
 
-- Jeder Schritt prüft den Ist-Zustand. Ein erneuter Lauf mit derselben Konfiguration ändert nichts.
-- Ein Lauf mit anderer Domain oder anderen Modi bricht ab, solange `/etc/aiploy/config.yaml` existiert, außer mit `--force`.
-- `--upgrade`: Datenbank sichern, neues Binary installieren, Migrationen ausführen, Dienst neu starten. Token und CA bleiben erhalten.
-- `--uninstall`: Dienste stoppen, Units, Binary, Konfiguration, Firewallregeln und dnsmasq-Konfiguration entfernen. `/var/lib/aiploy`, Docker-Volumes und die CA bleiben erhalten, außer mit `--purge`.
+- Every step checks the current state. A repeated run with the same configuration changes nothing.
+- A run with a different domain or different modes aborts as long as `/etc/aiploy/config.yaml` exists, unless `--force` is given.
+- `--upgrade`: back up database, install new binary, run migrations, restart service. Tokens and CA are preserved.
+- `--uninstall`: stop services, remove units, binary, configuration, firewall rules and dnsmasq configuration. `/var/lib/aiploy`, Docker volumes and the CA are preserved, unless `--purge` is given.
 
-## Agent-Maschine
+## Agent Machine
 
 ```
 curl -fsSL https://github.com/<org>/ai-ploy/releases/download/<version>/install-agent.sh \
   | bash -s -- --api https://api.example.com --ca-fingerprint sha256:<hex>
 ```
 
-Der Token wird nicht als Flag übergeben, sondern über die Umgebungsvariable `AIPLOY_TOKEN` oder `--token-file`, damit er nicht in der Prozessliste und der Shell-Historie landet.
+The token is not passed as a flag, but via the environment variable `AIPLOY_TOKEN` or `--token-file`, so it does not end up in the process list and shell history.
 
-### Parameter
+### Parameters
 
-| Flag | Bedeutung |
+| Flag | Meaning |
 |---|---|
-| `--api` | API-URL (Pflicht) |
-| `--ca-fingerprint` | SHA-256 der Root-CA; Pflicht, außer die API nutzt ein öffentlich vertrautes Zertifikat |
-| `--token-file` | Datei mit dem Agent-Token |
-| `--preset` | OMOS-Preset, Standard `openai` |
-| `--omos-config` | Pfad oder URL einer fertigen `oh-my-opencode-slim.json`; überspringt den OMOS-Installer |
-| `--opencode-version` | Version, auf die `opencode upgrade` nach der Installation geht |
-| `--no-omos`, `--no-trust` | OMOS-Installation bzw. Eintrag der CA in den System-Trust-Store überspringen |
-| `--dry-run`, `--uninstall` | wie beim Host-Installer |
+| `--api` | API URL (required) |
+| `--ca-fingerprint` | SHA-256 of the root CA; required unless the API uses a publicly trusted certificate |
+| `--token-file` | File with the agent token |
+| `--preset` | OMOS preset, default `openai` |
+| `--omos-config` | Path or URL of a ready-made `oh-my-opencode-slim.json`; skips the OMOS installer |
+| `--opencode-version` | Version that `opencode upgrade` moves to after installation |
+| `--no-omos`, `--no-trust` | skip OMOS installation or entry of the CA in the system trust store |
+| `--dry-run`, `--uninstall` | as with the host installer |
 
-### Schritte
+### Steps
 
-1. **Vorprüfung.** Nicht-root-Benutzer mit sudo; `curl`, `ca-certificates`; Netzwerk.
-2. **OpenCode.** Offizielles Installationsskript; `opencode --version` muss mindestens 2.4.3 sein (Untergrenze von OMOS); bei `--opencode-version` anschließend `opencode upgrade <version>`.
-3. **Bun.** Nur wenn weder `bunx` noch `npx` vorhanden sind; offizielles Installationsskript.
-4. **OMOS.** `bunx oh-my-opencode-slim@latest install --no-tui --preset=<preset>`. Existiert bereits eine `oh-my-opencode-slim.json`, bleibt sie erhalten; der Installer meldet das, statt zu überschreiben. Bei `--omos-config` wird die Datei gesetzt und der OMOS-Installer übersprungen.
-5. **aiploy-Client.** Release-Archiv und Prüfsumme laden, prüfen, nach `~/.local/bin/aiploy` installieren.
-6. **CA holen.** `http://ca.<domain>/root.crt` über einfaches HTTP laden, SHA-256 gegen `--ca-fingerprint` prüfen. Bei Abweichung Abbruch mit einer Warnung, dass die Verbindung manipuliert sein könnte. Danach in den System-Trust-Store eintragen (`/usr/local/share/ca-certificates/aiploy.crt`, `update-ca-certificates`) und, falls `libnss3-tools` vorhanden ist, in die NSS-Datenbank von Firefox.
-7. **Konfiguration.** `~/.config/aiploy/config.json` mit API-URL, Token, CA-Pfad und Fingerabdruck, Modus 0600.
-8. **MCP.** `aiploy mcp` in der OpenCode-Konfiguration registrieren; ein zweiter Lauf überschreibt keinen fremden Eintrag.
-9. **Prüfung.** `aiploy ping` und `aiploy whoami`; Ergebnis ausgeben.
-10. **Ausgabe.** Nächste Schritte: Provider-Schlüssel als Umgebungsvariable setzen oder `opencode auth login` ausführen; danach kann der erste Agent starten.
+1. **Precheck.** Non-root user with sudo; `curl`, `ca-certificates`; network.
+2. **OpenCode.** Official installation script; `opencode --version` must be at least 2.4.3 (lower bound of OMOS); with `--opencode-version`, run `opencode upgrade <version>` afterwards.
+3. **Bun.** Only if neither `bunx` nor `npx` is present; official installation script.
+4. **OMOS.** `bunx oh-my-opencode-slim@latest install --no-tui --preset=<preset>`. If an `oh-my-opencode-slim.json` already exists, it is preserved; the installer reports this instead of overwriting. With `--omos-config`, the file is set and the OMOS installer is skipped.
+5. **aiploy client.** Download release archive and checksum, verify, install to `~/.local/bin/aiploy`.
+6. **Fetch CA.** Download `http://ca.<domain>/root.crt` over plain HTTP, verify SHA-256 against `--ca-fingerprint`. On mismatch, abort with a warning that the connection could be tampered with. Then add to the system trust store (`/usr/local/share/ca-certificates/aiploy.crt`, `update-ca-certificates`) and, if `libnss3-tools` is present, to the Firefox NSS database.
+7. **Configuration.** `~/.config/aiploy/config.json` with API URL, token, CA path and fingerprint, mode 0600.
+8. **MCP.** Register `aiploy mcp` in the OpenCode configuration; a second run does not overwrite a foreign entry.
+9. **Check.** `aiploy ping` and `aiploy whoami`; output result.
+10. **Output.** Next steps: set provider key as environment variable or run `opencode auth login`; then the first agent can start.
 
-## Vertrauensanker beim ersten Kontakt
+## Trust Anchor on First Contact
 
-Der Client kann die CA nicht prüfen, bevor er sie kennt. Der Host-Installer gibt deshalb den Fingerabdruck der Root-CA aus, und der Agent-Installer verlangt ihn als Parameter. Ein Angreifer im LAN, der die erste Abfrage über HTTP umleitet, fällt durch die Fingerabdruckprüfung auf. Der Token wird erst nach erfolgreicher Prüfung an die API gesendet.
+The client cannot verify the CA before it knows it. The host installer therefore outputs the root CA fingerprint, and the agent installer requires it as a parameter. An attacker in the LAN who redirects the first query over HTTP is caught by the fingerprint check. The token is sent to the API only after successful verification.
 
-## DNS-Records
+## DNS Records
 
-Im Modus `--dns external` und für den Router im Modus `install`:
+In `--dns external` mode and for the router in `install` mode:
 
 ```
 <domain>            A  <host-ip>   (optional)
@@ -106,14 +106,14 @@ api.<domain>        A  <host-ip>
 *.beta.<domain>     A  <host-ip>
 ```
 
-Ein einzelner Wildcard `*.<domain>` reicht nicht, weil ein Wildcard nur eine Label-Ebene abdeckt.
+A single wildcard `*.<domain>` is not enough because a wildcard covers only one label level.
 
-## CA-Verteilung an Menschen
+## CA Distribution to Humans
 
-Unter `ca.<domain>` liegen die Root-CA als `root.crt` (über HTTP und HTTPS) und eine kurze Anleitung für Linux, macOS, Windows und Firefox. Der Browser-Zugriff auf preview und beta setzt voraus, dass die CA auf dem jeweiligen Gerät installiert ist.
+Under `ca.<domain>` are the root CA as `root.crt` (over HTTP and HTTPS) and short instructions for Linux, macOS, Windows and Firefox. Browser access to preview and beta requires the CA to be installed on the respective device.
 
-## Was der Installer nicht tut
+## What the Installer Does Not Do
 
-- Keine automatische Änderung von DHCP- oder Router-Einstellungen. Im Modus `install` müssen die Clients den DNS-Dienst des Hosts als Resolver nutzen; der Installer gibt die Adresse aus.
-- Kein Eingriff in bestehende Firewalls, außer den beschriebenen Container-Regeln und, bei `--unattended`, dem Öffnen von 80, 443 und 53 für das LAN.
-- Kein Import bestehender Projekte.
+- No automatic change of DHCP or router settings. In `install` mode, clients must use the host's DNS service as resolver; the installer outputs the address.
+- No interference with existing firewalls, except the described container rules and, with `--unattended`, opening 80, 443 and 53 for the LAN.
+- No import of existing projects.
