@@ -2,7 +2,7 @@
 Description=Re-apply ai-ploy container network rules
 
 [Timer]
-OnBootSec=2min
+OnBootSec=30s
 OnUnitActiveSec=10min
 AccuracySec=1min
 

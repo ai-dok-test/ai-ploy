@@ -11,7 +11,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -74,6 +76,15 @@ func Reload(cfg config.Config, content string) error {
 	tmp := cfg.CaddyConfigPath + ".tmp"
 	if err := os.WriteFile(tmp, []byte(content), 0o640); err != nil {
 		return err
+	}
+	// Caddy läuft als eigener User und muss die Datei beim Start lesen können:
+	// Gruppe caddy setzen (Fallback: group-lesbar für alle).
+	if grp, err := user.LookupGroup("caddy"); err == nil {
+		if gid, err := strconv.Atoi(grp.Gid); err == nil {
+			_ = os.Chown(tmp, -1, gid)
+		}
+	} else {
+		_ = os.Chmod(tmp, 0o644)
 	}
 	if err := os.Rename(tmp, cfg.CaddyConfigPath); err != nil {
 		return err

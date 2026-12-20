@@ -9,3 +9,6 @@ Type=oneshot
 RemainAfterExit=yes
 EnvironmentFile=-/etc/aiploy/firewall.env
 ExecStart=/etc/aiploy/firewall.sh
+
+[Install]
+WantedBy=multi-user.target

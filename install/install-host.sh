@@ -17,7 +17,7 @@
 #   --dry-run         nur Plan ausgeben, nichts verändern (nach Vorprüfung)
 set -euo pipefail
 
-DOMAIN="" DNS_MODE="external" BINARY="${AIPLOY_BINARY:-}" RELEASE_URL="${AIPLOY_RELEASE_URL:-}" EXPOSURE="lan" DRY=0 TLS_MODE="internal" ACME_EMAIL="" ALLOW_PUBLIC_CA=0
+DOMAIN="" DNS_MODE="external" BINARY="${AIPLOY_BINARY:-}" RELEASE_URL="${AIPLOY_RELEASE_URL:-}" EXPOSURE="lan" DRY=0 TLS_MODE="internal" ACME_EMAIL="" ALLOW_PUBLIC_CA=0 UNINSTALL=0 PURGE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --domain) DOMAIN="$2"; shift 2 ;;
@@ -28,12 +28,51 @@ while [ $# -gt 0 ]; do
     --tls) TLS_MODE="$2"; shift 2 ;;
     --acme-email) ACME_EMAIL="$2"; shift 2 ;;
     --allow-public-internal-ca) ALLOW_PUBLIC_CA=1; shift ;;
+    --uninstall) UNINSTALL=1; shift ;;
+    --purge) PURGE=1; shift ;;
     --non-interactive) shift ;;
     --dry-run) DRY=1; shift ;;
     -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unbekannte Option: $1" >&2; exit 2 ;;
   esac
 done
+# --- Deinstallation (vor der Domain-Pflicht, da dafür keine Domain nötig ist) ---
+if [ "$UNINSTALL" = 1 ]; then
+  echo "== Deinstallation ai-ploy (purge=$PURGE)"
+  systemctl disable --now aiployd >/dev/null 2>&1 || true
+  # Firewall-Ketten entfernen (Sprungregeln zuerst)
+  iptables -D INPUT -s 172.16.0.0/12 -j AIPLOY-INPUT >/dev/null 2>&1 || true
+  iptables -D DOCKER-USER -s 172.16.0.0/12 -j AIPLOY-FWD >/dev/null 2>&1 || true
+  iptables -F AIPLOY-INPUT >/dev/null 2>&1 || true
+  iptables -F AIPLOY-FWD >/dev/null 2>&1 || true
+  iptables -X AIPLOY-INPUT >/dev/null 2>&1 || true
+  iptables -X AIPLOY-FWD >/dev/null 2>&1 || true
+  systemctl disable --now aiploy-firewall.timer >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/aiployd.service \
+        /etc/systemd/system/aiploy-firewall.service \
+        /etc/systemd/system/aiploy-firewall.timer \
+        /etc/systemd/system/caddy.service.d/aiploy.conf \
+        /usr/local/bin/aiployd \
+        /etc/aiploy/config.yaml /etc/aiploy/firewall.sh /etc/aiploy/firewall.env
+  if [ -f /etc/dnsmasq.d/aiploy.conf ]; then
+    rm -f /etc/dnsmasq.d/aiploy.conf
+    systemctl disable --now dnsmasq >/dev/null 2>&1 || true
+  fi
+  systemctl daemon-reload
+  if [ -f /etc/aiploy/restic-passphrase ]; then
+    echo "Hinweis: /etc/aiploy/restic-passphrase bleibt erhalten (für beta-Backups). Mit --purge wird sie entfernt."
+  fi
+  if [ "$PURGE" = 1 ]; then
+    rm -rf /var/lib/aiploy /etc/aiploy \
+           /var/lib/caddy/.local/share/caddy/pki
+    echo "Purge: State, Konfiguration und CA-Daten entfernt. Docker-Container/Volumes bleiben unverändert."
+  else
+    echo "State (/var/lib/aiploy), CA und Docker-Daten bleiben erhalten. Mit --purge vollständig entfernen."
+  fi
+  echo "Deinstallation abgeschlossen."
+  exit 0
+fi
+
 [ -n "$DOMAIN" ] || { echo "--domain ist Pflicht" >&2; exit 2; }
 if [ "$EXPOSURE" = public ] && [ "$TLS_MODE" != acme ] && [ "$ALLOW_PUBLIC_CA" != 1 ]; then
   echo "--exposure public verlangt --tls acme --acme-email <adresse> (oder --allow-public-internal-ca)" >&2; exit 2
@@ -86,6 +125,12 @@ if command -v docker >/dev/null && docker compose version >/dev/null 2>&1; then
   info "bereits vorhanden: $(docker --version)"
 else
   REPO_ID="$ID"
+  # Distributions-Pakete (docker.io & Co.) kollidieren mit Docker CE und vorher entfernen.
+  CONFLICTS=$(dpkg --get-selections docker.io docker-compose docker-doc docker-buildx podman-docker containerd runc 2>/dev/null | awk '$2=="install"{print $1}' || true)
+  if [ -n "$CONFLICTS" ]; then
+    info "entferne Distributions-Dockerpakete: $CONFLICTS"
+    apt-get remove -y -qq $CONFLICTS >/dev/null 2>&1 || true
+  fi
   if plan "docker repo ${REPO_ID} ${VERSION_CODENAME}"; then
     install -m 0755 -d /etc/apt/keyrings
     curl -fsSL "https://download.docker.com/linux/${REPO_ID}/gpg" -o /etc/apt/keyrings/docker.asc
@@ -275,6 +320,8 @@ if plan "systemd: caddy + aiployd"; then
 }
 EOF
   fi
+  # Caddyfile muss vom caddy-User lesbar sein (aiployd schreibt es später mit Gruppe caddy neu).
+  chgrp caddy /var/lib/aiploy/caddy/Caddyfile 2>/dev/null || chmod 644 /var/lib/aiploy/caddy/Caddyfile
   systemctl daemon-reload
   systemctl enable --now caddy
   systemctl enable aiployd

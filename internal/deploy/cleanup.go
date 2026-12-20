@@ -102,10 +102,10 @@ func (m *Manager) StartLoops() {
 		}
 	}()
 	go func() {
-		// Täglich beta-Backups (Startzeit egal; Phase 4 einfach).
+		// Täglich beta-Backups — erster Lauf erst nach 24 h (kein Spam bei jedem Neustart).
 		for {
-			m.BackupAllBeta()
 			time.Sleep(24 * time.Hour)
+			m.BackupAllBeta()
 		}
 	}()
 }

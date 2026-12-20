@@ -60,7 +60,10 @@ Wiederherstellung auf einem neuen Host:
 2. Dienst stoppen: `systemctl stop aiployd`.
 3. `aiploy.db` und `master.key` aus dem State-Backup nach `/var/lib/aiploy/`
    kopieren, `keys/` und `config.yaml` nach `/etc/aiploy/config.yaml` bzw.
-   `/var/lib/aiploy/keys/` wiederherstellen.
+   `/var/lib/aiploy/keys/` wiederherstellen. **Wichtig:** vorher
+   `aiploy.db-wal` und `aiploy.db-shm` der frischen Installation entfernen,
+   sonst überschreibt die alte WAL-Datei die restaurierte Datenbank
+   (im Restore-Drill erlebt).
 4. CA-Dateien nach `/var/lib/caddy/.local/share/caddy/pki/authorities/local/`
    zurückkopieren (falls die CA übernommen werden soll; sonst bleibt die neue
    CA und Clients müssen sie neu vertrauen).

@@ -77,6 +77,43 @@ func TestSecretsRoundTrip(t *testing.T) {
 	}
 }
 
+func TestEnvironmentReviveAfterDestroy(t *testing.T) {
+	st := testStore(t)
+	if err := st.CreateProject(Project{Name: "shop", RepoURL: "/tmp/shop"}); err != nil {
+		t.Fatal(err)
+	}
+	env1, err := st.CreateEnvironment("shop", "dev", "lan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSecret(env1.ID, "KEY1", "wert"); err != nil {
+		t.Fatal(err)
+	}
+	env1.State = "destroyed"
+	env1.DestroyedAt = now()
+	env1.Port = 12345
+	if err := st.UpdateEnvironment(env1); err != nil {
+		t.Fatal(err)
+	}
+	env2, err := st.CreateEnvironment("shop", "dev", "lan")
+	if err != nil {
+		t.Fatalf("revive fehlgeschlagen: %v", err)
+	}
+	if env2.ID != env1.ID {
+		t.Fatalf("revive hat neue ID %s statt %s (Secrets gingen verloren)", env2.ID, env1.ID)
+	}
+	if env2.State != "creating" || env2.Port != 0 {
+		t.Fatalf("revive Zustand falsch: %+v", env2)
+	}
+	m, _ := st.SecretsMap(env2.ID)
+	if m["KEY1"] != "wert" {
+		t.Fatalf("Secret nach Revive verloren: %v", m)
+	}
+	if _, ok := st.EnvironmentByKind("shop", "dev"); !ok {
+		t.Fatal("revivierte Umgebung nicht findbar")
+	}
+}
+
 func TestProjectEnvDeploymentCRUD(t *testing.T) {
 	st := testStore(t)
 	if err := st.CreateProject(Project{Name: "a", RepoURL: "https://example.invalid/a.git"}); err != nil {

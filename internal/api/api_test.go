@@ -151,6 +151,31 @@ func TestScopedTokenAndSecrets(t *testing.T) {
 	}
 }
 
+func TestValidRepoURL(t *testing.T) {
+	cases := []struct {
+		raw   string
+		allow bool
+		want  bool
+	}{
+		{"git@github.com:org/repo.git", false, true},
+		{"root@test-04.lan:/srv/repo.git", false, true},
+		{"ssh://git@gitlab.example.com/org/repo.git", false, true},
+		{"https://github.com/org/repo.git", false, true},
+		{"git@10.0.0.9:org/repo.git", false, false},
+		{"https://192.168.1.5/repo.git", false, false},
+		{"https://localhost/repo.git", false, false},
+		{"/srv/lokales/repo", false, false},
+		{"/srv/lokales/repo", true, true},
+		{"--upload-pack=touch", true, false},
+		{"", true, false},
+	}
+	for _, tc := range cases {
+		if got := validRepoURL(tc.raw, tc.allow); got != tc.want {
+			t.Errorf("validRepoURL(%q, allowLocal=%v)=%v, erwartet %v", tc.raw, tc.allow, got, tc.want)
+		}
+	}
+}
+
 func TestPublicExposureForcesToken(t *testing.T) {
 	// Server mit öffentlicher Exposition: access_mode lan muss erzwungen token werden.
 	dir := t.TempDir()

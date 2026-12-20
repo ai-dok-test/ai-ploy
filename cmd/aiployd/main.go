@@ -153,6 +153,8 @@ func runBackupState(args []string) {
 		}
 	}
 	copyFile(cfg.MasterKeyPath(), filepath.Join(target, "master.key"))
+	// Restic-Passphrase gehört zum Backup (ohne sie sind beta-Backups unlesbar).
+	copyFile(cfg.BackupPassFile, filepath.Join(target, "restic-passphrase"))
 	if data, err := os.ReadFile(configPath); err == nil {
 		_ = os.WriteFile(filepath.Join(target, "config.yaml"), data, 0o640)
 	}

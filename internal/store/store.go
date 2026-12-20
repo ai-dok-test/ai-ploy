@@ -299,11 +299,21 @@ func scanEnv(row interface{ Scan(...any) error }) (Environment, bool) {
 const envCols = `id,project,kind,state,current_deployment_id,last_good_deployment_id,desired_ref,desired_sha,pinned_sha,port,web_service,access_mode,access_hash,created_at,destroyed_at,last_activity_at,last_error_code,last_error_message`
 
 func (s *Store) CreateEnvironment(project, kind, accessMode string) (Environment, error) {
-	e := Environment{ID: RandID("env_"), Project: project, Kind: kind, State: "creating", AccessMode: accessMode, CreatedAt: now(), LastActivityAt: now()}
-	if e.AccessMode == "" {
-		e.AccessMode = "lan"
+	if accessMode == "" {
+		accessMode = "lan"
 	}
-	_, err := s.db.Exec(`INSERT INTO environments(id,project,kind,state,access_mode,created_at,last_activity_at) VALUES(?,?,?,?,?,?,?)`,
+	// Zerstörte Umgebung mit gleicher ID reaktivieren (Secrets und Historie bleiben zugeordnet);
+	// die UNIQUE(project,kind)-Constraint gilt über alle Zeilen.
+	var existingID string
+	err := s.db.QueryRow(`SELECT id FROM environments WHERE project=? AND kind=?`, project, kind).Scan(&existingID)
+	if err == nil && existingID != "" {
+		e := Environment{ID: existingID, Project: project, Kind: kind, State: "creating", AccessMode: accessMode, CreatedAt: now(), LastActivityAt: now()}
+		_, uerr := s.db.Exec(`UPDATE environments SET state='creating', destroyed_at='', current_deployment_id='', last_good_deployment_id='', desired_ref='', desired_sha='', pinned_sha='', port=0, web_service='', access_mode=?, access_hash='', created_at=?, last_activity_at=?, last_error_code='', last_error_message='' WHERE id=?`,
+			accessMode, e.CreatedAt, e.LastActivityAt, existingID)
+		return e, uerr
+	}
+	e := Environment{ID: RandID("env_"), Project: project, Kind: kind, State: "creating", AccessMode: accessMode, CreatedAt: now(), LastActivityAt: now()}
+	_, err = s.db.Exec(`INSERT INTO environments(id,project,kind,state,access_mode,created_at,last_activity_at) VALUES(?,?,?,?,?,?,?)`,
 		e.ID, e.Project, e.Kind, e.State, e.AccessMode, e.CreatedAt, e.LastActivityAt)
 	return e, err
 }

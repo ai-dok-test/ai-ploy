@@ -285,13 +285,14 @@ func validRepoURL(raw string, allowLocal bool) bool {
 		return false
 	}
 	host := ""
-	isLocal := !strings.Contains(raw, "://") && !strings.HasPrefix(raw, "git@")
+	isScp := scpLikeRE.MatchString(raw)
+	isLocal := !strings.Contains(raw, "://") && !isScp
 	if strings.Contains(raw, "://") {
 		if u, err := url.Parse(raw); err == nil {
 			host = u.Hostname()
 		}
-	} else if strings.HasPrefix(raw, "git@") {
-		rest := strings.TrimPrefix(raw, "git@")
+	} else if isScp {
+		rest := raw[strings.LastIndex(raw, "@")+1:]
 		if h, _, ok := strings.Cut(rest, ":"); ok {
 			host = h
 		}
@@ -363,7 +364,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	pub, _ := s.mgr.EnsureDeployKey(body.Name)
 	created, _ := s.st.ProjectByName(body.Name)
 	resp := map[string]any{"project": s.projectJSON(created)}
-	if pub != "" && (strings.HasPrefix(body.RepoURL, "git@") || strings.Contains(body.RepoURL, "ssh://")) {
+	if pub != "" && (IsScpLikeURL(body.RepoURL) || strings.Contains(body.RepoURL, "ssh://")) {
 		resp["deploy_key"] = map[string]any{
 			"public_key": pub,
 			"hint":       "Als (read-only) Deploy-Key im Repository hinterlegen, danach POST /verify aufrufen.",
@@ -420,7 +421,7 @@ func (s *Server) verifyProject(w http.ResponseWriter, r *http.Request) {
 	cmd.Dir = work
 	env := append([]string{}, os.Environ()...)
 	env = append(env, "GIT_TERMINAL_PROMPT=0")
-	if strings.HasPrefix(p.RepoURL, "git@") || strings.Contains(p.RepoURL, "ssh://") {
+	if IsScpLikeURL(p.RepoURL) || strings.Contains(p.RepoURL, "ssh://") {
 		key := filepath.Join(s.cfg.KeysDir(), name, "id_ed25519")
 		env = append(env, "GIT_SSH_COMMAND=ssh -i "+key+" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15")
 	}
@@ -868,6 +869,12 @@ func envImageRefsFallback(st *store.Store, project, env, sha string) string {
 var secretKeyRE = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
 
 var rollbackSHARX = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
+
+// scpLikeRE erkennt SCP-URLs wie git@github.com:org/repo.git oder root@host:/srv/repo.git.
+var scpLikeRE = regexp.MustCompile(`^[^/@\s]+@[^/:\s]+:.+$`)
+
+// IsScpLikeURL ist für andere Pakete sichtbar (Deploy-Key-Nutzung in deploy).
+func IsScpLikeURL(raw string) bool { return scpLikeRE.MatchString(raw) }
 
 func (s *Server) putSecrets(w http.ResponseWriter, r *http.Request) {
 	tok, _ := tokenFrom(r)

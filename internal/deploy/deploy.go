@@ -74,6 +74,8 @@ func parseDurationDefault(s string, def time.Duration) time.Duration {
 	return def
 }
 
+var scpLikeRE = regexp.MustCompile(`^[^/@\s]+@[^/:\s]+:.+$`)
+
 var nameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 func ValidName(n string) bool { return nameRE.MatchString(n) }
@@ -122,7 +124,8 @@ func (m *Manager) EnsureDeployKey(project string) (string, error) {
 func (m *Manager) gitEnv(project string) []string {
 	env := append([]string{}, os.Environ()...)
 	env = append(env, "GIT_TERMINAL_PROMPT=0")
-	isSSH := strings.HasPrefix(projectRepoURL(m, project), "git@") || strings.Contains(projectRepoURL(m, project), "ssh://")
+	repoURL := projectRepoURL(m, project)
+	isSSH := scpLikeRE.MatchString(repoURL) || strings.Contains(repoURL, "ssh://")
 	if isSSH {
 		key := filepath.Join(m.cfg.KeysDir(), project, "id_ed25519")
 		env = append(env, "GIT_SSH_COMMAND=ssh -i "+key+" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15")

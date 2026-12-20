@@ -63,27 +63,27 @@ vorgesehen, aber nicht ausgeführt.
 
 | ID | Ergebnis | Nachweis |
 |---|---|---|
-| FEAS-01 | teilweise | Beide Installer EXIT=0 auf frischem Debian 13 (.31 Host, .32 Agent, inkl. OpenCode/OMOS); Ubuntu-Matrix offen |
-| FEAS-02 | erfüllt | Phase-1-E2E (`test/e2e/phase1-api.sh`, `mcp-e2e.py`): Deploy `succeeded`, HTTPS-URL gesund |
+| FEAS-01 | teilweise | Beide Installer EXIT=0 auf frischem Debian 13 (.31 Host, .32 Agent, inkl. OpenCode/OMOS) und mehrfach idempotent erneut gelaufen; Ubuntu-Live-Test in dieser Umgebung blockiert (kein KVM, verschachteltes nspawn scheitert am `/proc`-Overmount des äußeren LXC). Statisch geprüft: Docker-Suites `jammy`/`noble`/`resolute` und `bookworm`/`trixie` liefern HTTP 200; Installer entfernt Distributions-Dockerpakete vor der CE-Installation |
+| FEAS-02 | erfüllt | Phase-1-E2E (`test/e2e/phase1-api.sh`, `mcp-e2e.py`): Deploy `succeeded`, HTTPS-URL gesund; zusätzlich SSH-Git-Deploy über `root@test-04.lan` (Bare-Repo auf .32, Deploy-Key) erfolgreich |
 | FEAS-03 | erfüllt | Phase-2-E2E 12/12 (`test/e2e/phase2.sh`): main→preview, Beta-Tags→beta, Ref-Ablehnung 409, Auto-Rollback, Pinning + Aufhebung |
 | FEAS-04 | erfüllt | Docker CE 29.10.2 / Compose v5.8.1, Caddy 2.11.9, dnsmasq/restic aus offiziellen Quellen auf Debian 13 installiert |
-| FEAS-05 | teilweise | Host-Installer mehrfach idempotent erneut gelaufen (Tokens/CA unverändert); `--uninstall`/`--purge` nicht gebaut (Phase-1-Schnitt) |
-| FEAS-06 | teilweise | Modus `external` per `/etc/hosts` auf den Testcontainern genutzt; Modus `install` (dnsmasq) im Installer gebaut, auf Debian 13 nicht gegen einen echten Resolver getestet |
+| FEAS-05 | erfüllt | Host-Installer mehrfach idempotent; `--uninstall` (Dienste/Units/Binary/Konfiguration entfernt, State bleibt) und `--purge` (State + CA entfernt) auf .31 ausgeführt und geprüft |
+| FEAS-06 | erfüllt (lokal) | Modus `install` auf .31 getestet: dnsmasq liefert lokale Zone (`shop.dev.test-03.lan` → Host-IP) und rekursiert über Upstream; `local-service` aktiv. Echter Internet-Resolver-Test von außerhalb des LANs hier nicht möglich |
 | FEAS-07 | erfüllt | S1-Rauchtest 16/16: Root über HTTP/HTTPS, Fingerabdruck, SAN, Kette zur ausgelieferten Root, 308-Redirect, kein Schlüsselabruf |
 | SEC-01 | erfüllt | S2 auf VM: 60 böswillige Dateien abgelehnt, 15 gutartige akzeptiert, Override-Neutralisierung (`!override`/`!reset`) wirksam; 18 Unit-Tests |
 | SEC-02 | erfüllt | S1b: 26/26 — Host/LAN/Metadaten/fremder Stack/Socket aus Containern gesperrt, vor und nach Docker-Neustart |
-| SEC-03 | erfüllt | Go-API-Tests (Scope, beta-Rechte, Rate-Limit-Code 429) + E2E (beta-Backup/-Restore nur operator) |
+| SEC-03 | erfüllt | Go-API-Tests (Scope, beta-Rechte, Public-Exposure erzwingt Token, Cross-Projekt-Rollback 404) + E2E (beta-Backup/-Restore nur operator); Explorer-Spot-Review eingearbeitet |
 | SEC-04 | erfüllt | siehe FEAS-07; kein HSTS auf Umgebungen (Caddy-Default ohne HSTS-Header) |
-| SEC-05 | teilweise | Limits/Quoten im Override und in der API verdrahtet (Probe per API-Tests); Fork-/Speicher-Stresstest nicht ausgeführt |
+| SEC-05 | erfüllt | Live-Stresstest: Fork-Bombe im Worker durch `pids_limit=256` bei 255 Prozessen gedeckelt, Host und Nachbar-Stack bleiben gesund; Memory-Limit per `docker inspect` (1 GiB) nachgewiesen |
 | SEC-06 | erfüllt | Agent-Installer: falscher Fingerabdruck → Abbruch vor Trust-Installation; richtiger → OK (Verifikation auf .32) |
-| SEC-07 | erfüllt | API-Tests: ungültige und reservierte Namen abgelehnt |
-| SEC-08 | teilweise | Secrets nie in API-Antworten (nur Namen), AES-GCM im Ruhezustand; Marker-Suche in allen Logs nicht systematisch ausgeführt |
-| SEC-09 | teilweise | aiployd-Neustarts mehrfach (Installation, Release, Cleanup): Routen aus DB neu erzeugt, Umgebungen intakt; Host-Neustart und Absturz mitten im Deployment nicht getestet; `backup-state` erzeugt alle Artefakte |
+| SEC-07 | erfüllt | API-Tests: ungültige und reservierte Namen, `repo_url`-/`compose_path`-Validierung (private IP-Literale und `../`-Pfade → 400, live auf .31 geprüft) |
+| SEC-08 | erfüllt | Marker-Test: Secret-Wert in keiner API-Logantwort (Maskierung `***`), nicht in Build-Logs, nicht im aiployd-Journal; aufgelöste Config mit Secrets wird nach der Prüfung gelöscht |
+| SEC-09 | erfüllt | Reboot-Tests .31/.32: alle Dienste und Container zurück, Routen/HTTPS OK; Restore-Drill (Purge → frische Installation → `backup-state` zurück inkl. WAL-Beachtung, CA-Fingerabdruck gleich, alte Tokens gültig, HTTPS OK). Lücke beim Boot: Firewall-Regeln kommen per Service sofort, Timer-Refresh nach 30 s |
 | SEC-10 | erfüllt | Release-Download mit SHA-256-Prüfsummen (`aiployd-amd64: OK`, `aiploy-amd64: OK`) für beide Installer |
 | OPS-01 | erfüllt | Rollback in Phase 2 (Auto) und beta (manuell, pinning) |
 | OPS-02 | erfüllt | restic-Backup und Restore mit Marker-Beweis (`test/e2e/phase34.sh`, 13/13) |
 | OPS-03 | erfüllt | TTL-Cleanup für dev im E2E-Lauf (8 Tage alt → zerstört, beta unberührt) |
-| OPS-04 | teilweise | Installer-Re-Runs mit Binary-Update verifiziert; DB-Migrationstest über Versionen steht aus (aktuell v1-Schema) |
+| OPS-04 | teilweise | Installer-Re-Runs mit Binary-Update verifiziert; DB-Migrationstest über Versionen steht aus (aktuell v1-Schema). Caddyfile-Rechte-Bug (0640 root) gefunden und behoben (Gruppe `caddy`) |
 
 ## Was außerhalb der Reichweite liegt
 
