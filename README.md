@@ -19,16 +19,19 @@ optional dnsmasq). Dazwischen nur die HTTPS-API — kein SSH, kein Docker-Socket
 Hosting-Host (frische Debian-13-/Ubuntu-24.04-Maschine):
 
 ```bash
-curl -fsSL <release-url>/install-host.sh | bash -s -- --domain example.com --dns external
+REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.1.0
+curl -fsSL "$REL/install-host.sh" | bash -s -- --domain example.com --dns external --release "$REL"
 ```
 
 Agent-Maschine:
 
 ```bash
-curl -fsSL <release-url>/install-agent.sh | bash -s -- \
+REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.1.0
+curl -fsSL "$REL/install-agent.sh" | bash -s -- \
   --api https://api.example.com \
   --ca-fingerprint sha256:<fingerabdruck-aus-host-installation> \
-  --token-file <agent-token-datei>
+  --token-file <agent-token-datei> \
+  --release "$REL"
 ```
 
 Danach kann ein Agent z. B. sagen: »Lege Projekt shop an, deploye Branch feature/x
