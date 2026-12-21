@@ -490,14 +490,7 @@ func (m *Manager) RunDeployment(depID string) {
 			if dep.Source != "rollback" {
 				good, ok := m.st.LastGoodDeployment(dep.Project, dep.Env)
 				if ok && good.SHA != dep.SHA {
-					rb := store.Deployment{
-						ID: store.RandID("dep_"), Project: dep.Project, Env: dep.Env,
-						Ref: good.Ref, SHA: good.SHA, Source: "rollback",
-						State: stateQueued, Phase: stateQueued, ImageRefs: good.ImageRefs, TriggeredBy: "reconciler",
-					}
-					if err := m.st.CreateDeployment(rb); err == nil {
-						go m.RunDeployment(rb.ID)
-					}
+					m.startRollbackToLastGood(dep.Project, dep.Env, "reconciler")
 				}
 			}
 		}

@@ -97,6 +97,58 @@ Docker currently publishes and corrects database and Caddy routes when they diff
 Docker assigns a new host port on every container start, so after a host reboot or a
 single container restart the stored port is stale without this refresh.
 
+## Runtime Monitoring
+
+aiployd probes the running application of every `ready` environment
+(`monitor_interval_sec`, default 30 s). The probe is the same as the health
+check of a deployment: HTTP against the published port with the host header of
+the environment, the path from `health.path` of `aiploy.yaml`; a status below
+400 counts as healthy.
+
+A failed probe is counted per environment. When the number of consecutive
+failures reaches the threshold (`monitor_fail_threshold`, default 3), the
+alarm is raised:
+
+- an audit entry `monitor.degraded` (status 503) with the resource
+  `<project>/<environment>`;
+- `last_error_code = runtime_unhealthy` and a short `last_error_message` on
+  the environment (the state stays `ready`);
+- a POST to `monitor_webhook_url` with
+  `{"event":"env.degraded","project":…,"env":…,"url":…,"failures":N,"error":"…","ts":"…"}`.
+  A failing webhook is logged and never stops the monitoring.
+
+A healthy probe resets the counter.
+
+**Automatic rollback.** In `preview` and `beta` the alarm also starts a
+rollback to the last good deployment (`source=rollback`, `triggered_by=monitor`,
+audit entry `monitor.rollback`, status 202) — but only if the automatic
+rollback is enabled **and** a last good deployment exists whose id differs
+from the current deployment of the environment. Otherwise only the alarm is
+raised: `dev` is never rolled back automatically (the agent decides), and a
+rollback to the current deployment would only restart the same broken state.
+
+Disable the automatic rollback (the alarm stays):
+
+```yaml
+# /etc/aiploy/config.yaml
+monitor_auto_rollback: false
+```
+
+```bash
+# or in the environment of the service
+AIPLOY_MONITOR_AUTO_ROLLBACK=false
+```
+
+| Setting | YAML key | Environment variable | Default |
+|---|---|---|---|
+| Interval of the probes | `monitor_interval_sec` | `AIPLOY_MONITOR_INTERVAL_SEC` | 30 s (values below 5 s fall back to 30 s) |
+| Consecutive failures that raise the alarm | `monitor_fail_threshold` | `AIPLOY_MONITOR_FAIL_THRESHOLD` | 3 (values below 1 fall back to 3) |
+| Automatic rollback in preview/beta | `monitor_auto_rollback` | `AIPLOY_MONITOR_AUTO_ROLLBACK` | true |
+| Webhook for the degradation events | `monitor_webhook_url` | `AIPLOY_MONITOR_WEBHOOK_URL` | none (no notification) |
+
+The environment variable wins over the configuration file. A value outside of
+the valid range falls back to the default.
+
 ## Backup and Restoration
 
 Back up three things separately:

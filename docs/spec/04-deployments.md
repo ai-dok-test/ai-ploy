@@ -45,6 +45,16 @@ Rules: `service` must exist in the resolved compose file, `port` is between 1 an
 
 Abort points: the pipeline checks before every phase (fetch, resolve, build, start), before every health check attempt and before the success whether the deployment was canceled (`POST /deployments/{id}/cancel`) or superseded by a newer job. The state written by the canceller is kept, `finished_at` is set, the environment goes back to the state before the deployment (only the columns of the pipeline: `state`, deployment ids, `port`, `web_service`, last error — a desired state written by a newer job in the meantime and a destroyed environment win) and no attempt is counted. The build and the health check stop immediately; the start is never interrupted — a cancel is honored right after the command returns, so that no half-started stack is left behind. A canceled deployment that had already started the stack queues a rollback to the last good state; a superseded deployment does not, the newer job replaces the stack. A deployment that was canceled while the health check was running keeps the environment of the last good stack: the port of the unverified stack is not stored and the proxy is not reloaded onto it.
 
+## Runtime Monitoring
+
+The health check of the pipeline checks a deployment while it starts. After the deployment, aiployd probes the running application of every `ready` environment in a fixed interval (`monitor_interval_sec`, default 30 s).
+
+The probe is the same as in the flow above: HTTP against the published port with `Host: <environment-host>`, the path from `health.path` of the manifest; a status below 400 counts as healthy. Environments with a queued or running deployment are not probed.
+
+The number of consecutive failures is counted per environment. When it reaches `monitor_fail_threshold` (default 3), the environment raises an alarm: an audit entry `monitor.degraded` (status 503), `last_error_code` `runtime_unhealthy` with a short message (the state stays `ready`) and a POST to `monitor_webhook_url` (`event: env.degraded`). A healthy probe resets the counter.
+
+In `preview` and `beta` the alarm additionally starts a rollback to the last good deployment (`source=rollback`, `triggered_by=monitor`, audit entry `monitor.rollback`) — only if the automatic rollback is enabled (`monitor_auto_rollback`, default true) and the last good deployment differs from the current one. `dev` is never rolled back automatically.
+
 ## Policy Validator
 
 The validator checks the resolved compose result. It is the most important security boundary between agent and host: a compose file requesting `privileged` or a socket mount would otherwise grant root access to the host.

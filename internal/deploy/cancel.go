@@ -193,13 +193,35 @@ func (m *Manager) queueRollbackAfterCancel(dep *store.Deployment) {
 	if !ok || good.ID == dep.ID {
 		return
 	}
+	m.startRollbackToLastGood(dep.Project, dep.Env, "cancel")
+}
+
+// startRollbackToLastGood starts a rollback to the last good state of an
+// environment.
+//
+// It creates a deployment with source "rollback" that targets the ref, the
+// SHA and the image references of the last good deployment, and starts it.
+// The returned id is the id of the new deployment, the second return value
+// reports whether a deployment was started.
+//
+// This is the single code path of every rollback: the cancel path, the
+// reconciler path and the runtime monitor use it. The caller keeps the
+// conditions of its own path (the kind of the environment, the deployment
+// that failed, ...).
+func (m *Manager) startRollbackToLastGood(project, kind, triggeredBy string) (string, bool) {
+	good, ok := m.st.LastGoodDeployment(project, kind)
+	if !ok {
+		return "", false
+	}
 	rb := store.Deployment{
-		ID: store.RandID("dep_"), Project: dep.Project, Env: dep.Env,
+		ID: store.RandID("dep_"), Project: project, Env: kind,
 		Ref: good.Ref, SHA: good.SHA, Source: "rollback",
 		State: stateQueued, Phase: stateQueued, ImageRefs: good.ImageRefs,
-		TriggeredBy: "cancel",
+		TriggeredBy: triggeredBy,
 	}
-	if err := m.st.CreateDeployment(rb); err == nil {
-		go m.RunDeployment(rb.ID)
+	if err := m.st.CreateDeployment(rb); err != nil {
+		return "", false
 	}
+	go m.RunDeployment(rb.ID)
+	return rb.ID, true
 }

@@ -354,6 +354,23 @@ func (s *Store) RestoreEnvironmentIfDeploying(e Environment) (int64, error) {
 	return res.RowsAffected()
 }
 
+// SetEnvironmentLastError writes only the last error columns of an
+// environment.
+//
+// The runtime monitor uses it to record a degradation: the other columns
+// (state, port, access data, desired state) belong to the deployment
+// pipeline and the API and must not be overwritten by the monitor.
+//
+// It returns the number of affected rows: 0 means that the environment does
+// not exist.
+func (s *Store) SetEnvironmentLastError(envID, code, message string) (int64, error) {
+	res, err := s.db.Exec(`UPDATE environments SET last_error_code=?, last_error_message=? WHERE id=?`, code, message, envID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // --- Deployments ---
 
 func scanDeployment(row interface{ Scan(...any) error }) (Deployment, bool) {

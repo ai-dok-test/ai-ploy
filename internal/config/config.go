@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -26,6 +27,19 @@ type Config struct {
 	// AWS_SECRET_ACCESS_KEY, AWS_DEFAULT_REGION).
 	BackupResticEnvFile string `yaml:"backup_restic_env_file"`
 	AllowLocalRepos     bool   `yaml:"allow_local_repos"`
+	// MonitorIntervalSec is the interval of the runtime monitoring (the
+	// health probes of the ready environments). Values below five seconds
+	// fall back to 30 seconds.
+	MonitorIntervalSec int `yaml:"monitor_interval_sec"`
+	// MonitorFailThreshold is the number of consecutive failed probes that
+	// raise an alarm. Values below one fall back to three.
+	MonitorFailThreshold int `yaml:"monitor_fail_threshold"`
+	// MonitorAutoRollback enables the automatic rollback to the last good
+	// state when a preview or beta environment degrades at runtime.
+	MonitorAutoRollback bool `yaml:"monitor_auto_rollback"`
+	// MonitorWebhookURL is the endpoint that receives the degradation
+	// events. Empty means that no notification is sent.
+	MonitorWebhookURL string `yaml:"monitor_webhook_url"`
 }
 
 func Defaults() Config {
@@ -39,7 +53,35 @@ func Defaults() Config {
 		TLSMode:         "internal",
 		BackupRepo:      "/var/lib/aiploy/backups/restic",
 		BackupPassFile:  "/etc/aiploy/restic-passphrase",
+
+		MonitorIntervalSec:   30,
+		MonitorFailThreshold: 3,
+		MonitorAutoRollback:  true,
+		MonitorWebhookURL:    "",
 	}
+}
+
+// The defaults of the runtime monitoring. A value outside of the valid range
+// falls back to them.
+const (
+	defaultMonitorIntervalSec   = 30
+	defaultMonitorFailThreshold = 3
+)
+
+// normalizeMonitorInterval returns a usable monitoring interval.
+func normalizeMonitorInterval(secs int) int {
+	if secs < 5 {
+		return defaultMonitorIntervalSec
+	}
+	return secs
+}
+
+// normalizeMonitorThreshold returns a usable failure threshold.
+func normalizeMonitorThreshold(n int) int {
+	if n < 1 {
+		return defaultMonitorFailThreshold
+	}
+	return n
 }
 
 // Load reads a simple YAML file (key: value) and applies
@@ -91,6 +133,19 @@ func Load(path string) (Config, error) {
 				cfg.BackupResticEnvFile = v
 			case "allow_local_repos":
 				cfg.AllowLocalRepos = v == "true"
+			case "monitor_interval_sec":
+				cfg.MonitorIntervalSec = parseIntOrZero(v)
+			case "monitor_fail_threshold":
+				cfg.MonitorFailThreshold = parseIntOrZero(v)
+			case "monitor_auto_rollback":
+				switch v {
+				case "true":
+					cfg.MonitorAutoRollback = true
+				case "false":
+					cfg.MonitorAutoRollback = false
+				}
+			case "monitor_webhook_url":
+				cfg.MonitorWebhookURL = v
 			}
 		}
 	}
@@ -100,10 +155,41 @@ func Load(path string) (Config, error) {
 	if v := os.Getenv("AIPLOY_STATE_DIR"); v != "" {
 		cfg.StateDir = v
 	}
+	// The monitoring settings: the environment wins over the file, an
+	// invalid value falls back to the default.
+	if v := os.Getenv("AIPLOY_MONITOR_INTERVAL_SEC"); v != "" {
+		cfg.MonitorIntervalSec = parseIntOrZero(v)
+	}
+	if v := os.Getenv("AIPLOY_MONITOR_FAIL_THRESHOLD"); v != "" {
+		cfg.MonitorFailThreshold = parseIntOrZero(v)
+	}
+	if v := os.Getenv("AIPLOY_MONITOR_AUTO_ROLLBACK"); v != "" {
+		switch v {
+		case "true":
+			cfg.MonitorAutoRollback = true
+		case "false":
+			cfg.MonitorAutoRollback = false
+		}
+	}
+	if v := os.Getenv("AIPLOY_MONITOR_WEBHOOK_URL"); v != "" {
+		cfg.MonitorWebhookURL = v
+	}
+	cfg.MonitorIntervalSec = normalizeMonitorInterval(cfg.MonitorIntervalSec)
+	cfg.MonitorFailThreshold = normalizeMonitorThreshold(cfg.MonitorFailThreshold)
 	if cfg.Domain == "" {
 		return cfg, fmt.Errorf("domain is not set (config or AIPLOY_DOMAIN)")
 	}
 	return cfg, nil
+}
+
+// parseIntOrZero parses an integer. An invalid value becomes 0, which the
+// normalizers of the monitoring settings turn into the default.
+func parseIntOrZero(v string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 func (c Config) DBPath() string        { return filepath.Join(c.StateDir, "aiploy.db") }

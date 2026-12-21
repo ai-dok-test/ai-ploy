@@ -125,6 +125,10 @@ func (m *Manager) StartLoops() {
 			}
 		}
 	}()
+	// Runtime monitoring: the ready environments are probed, an environment
+	// that fails repeatedly raises an alarm (and is rolled back in preview
+	// and beta). First run only after one interval.
+	m.StartMonitor()
 }
 
 func (m *Manager) BackupAllBeta() {
