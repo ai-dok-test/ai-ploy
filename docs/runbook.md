@@ -627,8 +627,9 @@ Tokens are minted per deployment (RS256 App JWT → installation token,
 `contents: read`, one hour, refreshed five minutes before expiry) and reach
 git only through the environment; they never appear in argv, files or logs.
 `github_api_url` in the config points at the API (default
-`https://api.github.com`). Verified against a mock only so far — the live
-check with a real App is pending.
+`https://api.github.com`). Verified live 2026-12-21 against a real App with `contents: read` only
+(private test repository; deploy and both reconcilers over the installation
+token, no token in logs, checkouts or responses).
 
 ## Egress Allowlists (phase C3)
 

@@ -9,8 +9,10 @@ Live systems: `test-03` (hosting host, `test-03.lan`), `test-04` (agent machine)
 Everything in this phase is verified hermetically first and then live on these two
 machines. No release is published without the operator's go-ahead.
 
-**Status 2026-12-21: implemented and verified live** — every item below is done
-except the two operator steps (signing key, GitHub App). Results per
+**Status 2026-12-21: implemented and verified live** — every item below is done.
+The GitHub App live check ran the same day (app `ai-ploy-test`, installation on
+the private test repository `Nai-Rolf/ai-ploy-test`); only the signing key for
+the first signed release remains an operator step. Results per
 verification id are in `docs/plan/verifikation.md`; the live findings that
 changed the design are marked "live finding" in §2 and listed in §6.
 
@@ -410,7 +412,9 @@ Live findings of this phase (all fixed, kept here because they shaped the design
 - Docker address pools: the source-range match of the firewall is supplemented by the bridge
   interface match (live since 2026-12-21); pinning `default-address-pools` in the installer
   still needs a Docker daemon restart on existing hosts.
-- GitHub App: live verification against real GitHub pending the operator step.
+- GitHub App: verified live 2026-12-21 against a real App (`contents: read`); a
+  clone/fetch race in a fresh checkout (parallel reconciler + manual reconcile)
+  failed with `mismatched algorithms` and is fixed by per-checkout git locks.
 - C5: decision only, no rootless mode.
 
 ## 7. Out of scope

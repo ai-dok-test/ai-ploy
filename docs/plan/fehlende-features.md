@@ -29,8 +29,8 @@ items) — including the full-function regression suite (88/88). A1–A3 and B6 
 
 **Status 2026-12-21 (afternoon): Phase C is implemented** — C1–C4, C6, C7, the
 validator in Go and mTLS are done and verified live on test-03/test-04; C5 is
-decided (not now, ADR 0002). Open operator steps: the signing key for the first
-signed release and the GitHub App for the live check of C6. Not yet released;
+decided (not now, ADR 0002), C6 is verified live against a real GitHub App.
+Open operator step: the signing key for the first signed release. Not yet released;
 nothing of Phase C is pushed.
 
 ---
@@ -353,15 +353,18 @@ Plan, spikes and decisions: `docs/plan/phaseC.md`; results per id:
   `docker build`, and where it runs its traffic bypasses the host chains that
   SEC-02 verifies. Reproducible via `spikes/s3-rootless/`.
 
-### C6. GitHub App Instead of Deploy Keys (M) — DONE (live pending)
+### C6. GitHub App Instead of Deploy Keys (M) — DONE
 
 - **Implemented (2026-12-21):** `PUT /v1/github-app`, `PUT /v1/projects/{p}/github`;
   RS256 App JWT, installation tokens (contents: read, cached, refreshed),
   git receives the token only through `GIT_CONFIG_*` with an
   `http.<origin>/.extraheader`; deploy keys stay for SSH and other hosts.
-- **Verified (FEAS-10) against a mock** including a real `git clone` that
-  requires the token. **Open (operator):** create the GitHub App and install
-  it on the repositories, then verify live.
+- **Verified (FEAS-10) hermetically** against a mock, including a real
+  `git clone` that requires the token, **and live 2026-12-21** with a real
+  App (private test repository, deploy and both reconcilers over the
+  installation token, no leak). Finding fixed live: a fetch racing a running
+  clone of the same checkout failed with `mismatched algorithms` — git now
+  serializes per checkout.
 
 ### C7. Private Registry + Build Secrets (M) — DONE
 
