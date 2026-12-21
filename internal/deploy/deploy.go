@@ -5,6 +5,7 @@ package deploy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -40,13 +41,16 @@ type Manager struct {
 }
 
 func NewManager(cfg config.Config, st *store.Store) *Manager {
-	return &Manager{
+	m := &Manager{
 		cfg:         cfg,
 		st:          st,
 		locks:       map[string]*sync.Mutex{},
 		cancels:     newCancelRegistry(),
 		monCounters: newMonitorState(),
 	}
+	// The quota loop reads the configured interval from the first tick on.
+	m.publishVolumeInterval()
+	return m
 }
 
 func (m *Manager) envLock(key string) *sync.Mutex {
@@ -794,7 +798,11 @@ func (m *Manager) RunDeployment(depID string) {
 	// deployment (C4); an egress allowlist that cannot be enforced (missing
 	// ipset for hostname entries) fails the deployment closed (C3).
 	if qerr := m.checkVolumeQuotas(ctx, &proj, &env, &mf, repoDir); qerr != nil {
-		fail("volume_quota_exceeded", qerr.Error(), "")
+		code := "volume_quota_exceeded"
+		if errors.Is(qerr, errInvalidQuotaManifest) {
+			code = "invalid_manifest"
+		}
+		fail(code, qerr.Error(), "")
 		return
 	}
 	if eerr := m.egressPreflight(&mf); eerr != nil {

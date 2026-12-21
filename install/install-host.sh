@@ -177,6 +177,21 @@ if [ "$UNINSTALL" = 1 ]; then
   iptables -D INPUT -i br-+ -j AIPLOY-INPUT >/dev/null 2>&1 || true
   iptables -D DOCKER-USER -i docker0 -j AIPLOY-FWD >/dev/null 2>&1 || true
   iptables -D DOCKER-USER -i br-+ -j AIPLOY-FWD >/dev/null 2>&1 || true
+  # Phase C3: the AIPLOY-ENV jump (environment allowlists), the aiployd-owned
+  # sub-chains and the aiploy-egress-* ipsets. aiployd was stopped above, so
+  # nothing re-creates them while the uninstall runs.
+  iptables -D DOCKER-USER -i docker0 -j AIPLOY-ENV >/dev/null 2>&1 || true
+  iptables -D DOCKER-USER -i br-+ -j AIPLOY-ENV >/dev/null 2>&1 || true
+  iptables -D DOCKER-USER -s 172.16.0.0/12 -j AIPLOY-ENV >/dev/null 2>&1 || true
+  iptables -F AIPLOY-ENV >/dev/null 2>&1 || true
+  for chain in $(iptables -nL 2>/dev/null | awk '/^Chain AIPLOY-ENV-/{print $2}'); do
+    iptables -F "$chain" >/dev/null 2>&1 || true
+    iptables -X "$chain" >/dev/null 2>&1 || true
+  done
+  iptables -X AIPLOY-ENV >/dev/null 2>&1 || true
+  if command -v ipset >/dev/null 2>&1; then
+    ipset list -name 2>/dev/null | grep '^aiploy-egress-' | xargs -r -n1 ipset destroy >/dev/null 2>&1 || true
+  fi
   iptables -F AIPLOY-INPUT >/dev/null 2>&1 || true
   iptables -F AIPLOY-FWD >/dev/null 2>&1 || true
   iptables -X AIPLOY-INPUT >/dev/null 2>&1 || true
@@ -535,7 +550,7 @@ info "disk: ${FREE_GB}G free, ports 80/443 check ok"
 if plan "apt: Grundpakete"; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y -qq ca-certificates curl gnupg jq minisign openssl git iproute2 iptables ssh restic >/dev/null
+  apt-get install -y -qq ca-certificates curl gnupg jq minisign openssl git iproute2 iptables ipset ssh restic >/dev/null
 fi
 
 # C2: with a release URL, verify manifest + signature once, before anything
@@ -616,6 +631,45 @@ JSON
   fi
 fi
 info "$(docker --version), $(docker compose version)"
+
+# --- Docker daemon configuration (phase C3) --------------------------------
+# The installer manages /etc/docker/daemon.json on EVERY run (not only on a
+# fresh install): it pins the Docker default address pools to
+# 172.16.0.0/12 (size 20), so new bridge networks stay inside the documented
+# range — Docker 29 otherwise moves to 192.168.0.0/16 (/20) once the
+# 172.17-172.31 pools are exhausted (measured on test-03; docs/plan/
+# phaseC.md §2.4) — and keeps live-restore on. Existing keys are merged
+# (jq), never dropped. A change needs `systemctl restart docker` to take
+# effect; the installer does not restart the daemon on its own (containers
+# restart unless live-restore was already active).
+log "Docker daemon configuration"
+DAEMON_JSON=/etc/docker/daemon.json
+DAEMON_BASE='{"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"},"live-restore":true,"ipv6":false}'
+DAEMON_MERGE='{"default-address-pools":[{"base":"172.16.0.0/12","size":20}],"live-restore":true}'
+if plan "docker daemon.json (default address pools, live-restore)"; then
+  mkdir -p /etc/docker
+  DAEMON_TMP=$(mktemp "${TMPDIR:-/tmp}/aiploy-daemon.XXXXXX")
+  DAEMON_NEW=$(mktemp "${TMPDIR:-/tmp}/aiploy-daemon.XXXXXX")
+  printf '%s' "$DAEMON_MERGE" > "$DAEMON_TMP"
+  if [ -s "$DAEMON_JSON" ]; then
+    jq -e . "$DAEMON_JSON" >/dev/null 2>&1 \
+      || die "/etc/docker/daemon.json is not valid JSON — fix or remove it first (the installer does not overwrite it)"
+    jq -s '.[0] * .[1]' "$DAEMON_JSON" "$DAEMON_TMP" > "$DAEMON_NEW" \
+      || die "could not merge the Docker daemon configuration into $DAEMON_JSON"
+  else
+    printf '%s' "$DAEMON_BASE" > "$DAEMON_TMP"
+    jq -s '.[0] * .[1]' "$DAEMON_TMP" <(printf '%s' "$DAEMON_MERGE") > "$DAEMON_NEW" \
+      || die "could not build the Docker daemon configuration"
+  fi
+  if [ ! -f "$DAEMON_JSON" ] || ! jq -sS -e '.[0] == .[1]' "$DAEMON_JSON" "$DAEMON_NEW" >/dev/null 2>&1; then
+    install -m 0644 "$DAEMON_NEW" "$DAEMON_JSON"
+    echo "NOTICE: /etc/docker/daemon.json changed (default-address-pools pinned to 172.16.0.0/12/20, live-restore on)."
+    echo "        Run 'systemctl restart docker' for the pools to take effect — containers restart unless live-restore was already active."
+  else
+    info "daemon.json already up to date"
+  fi
+  rm -f "$DAEMON_TMP" "$DAEMON_NEW"
+fi
 
 # --- Caddy (Cloudsmith, file is called debian.deb.txt) ---
 log "Caddy"

@@ -619,6 +619,98 @@ func TestMigrationV1ToV2AddsActiveSlot(t *testing.T) {
 	}
 }
 
+// TestMigrationV5VolumeQuotas: the migration to version 5 creates the table
+// of the volume quotas, the data of the v4 database (mTLS client
+// certificates) stays intact, the quota rows round-trip through the store
+// methods and a second start is a no-op.
+func TestMigrationV5VolumeQuotas(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "aiploy.db")
+	keyPath := filepath.Join(dir, "master.key")
+
+	// A database at version 4: the schema of this binary up to the mTLS
+	// migration, with one client certificate as v4 data.
+	first4 := append([]migration{}, migrations[:4]...)
+	st, err := openWith(dbPath, keyPath, first4)
+	if err != nil {
+		t.Fatalf("open at v4: %v", err)
+	}
+	ts := "2026-03-01T00:00:00Z"
+	if _, err := st.db.Exec(`INSERT INTO client_certs(serial, token_id, label, fingerprint, issued_at, not_after, revoked_at) VALUES('ABC123', 'tok_abc123', 'agent', 'fp', ?, ?, '')`, ts, ts); err != nil {
+		t.Fatalf("v4 fixture client_certs: %v", err)
+	}
+	st.Close()
+
+	// The current binary migrates to version 5.
+	st2, err := openWith(dbPath, keyPath, migrations)
+	if err != nil {
+		t.Fatalf("open at v5: %v", err)
+	}
+	defer st2.Close()
+
+	if !hasTable(t, dbPath, "volume_quotas") {
+		t.Fatal("table volume_quotas of migration 5 is missing")
+	}
+	// The data of the v4 database is intact.
+	var serial, tokenID string
+	if err := st2.db.QueryRow(`SELECT serial, token_id FROM client_certs WHERE serial='ABC123'`).Scan(&serial, &tokenID); err != nil {
+		t.Fatalf("v4 data lost: %v", err)
+	}
+	if tokenID != "tok_abc123" {
+		t.Fatalf("v4 data changed: %+v", tokenID)
+	}
+	expectVersionRows(t, dbPath, len(migrations))
+	if _, err := os.Stat(dbPath + ".bak-4"); err != nil {
+		t.Fatalf("backup of the v4 state missing: %v", err)
+	}
+
+	// The quota rows round-trip through the store methods.
+	env, err := st2.CreateEnvironment("shop", "dev", "", "lan")
+	if err != nil {
+		t.Fatalf("create environment: %v", err)
+	}
+	row := VolumeQuota{
+		EnvironmentID: env.ID, VolumeKey: "db", DockerName: "aiploy-shop-dev_db",
+		QuotaBytes: 1 << 30, LastBytes: 2000, LastCheckedAt: ts,
+	}
+	if err := st2.UpsertVolumeQuota(row, true); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	over, err := st2.ListOverQuotaVolumes(env.ID)
+	if err != nil || len(over) != 1 || over[0].VolumeKey != "db" || over[0].LastBytes != 2000 {
+		t.Fatalf("over-quota rows: %+v err=%v", over, err)
+	}
+	if err := st2.ClearVolumeQuotaExceeded(env.ID, "db"); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	if over, err = st2.ListOverQuotaVolumes(env.ID); err != nil || len(over) != 0 {
+		t.Fatalf("rows after the clear: %+v err=%v", over, err)
+	}
+
+	// A second start is a no-op.
+	before := backups(t, dir)
+	rowsBefore := versionRows(t, dbPath)
+	st2.Close()
+	st3, err := openWith(dbPath, keyPath, migrations)
+	if err != nil {
+		t.Fatalf("second open: %v", err)
+	}
+	defer st3.Close()
+	after := backups(t, dir)
+	if len(after) != len(before) {
+		t.Fatalf("second start created a backup: %v -> %v", before, after)
+	}
+	rowsAfter := versionRows(t, dbPath)
+	if len(rowsAfter) != len(rowsBefore) {
+		t.Fatalf("version rows changed: %+v -> %+v", rowsBefore, rowsAfter)
+	}
+	for i := range rowsBefore {
+		if rowsBefore[i] != rowsAfter[i] {
+			t.Fatalf("version row changed: %+v -> %+v", rowsBefore[i], rowsAfter[i])
+		}
+	}
+}
+
 // TestMigrationFailureRollsBack: a failing statement rolls the whole
 // migration back, the version stays and the backup stays.
 func TestMigrationFailureRollsBack(t *testing.T) {

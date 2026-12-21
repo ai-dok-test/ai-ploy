@@ -132,6 +132,13 @@ func main() {
 	if refreshErr != nil {
 		log.Printf("warn: port refresh on startup failed: %v", refreshErr)
 	}
+	// Egress allowlists (phase C3): the chains follow the actual networks;
+	// a Docker restart or a firewall re-run may have dropped them.
+	if n, err := mgr.EgressReconcileAll(); err != nil {
+		log.Printf("warn: egress reconcile on startup failed: %v", err)
+	} else if n > 0 {
+		log.Printf("egress reconcile: %d environment(s) updated", n)
+	}
 
 	// Load the Caddy configuration from the actual state (if Caddy is
 	// running). With mTLS enabled a failed first reload is fatal: the API

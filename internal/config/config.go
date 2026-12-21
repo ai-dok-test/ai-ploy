@@ -64,6 +64,19 @@ type Config struct {
 	// MonitorWebhookURL is the endpoint that receives the degradation
 	// events. Empty means that no notification is sent.
 	MonitorWebhookURL string `yaml:"monitor_webhook_url"`
+	// VolumeDefaultQuota is the platform-wide default quota for the named
+	// volumes of an environment (phase C4): a size such as "10G", "512M"
+	// or plain bytes. Empty or 0 means unlimited. Per-volume quotas in the
+	// aiploy.yaml of a project override this default.
+	VolumeDefaultQuota string `yaml:"volume_default_quota"`
+	// VolumeQuotaAction decides what happens when a volume is over its
+	// quota: "block" (default) refuses new deployments, "stop"
+	// additionally stops the stack of the environment. An unknown value is
+	// a start-up error.
+	VolumeQuotaAction string `yaml:"volume_quota_action"`
+	// VolumeCheckIntervalSec is the interval of the quota measurement loop
+	// in seconds (default 300, minimum 30).
+	VolumeCheckIntervalSec int `yaml:"volume_check_interval_sec"`
 }
 
 // CA modes (ca_mode). Anything else is rejected by Validate.
@@ -91,6 +104,21 @@ const (
 	MaxCertTTLHours = 8760
 )
 
+// Volume quota actions (volume_quota_action). Anything else is rejected by
+// Validate.
+const (
+	VolumeQuotaActionBlock = "block"
+	VolumeQuotaActionStop  = "stop"
+)
+
+// Bounds of volume_check_interval_sec. A value below the minimum falls back
+// to the default (a too fast loop would measure constantly, a garbage value
+// must not disable the loop).
+const (
+	DefaultVolumeCheckIntervalSec = 300
+	MinVolumeCheckIntervalSec     = 30
+)
+
 func Defaults() Config {
 	return Config{
 		Listen:           "127.0.0.1:8080",
@@ -112,6 +140,10 @@ func Defaults() Config {
 		MonitorFailThreshold: 3,
 		MonitorAutoRollback:  true,
 		MonitorWebhookURL:    "",
+
+		VolumeDefaultQuota:     "",
+		VolumeQuotaAction:      VolumeQuotaActionBlock,
+		VolumeCheckIntervalSec: DefaultVolumeCheckIntervalSec,
 	}
 }
 
@@ -136,6 +168,51 @@ func normalizeMonitorThreshold(n int) int {
 		return defaultMonitorFailThreshold
 	}
 	return n
+}
+
+// normalizeVolumeCheckInterval returns a usable quota loop interval. The
+// default applies below the minimum: the loop must not spin, and a missing
+// or unparsable value must not disable the measurement either.
+func normalizeVolumeCheckInterval(secs int) int {
+	if secs < MinVolumeCheckIntervalSec {
+		return DefaultVolumeCheckIntervalSec
+	}
+	return secs
+}
+
+// ParseQuotaBytes parses a size as it is written in volume_default_quota or
+// in the volumes section of aiploy.yaml: "1G", "512M", "10GB", "100kib" or
+// plain bytes ("1073741824"). The multiples are binary (1G = 1<<30). An
+// unparsable or negative value is an error — quota configuration must fail
+// closed, a silent 0 would mean "unlimited".
+func ParseQuotaBytes(s string) (int64, error) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return 0, fmt.Errorf("empty size")
+	}
+	units := []struct {
+		suf  string
+		mult int64
+	}{
+		{"gib", 1 << 30}, {"mib", 1 << 20}, {"kib", 1 << 10},
+		{"gb", 1 << 30}, {"mb", 1 << 20}, {"kb", 1 << 10},
+		{"g", 1 << 30}, {"m", 1 << 20}, {"k", 1 << 10}, {"b", 1},
+	}
+	for _, u := range units {
+		if strings.HasSuffix(s, u.suf) {
+			num := strings.TrimSpace(strings.TrimSuffix(s, u.suf))
+			f, err := strconv.ParseFloat(num, 64)
+			if err != nil || f < 0 {
+				return 0, fmt.Errorf("invalid size %q", s)
+			}
+			return int64(f * float64(u.mult)), nil
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid size %q", s)
+	}
+	return n, nil
 }
 
 // Load reads a simple YAML file (key: value) and applies
@@ -212,6 +289,12 @@ func Load(path string) (Config, error) {
 				}
 			case "monitor_webhook_url":
 				cfg.MonitorWebhookURL = v
+			case "volume_default_quota":
+				cfg.VolumeDefaultQuota = v
+			case "volume_quota_action":
+				cfg.VolumeQuotaAction = v
+			case "volume_check_interval_sec":
+				cfg.VolumeCheckIntervalSec = parseIntOrZero(v)
 			}
 		}
 	}
@@ -260,8 +343,20 @@ func Load(path string) (Config, error) {
 	if v := os.Getenv("AIPLOY_MONITOR_WEBHOOK_URL"); v != "" {
 		cfg.MonitorWebhookURL = v
 	}
+	// The volume quota settings (phase C4): the environment wins over the
+	// file. An unknown action fails the validation below.
+	if v := os.Getenv("AIPLOY_VOLUME_DEFAULT_QUOTA"); v != "" {
+		cfg.VolumeDefaultQuota = v
+	}
+	if v := os.Getenv("AIPLOY_VOLUME_QUOTA_ACTION"); v != "" {
+		cfg.VolumeQuotaAction = v
+	}
+	if v := os.Getenv("AIPLOY_VOLUME_CHECK_INTERVAL_SEC"); v != "" {
+		cfg.VolumeCheckIntervalSec = parseIntOrZero(v)
+	}
 	cfg.MonitorIntervalSec = normalizeMonitorInterval(cfg.MonitorIntervalSec)
 	cfg.MonitorFailThreshold = normalizeMonitorThreshold(cfg.MonitorFailThreshold)
+	cfg.VolumeCheckIntervalSec = normalizeVolumeCheckInterval(cfg.VolumeCheckIntervalSec)
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
 	}
@@ -328,6 +423,20 @@ func (c Config) Validate() error {
 	}
 	if !isLoopbackListen(c.EnrollListen) {
 		return fmt.Errorf("enroll_listen must always be a loopback IP address (127.0.0.0/8 or ::1), got %q", c.EnrollListen)
+	}
+
+	// --- Volume quotas (phase C4) ---
+	switch c.VolumeQuotaAction {
+	case VolumeQuotaActionBlock, VolumeQuotaActionStop:
+	default:
+		return fmt.Errorf("volume_quota_action must be %s or %s, got %q (config or AIPLOY_VOLUME_QUOTA_ACTION)", VolumeQuotaActionBlock, VolumeQuotaActionStop, c.VolumeQuotaAction)
+	}
+	// The default quota is parsed fail-closed: garbage must be a start-up
+	// error, not a silent "unlimited".
+	if strings.TrimSpace(c.VolumeDefaultQuota) != "" {
+		if _, err := ParseQuotaBytes(c.VolumeDefaultQuota); err != nil {
+			return fmt.Errorf("volume_default_quota: %v", err)
+		}
 	}
 
 	// --- Values interpolated into the Caddyfile (no whitespace/newlines) ---

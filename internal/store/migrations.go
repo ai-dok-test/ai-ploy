@@ -24,7 +24,7 @@ type migration struct {
 
 // migrations is the ordered list of schema migrations contained in this
 // binary. Version 1 is the baseline schema (the tables of the first release),
-// the next schema change must be appended as version 5.
+// the next schema change must be appended as version 6.
 var migrations = []migration{
 	{
 		Version: 1,
@@ -74,6 +74,17 @@ var migrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_client_certs_token ON client_certs(token_id)`,
 			`CREATE TABLE IF NOT EXISTS mtls_enroll_tokens(id TEXT PRIMARY KEY, token_id TEXT, label TEXT, hash TEXT, created_at TEXT, expires_at TEXT, used_at TEXT)`,
 			`CREATE INDEX IF NOT EXISTS idx_mtls_enroll_tokens_token ON mtls_enroll_tokens(token_id)`,
+		},
+	},
+	{
+		// Volume quotas (phase C4): the last measurement and the quota of
+		// every named volume of an environment. exceeded_at is the alarm
+		// state of the quota loop: set on the first measurement over the
+		// quota, cleared when the usage is back below it.
+		Version: 5,
+		Name:    "volume-quotas",
+		Stmts: []string{
+			`CREATE TABLE IF NOT EXISTS volume_quotas(environment_id TEXT, volume_key TEXT, docker_name TEXT, quota_bytes INTEGER, last_bytes INTEGER, last_checked_at TEXT, exceeded_at TEXT, PRIMARY KEY(environment_id, volume_key))`,
 		},
 	},
 }

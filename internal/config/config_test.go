@@ -648,3 +648,200 @@ func TestConfigCaddyfileInterpolationSafety(t *testing.T) {
 		t.Error("a listen with whitespace must be an error")
 	}
 }
+
+// clearVolumeQuotaEnv removes the volume quota environment variables, so
+// that a test does not see the values of the machine.
+func clearVolumeQuotaEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"AIPLOY_VOLUME_DEFAULT_QUOTA",
+		"AIPLOY_VOLUME_QUOTA_ACTION",
+		"AIPLOY_VOLUME_CHECK_INTERVAL_SEC",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
+// ParseQuotaBytes understands the size formats of the quotas: binary
+// multiples with the common suffixes and plain bytes. Garbage is an error.
+func TestConfigParseQuotaBytes(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    int64
+		wantErr bool
+	}{
+		{"1G", 1 << 30, false},
+		{"512M", 512 << 20, false},
+		{"10GB", 10 << 30, false},
+		{"100k", 100 << 10, false},
+		{"1kib", 1 << 10, false},
+		{"1073741824", 1 << 30, false},
+		{"1.5G", int64(1.5 * (1 << 30)), false},
+		{"0", 0, false},
+		{" 2m ", 2 << 20, false},
+		{"1 G", 1 << 30, false},
+		{"", 0, true},
+		{"   ", 0, true},
+		{"1X", 0, true},
+		{"banana", 0, true},
+		{"-5", 0, true},
+		{"G", 0, true},
+	}
+	for _, c := range cases {
+		got, err := ParseQuotaBytes(c.in)
+		if c.wantErr {
+			if err == nil {
+				t.Errorf("ParseQuotaBytes(%q) = %d, want an error", c.in, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("ParseQuotaBytes(%q): %v", c.in, err)
+			continue
+		}
+		if got != c.want {
+			t.Errorf("ParseQuotaBytes(%q) = %d, want %d", c.in, got, c.want)
+		}
+	}
+}
+
+// The volume quota settings have defaults: unlimited, block and 300 s.
+func TestConfigVolumeQuotaDefaults(t *testing.T) {
+	clearMonitorEnv(t)
+	clearVolumeQuotaEnv(t)
+	cfg := Defaults()
+	cfg.Domain = "test.local"
+	if cfg.VolumeDefaultQuota != "" {
+		t.Errorf("volume_default_quota = %q, want none (unlimited)", cfg.VolumeDefaultQuota)
+	}
+	if cfg.VolumeQuotaAction != VolumeQuotaActionBlock {
+		t.Errorf("volume_quota_action = %q, want %q", cfg.VolumeQuotaAction, VolumeQuotaActionBlock)
+	}
+	if cfg.VolumeCheckIntervalSec != 300 {
+		t.Errorf("volume_check_interval_sec = %d, want 300", cfg.VolumeCheckIntervalSec)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("defaults must validate: %v", err)
+	}
+}
+
+// The volume quota settings are read from the file and the environment
+// wins.
+func TestConfigVolumeQuotaFromFileAndEnv(t *testing.T) {
+	clearMonitorEnv(t)
+	clearVolumeQuotaEnv(t)
+	path := writeConfig(t, `domain: test.local
+volume_default_quota: 10G
+volume_quota_action: stop
+volume_check_interval_sec: 60
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if n, err := ParseQuotaBytes(cfg.VolumeDefaultQuota); err != nil || n != 10<<30 {
+		t.Errorf("volume_default_quota = %q (%d, %v), want 10G", cfg.VolumeDefaultQuota, n, err)
+	}
+	if cfg.VolumeQuotaAction != VolumeQuotaActionStop {
+		t.Errorf("volume_quota_action = %q, want stop", cfg.VolumeQuotaAction)
+	}
+	if cfg.VolumeCheckIntervalSec != 60 {
+		t.Errorf("volume_check_interval_sec = %d, want 60", cfg.VolumeCheckIntervalSec)
+	}
+
+	// The environment wins over the file.
+	t.Setenv("AIPLOY_VOLUME_DEFAULT_QUOTA", "512M")
+	t.Setenv("AIPLOY_VOLUME_QUOTA_ACTION", "block")
+	t.Setenv("AIPLOY_VOLUME_CHECK_INTERVAL_SEC", "45")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("load config with env: %v", err)
+	}
+	if n, err := ParseQuotaBytes(cfg.VolumeDefaultQuota); err != nil || n != 512<<20 {
+		t.Errorf("volume_default_quota = %q (%d, %v), want 512M from the environment", cfg.VolumeDefaultQuota, n, err)
+	}
+	if cfg.VolumeQuotaAction != VolumeQuotaActionBlock {
+		t.Errorf("volume_quota_action = %q, want block from the environment", cfg.VolumeQuotaAction)
+	}
+	if cfg.VolumeCheckIntervalSec != 45 {
+		t.Errorf("volume_check_interval_sec = %d, want 45 from the environment", cfg.VolumeCheckIntervalSec)
+	}
+}
+
+// An unknown volume_quota_action is a start-up error — from the file as
+// well as from the environment.
+func TestConfigVolumeQuotaInvalidActionIsError(t *testing.T) {
+	clearMonitorEnv(t)
+	clearVolumeQuotaEnv(t)
+	if _, err := Load(writeConfig(t, "domain: test.local\nvolume_quota_action: destroy\n")); err == nil {
+		t.Error("expected an error for an unknown volume_quota_action")
+	} else if !strings.Contains(err.Error(), "volume_quota_action") {
+		t.Fatalf("error does not name volume_quota_action: %v", err)
+	}
+	t.Setenv("AIPLOY_VOLUME_QUOTA_ACTION", "halt")
+	if _, err := Load(writeConfig(t, "domain: test.local\n")); err == nil {
+		t.Error("expected an error for an unknown AIPLOY_VOLUME_QUOTA_ACTION")
+	}
+	// An empty value (a file line without a value) is an error too.
+	t.Setenv("AIPLOY_VOLUME_QUOTA_ACTION", "")
+	if _, err := Load(writeConfig(t, "domain: test.local\nvolume_quota_action:\n")); err == nil {
+		t.Error("expected an error for an empty volume_quota_action")
+	}
+}
+
+// volume_default_quota is parsed fail-closed: garbage must be a start-up
+// error, not a silent unlimited.
+func TestConfigVolumeQuotaInvalidDefaultQuotaIsError(t *testing.T) {
+	clearMonitorEnv(t)
+	clearVolumeQuotaEnv(t)
+	if _, err := Load(writeConfig(t, "domain: test.local\nvolume_default_quota: banana\n")); err == nil {
+		t.Error("expected an error for a garbage volume_default_quota")
+	} else if !strings.Contains(err.Error(), "volume_default_quota") {
+		t.Fatalf("error does not name volume_default_quota: %v", err)
+	}
+	t.Setenv("AIPLOY_VOLUME_DEFAULT_QUOTA", "10 XB")
+	if _, err := Load(writeConfig(t, "domain: test.local\n")); err == nil {
+		t.Error("expected an error for a garbage AIPLOY_VOLUME_DEFAULT_QUOTA")
+	}
+	// Valid sizes (including 0 = unlimited) are accepted.
+	t.Setenv("AIPLOY_VOLUME_DEFAULT_QUOTA", "0")
+	if _, err := Load(writeConfig(t, "domain: test.local\n")); err != nil {
+		t.Errorf("volume_default_quota 0 (unlimited) must load: %v", err)
+	}
+}
+
+// volume_check_interval_sec below the minimum and unparsable values fall
+// back to the default (the loop must neither spin nor stop).
+func TestConfigVolumeCheckIntervalNormalized(t *testing.T) {
+	clearMonitorEnv(t)
+	clearVolumeQuotaEnv(t)
+	cases := []struct {
+		in   string
+		want int
+	}{
+		{"", 300},
+		{"10", 300},
+		{"29", 300},
+		{"30", 30},
+		{"45", 45},
+		{"abc", 300},
+	}
+	for _, c := range cases {
+		cfg, err := Load(writeConfig(t, "domain: test.local\nvolume_check_interval_sec: "+c.in+"\n"))
+		if err != nil {
+			t.Fatalf("load %q: %v", c.in, err)
+		}
+		if cfg.VolumeCheckIntervalSec != c.want {
+			t.Errorf("volume_check_interval_sec %q -> %d, want %d", c.in, cfg.VolumeCheckIntervalSec, c.want)
+		}
+	}
+	// The environment override is normalized as well.
+	t.Setenv("AIPLOY_VOLUME_CHECK_INTERVAL_SEC", "5")
+	cfg, err := Load(writeConfig(t, "domain: test.local\nvolume_check_interval_sec: 60\n"))
+	if err != nil {
+		t.Fatalf("load with env: %v", err)
+	}
+	if cfg.VolumeCheckIntervalSec != 300 {
+		t.Errorf("volume_check_interval_sec with a broken env value = %d, want 300", cfg.VolumeCheckIntervalSec)
+	}
+}
