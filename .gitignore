@@ -3,3 +3,4 @@ dist-release/
 __pycache__/
 *.pyc
 .secrets/
+.slim/deepwork/
