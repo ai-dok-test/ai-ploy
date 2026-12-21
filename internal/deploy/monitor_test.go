@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 
@@ -432,5 +434,50 @@ func TestMonitorSurvivesFailingWebhook(t *testing.T) {
 	e := f.environment("shop", "dev")
 	if e.LastErrorCode != "runtime_unhealthy" {
 		t.Errorf("last error code = %q, want runtime_unhealthy", e.LastErrorCode)
+	}
+}
+
+// Several ports that change in the same pass (a Docker restart restarts
+// every stack at once) are all part of the single reload after the pass.
+// Found live on test-03: a reload at the first change left the routes of
+// the other environments stale until the next change or a restart.
+func TestMonitorReloadsOnceAfterThePassWithAllPorts(t *testing.T) {
+	f := setupPipeline(t)
+	f.seedMonitorEnv("shop", "dev", 12345)
+	f.seedMonitorEnv("blog", "dev", 12346)
+	names := []string{"shop", "blog"}
+	f.runner.setHook(func(ctx context.Context, c fakeCall) (string, error, bool) {
+		if len(c.args) > 0 && c.args[0] == "compose" {
+			return "", nil, false
+		}
+		switch c.sub() {
+		case "ps":
+			for _, name := range names {
+				if strings.Contains(strings.Join(c.args, " "), "project=aiploy-"+name+"-dev") {
+					return strings.Repeat(map[string]string{"shop": "a", "blog": "b"}[name], 12) + "\n", nil, true
+				}
+			}
+		case "port":
+			return fmt.Sprintf("8080/tcp -> 127.0.0.1:%d\n", f.health.port()), nil, true
+		}
+		return "", nil, false
+	})
+
+	f.mgr.MonitorOnce()
+
+	for _, name := range names {
+		if e := f.environment(name, "dev"); e.Port != f.health.port() {
+			t.Errorf("%s: stored port = %d, want %d", name, e.Port, f.health.port())
+		}
+	}
+	// Without Caddy the reload persists the rendered configuration and
+	// reports the unreachable admin socket; the file is what a restart
+	// would load, so it must carry both corrected ports.
+	data, err := os.ReadFile(f.mgr.cfg.CaddyConfigPath)
+	if err != nil {
+		t.Fatalf("persisted Caddyfile: %v", err)
+	}
+	if n := strings.Count(string(data), fmt.Sprintf("reverse_proxy 127.0.0.1:%d\n", f.health.port())); n != len(names) {
+		t.Errorf("environment routes with the corrected port = %d, want %d:\n%s", n, len(names), data)
 	}
 }

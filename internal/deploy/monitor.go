@@ -94,9 +94,10 @@ type monitorPass struct {
 	mgr       *Manager
 	threshold int
 	counters  *monitorState
-	// reloaded reports whether the proxy configuration was already
-	// reloaded in this pass (once per pass is enough).
-	reloaded bool
+	// portChanged reports that at least one stored port was corrected in
+	// this pass; the proxy configuration is reloaded once after the pass.
+	portChanged bool
+	reloaded    bool
 }
 
 // MonitorOnce runs one monitoring pass over all environments.
@@ -113,6 +114,14 @@ func (m *Manager) MonitorOnce() {
 	pass := &monitorPass{mgr: m, threshold: m.monitorThreshold(), counters: m.counters()}
 	for _, e := range envs {
 		pass.environment(e)
+	}
+	// One reload after the whole pass: when several ports change at once
+	// (a Docker restart restarts every stack), a reload at the first change
+	// would leave the routes of the other environments stale until the next
+	// change — the next pass finds nothing left to update (found live on
+	// test-03: dead routes after a Docker restart until aiployd was restarted).
+	if pass.portChanged {
+		pass.reloadProxy()
 	}
 }
 
@@ -153,7 +162,8 @@ func (p *monitorPass) environment(e store.Environment) {
 	if n, err := p.mgr.refreshEnvPort(e.Project, e.Kind, e.Branch); err != nil {
 		log.Printf("monitor: %s/%s: refreshing the port failed: %v", e.Project, e.Kind, err)
 	} else if n > 0 {
-		p.reloadProxy()
+		// The reload follows after the pass (see MonitorOnce).
+		p.portChanged = true
 	}
 	// The environment may have changed while the port was refreshed.
 	cur, ok := p.mgr.st.EnvironmentByBranch(e.Project, e.Kind, e.Branch)
@@ -294,8 +304,8 @@ func (p *monitorPass) rollback(e store.Environment) {
 	log.Printf("monitor: %s/%s: rollback to the last good state started (%s)", e.Project, e.Kind, id)
 }
 
-// reloadProxy reloads the proxy configuration after a port change. Once per
-// pass is enough: the routes of all environments are written from the store.
+// reloadProxy reloads the proxy configuration after the pass corrected
+// stored ports: the routes of all environments are written from the store.
 func (p *monitorPass) reloadProxy() {
 	if p.reloaded {
 		return
