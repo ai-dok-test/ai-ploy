@@ -64,14 +64,15 @@ ensure_jump DOCKER-USER AIPLOY-FWD -s "$DOCKER_NETS"
 # AIPLOY-ENV (phase C3, egress allowlist per environment): aiployd fills this
 # chain with one jump per environment subnet and owns one sub-chain
 # AIPLOY-ENV-<hash> per environment (conntrack, DNS, ipset allow entries,
-# DROP) plus the aiploy-egress-<hash>* ipsets. This script only bootstraps
-# the dispatch chain and its jumps — it NEVER flushes or deletes AIPLOY-ENV-*
-# chains or destroys aiploy-egress-* sets (aiployd owns them; the rules
-# survive this script and the timer re-runs, a jump dropped by the flush is
-# re-added by aiployd's reconciliation loop within one interval). The jump is
-# inserted AFTER the AIPLOY-FWD jumps above, so at position 1 it is evaluated
-# BEFORE them and an allowlisted environment is filtered in full.
-ipt -N AIPLOY-ENV 2>/dev/null || ipt -F AIPLOY-ENV
+# DROP) plus the aiploy-egress-<hash>* ipsets. This script only creates the
+# dispatch chain when it is missing and ensures its jumps — it NEVER flushes
+# AIPLOY-ENV (aiployd's jumps live in it; a flush would switch every allowlist
+# off until the next reconciliation, and the timer re-runs this script every
+# ten minutes — measured on test-03), never flushes or deletes AIPLOY-ENV-*
+# chains and never destroys aiploy-egress-* sets. The jump is inserted AFTER
+# the AIPLOY-FWD jumps above, so at position 1 it is evaluated BEFORE them
+# and an allowlisted environment is filtered in full.
+ipt -N AIPLOY-ENV 2>/dev/null || true
 for ifc in $DOCKER_IFS; do
   ensure_jump DOCKER-USER AIPLOY-ENV -i "$ifc"
 done
