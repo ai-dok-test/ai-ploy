@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -661,8 +662,13 @@ func (s *Server) verifyProject(w http.ResponseWriter, r *http.Request) {
 		key := filepath.Join(s.cfg.KeysDir(), name, "id_ed25519")
 		env = append(env, "GIT_SSH_COMMAND=ssh -i "+key+" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15")
 	}
-	// Same credentials as the deployment pipeline (phase C6).
-	if extra, err := deploy.GitCredentialEnv(s.cfg, s.st, name, p.RepoURL); err == nil {
+	// Same credentials as the deployment pipeline (phase C6). A failure is
+	// logged and falls back to the deploy key / anonymous HTTPS — a wrong or
+	// rotated App key must not look exactly like a broken repository.
+	extra, gerr := deploy.GitCredentialEnv(s.cfg, s.st, name, p.RepoURL)
+	if gerr != nil {
+		log.Printf("github app credentials for %s: %v (falling back to the deploy key / anonymous HTTPS)", name, gerr)
+	} else {
 		env = append(env, extra...)
 	}
 	cmd.Env = env
@@ -690,13 +696,16 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.st.SoftDeleteProject(name); err != nil {
+	// The credentials of the project (registry, build secrets, GitHub App
+	// installation) do not survive the project. They go first: a failure
+	// here answers 500 while the project itself is still intact. A failure
+	// after the soft delete could not be reported as 500 anymore — the
+	// project would already be gone.
+	if err := s.st.DeleteCredentialsOfProject(name); err != nil {
 		writeErr(w, 500, "internal", err.Error(), "", nil)
 		return
 	}
-	// Credentials of the project (registry, build secrets, GitHub App
-	// installation) do not survive the project.
-	if err := s.st.DeleteCredentialsOfProject(name); err != nil {
+	if err := s.st.SoftDeleteProject(name); err != nil {
 		writeErr(w, 500, "internal", err.Error(), "", nil)
 		return
 	}

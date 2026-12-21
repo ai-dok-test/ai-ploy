@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"encoding/base64"
+	"log"
 	"net"
 	"net/url"
 
@@ -87,10 +88,13 @@ func gitCredentialOrigin(repoURL string) (string, bool) {
 // gitAuthEnv is GitCredentialEnv for the manager's configuration and store.
 // An error means "no credentials" here: the caller then runs the plain
 // command (deploy key or anonymous HTTPS) and git answers the failure —
-// the pipeline reports repo_unreadable as before.
+// the pipeline reports repo_unreadable as before. The fallback is logged:
+// a wrong or rotated App key, a missing installation or an unreachable API
+// must not look exactly like a broken repository.
 func (m *Manager) gitAuthEnv(project, repoURL string) []string {
 	env, err := GitCredentialEnv(m.cfg, m.st, project, repoURL)
 	if err != nil {
+		log.Printf("github app credentials for %s: %v (falling back to the deploy key / anonymous HTTPS)", project, err)
 		return nil
 	}
 	return env

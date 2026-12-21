@@ -1,7 +1,11 @@
 package api
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"strings"
 	"testing"
@@ -270,5 +274,51 @@ func TestC7ValuesNeverInResponses(t *testing.T) {
 	raw, _ := json.Marshal(body)
 	if strings.Contains(string(raw), "registry-pw-1234") || strings.Contains(string(raw), "npm-s3cret-value") {
 		t.Fatalf("the project JSON leaks credential values: %s", raw)
+	}
+}
+
+// Fix pass: PUT /v1/projects/{p}/github reports the real App state, not a
+// hardcoded true — an installation can be stored before any App is
+// configured. (Hosted here because github_test.go belongs to lane H.)
+func TestGitHubInstallationReportsAppConfigured(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+	e := setup(t)
+	setupRegistryProject(t, &e)
+
+	if code, m := e.do(t, "PUT", "/v1/projects/shop/github", e.oper, map[string]any{"installation_id": 42}); code != 200 {
+		t.Fatalf("PUT github code=%d m=%v", code, m)
+	} else if m["app_configured"] != false {
+		t.Fatalf("app_configured = %v, want false (no App configured yet)", m["app_configured"])
+	}
+	if err := e.st.SetGitHubApp("12345", keyPEM); err != nil {
+		t.Fatalf("set app: %v", err)
+	}
+	code, m := e.do(t, "PUT", "/v1/projects/shop/github", e.oper, map[string]any{"installation_id": 42})
+	if code != 200 || m["app_configured"] != true {
+		t.Fatalf("app_configured = %v (code=%d), want true after the App was configured", m["app_configured"], code)
+	}
+}
+
+// Fix pass: deleting a project removes its credentials (registry, build
+// secrets) — and does so before the project is gone, so a failure can still
+// be reported.
+func TestDeleteProjectRemovesCredentials(t *testing.T) {
+	e := setup(t)
+	setupRegistryProject(t, &e)
+	e.do(t, "PUT", "/v1/projects/shop/registry", e.oper, map[string]any{"host": "ghcr.io", "username": "bot", "password": "pw"})
+	e.do(t, "PUT", "/v1/projects/shop/build-secrets", e.oper, map[string]any{"npm_token": "v"})
+
+	if code, _ := e.do(t, "DELETE", "/v1/projects/shop", e.oper, nil); code != 200 {
+		t.Fatalf("delete project code=%d", code)
+	}
+	if auths, _ := e.st.RegistryCredentials("shop"); len(auths) != 0 {
+		t.Fatalf("registry credentials survived the project: %v", auths)
+	}
+	if secrets, _ := e.st.BuildSecrets("shop"); len(secrets) != 0 {
+		t.Fatalf("build secrets survived the project: %v", secrets)
 	}
 }

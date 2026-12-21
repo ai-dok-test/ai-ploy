@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -36,9 +37,9 @@ health:
   start_period: 10ms
 egress:
   allow:
-    - "10.20.0.0/16"
+    - "203.0.113.0/24"
     - "github.com:443"
-    - "10.0.0.0/8:5432"
+    - "198.51.100.0/24:5432"
 `
 	// egressManifestHosts swaps the port CIDR for a hostname (the changed
 	// allowlist of the reconciliation test).
@@ -47,7 +48,7 @@ service: web
 port: 8080
 egress:
   allow:
-    - "10.20.0.0/16"
+    - "203.0.113.0/24"
     - "github.com"
 `
 )
@@ -61,9 +62,11 @@ type egressState struct {
 
 	// Answers of the fakes. The manifest is answered per checkout directory
 	// (manifestByDir) with a fallback (manifest) — several environments of
-	// one fixture read different manifests.
+	// one fixture read different manifests. gitShowFails makes `git show`
+	// fail (the rules-unknown path).
 	manifest      string
 	manifestByDir map[string]string
+	gitShowFails  bool
 	networks      map[string][]string // compose project -> network ids
 	subnetOf      map[string]string   // network id -> inspect output
 	hosts         map[string][]string // hostname -> resolved addresses
@@ -98,6 +101,9 @@ func (s *egressState) hook(ctx context.Context, c fakeCall) (string, error, bool
 		if len(c.args) >= 2 && c.args[0] == "show" && strings.HasSuffix(c.args[1], ":aiploy.yaml") {
 			s.mu.Lock()
 			defer s.mu.Unlock()
+			if s.gitShowFails {
+				return "", fmt.Errorf("fatal: bad object %s", c.args[1]), true
+			}
 			if m, ok := s.manifestByDir[c.dir]; ok {
 				return m, nil, true
 			}
@@ -274,6 +280,13 @@ func (s *egressState) dockerNetwork(args []string) (string, error, bool) {
 	return "", fmt.Errorf("egressState: unhandled docker network args %v", args), true
 }
 
+// mark appends a marker line to the command log (order assertions).
+func (s *egressState) mark(label string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.log = append(s.log, label)
+}
+
 // countOp counts the commands with the given iptables/ipset op.
 func (s *egressState) countOp(op string) int {
 	s.mu.Lock()
@@ -409,7 +422,7 @@ func TestEgressReconcileSampleCommandLines(t *testing.T) {
 	st.hosts["github.com"] = []string{"140.82.112.3", "2606:50de:0:1::1"}
 	setupEgress(t, f, st)
 
-	changed, err := f.mgr.egressReconcileEnvCount(&env)
+	changed, err := f.mgr.egressReconcileEnvCount(&env, "")
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
@@ -445,14 +458,14 @@ func TestEgressReconcileSampleCommandLines(t *testing.T) {
 	}
 	// The sets: the base set carries the CIDR, the port sets their entries;
 	// the resolved IPv6 address is nowhere.
-	if !st.sets[base]["10.20.0.0/16"] {
-		t.Errorf("the base set does not contain 10.20.0.0/16: %v", st.sets[base])
+	if !st.sets[base]["203.0.113.0/24"] {
+		t.Errorf("the base set does not contain 203.0.113.0/24: %v", st.sets[base])
 	}
 	if !st.sets[base+"-p443"]["140.82.112.3/32"] {
 		t.Errorf("the p443 set does not contain the resolved address: %v", st.sets[base+"-p443"])
 	}
-	if !st.sets[base+"-p5432"]["10.0.0.0/8"] {
-		t.Errorf("the p5432 set does not contain 10.0.0.0/8: %v", st.sets[base+"-p5432"])
+	if !st.sets[base+"-p5432"]["198.51.100.0/24"] {
+		t.Errorf("the p5432 set does not contain 198.51.100.0/24: %v", st.sets[base+"-p5432"])
 	}
 	for name, set := range st.sets {
 		for member := range set {
@@ -469,7 +482,7 @@ func TestEgressReconcileSampleCommandLines(t *testing.T) {
 
 	// The second run is idempotent: no duplicate jumps, no new state.
 	st.log = nil
-	changed2, err := f.mgr.egressReconcileEnvCount(&env)
+	changed2, err := f.mgr.egressReconcileEnvCount(&env, "")
 	if err != nil {
 		t.Fatalf("second reconcile: %v", err)
 	}
@@ -500,7 +513,7 @@ func TestEgressReconcileChangedAllowlist(t *testing.T) {
 	st.sampleNetworks(baseProjectName("shop", "dev", ""))
 	setupEgress(t, f, st)
 
-	if _, err := f.mgr.egressReconcileEnvCount(&env); err != nil {
+	if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
 		t.Fatalf("first reconcile: %v", err)
 	}
 	base := egress.SetBase("shop", "dev", "")
@@ -509,10 +522,10 @@ func TestEgressReconcileChangedAllowlist(t *testing.T) {
 		t.Fatal("the p5432 set is missing after the first reconcile")
 	}
 
-	st.manifest = egressManifestHosts // github.com instead of the 10.0.0.0/8:5432 entry
+	st.manifest = egressManifestHosts // github.com instead of the 198.51.100.0/24:5432 entry
 	st.hosts["github.com"] = []string{"140.82.112.3"}
 	st.log = nil
-	changed, err := f.mgr.egressReconcileEnvCount(&env)
+	changed, err := f.mgr.egressReconcileEnvCount(&env, "")
 	if err != nil {
 		t.Fatalf("second reconcile: %v", err)
 	}
@@ -546,7 +559,7 @@ func TestEgressReconcileRemovesEnvironment(t *testing.T) {
 	st.sampleNetworks(baseProjectName("shop", "dev", ""))
 	setupEgress(t, f, st)
 
-	if _, err := f.mgr.egressReconcileEnvCount(&env); err != nil {
+	if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
 	chain := egress.EnvChain("shop", "dev", "")
@@ -556,7 +569,7 @@ func TestEgressReconcileRemovesEnvironment(t *testing.T) {
 
 	st.manifest = fakeManifest // no egress key
 	st.log = nil
-	changed, err := f.mgr.egressReconcileEnvCount(&env)
+	changed, err := f.mgr.egressReconcileEnvCount(&env, "")
 	if err != nil {
 		t.Fatalf("remove: %v", err)
 	}
@@ -575,7 +588,7 @@ func TestEgressReconcileRemovesEnvironment(t *testing.T) {
 
 	// The second removal finds nothing and mutates nothing.
 	st.log = nil
-	changed2, err := f.mgr.egressReconcileEnvCount(&env)
+	changed2, err := f.mgr.egressReconcileEnvCount(&env, "")
 	if err != nil {
 		t.Fatalf("second remove: %v", err)
 	}
@@ -595,7 +608,7 @@ func TestEgressEnvWithoutAllowlistNeverGetsChain(t *testing.T) {
 	st.sampleNetworks(baseProjectName("shop", "dev", ""))
 	setupEgress(t, f, st)
 
-	changed, err := f.mgr.egressReconcileEnvCount(&env)
+	changed, err := f.mgr.egressReconcileEnvCount(&env, "")
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
@@ -609,9 +622,11 @@ func TestEgressEnvWithoutAllowlistNeverGetsChain(t *testing.T) {
 	st.mutateFree(t, "environment without allowlist")
 }
 
-// An unknown manifest (no current deployment / unreadable at the SHA) also
-// removes the chains — fail closed.
-func TestEgressUnknownManifestRemovesChains(t *testing.T) {
+// An unknown manifest (git error, unparsable file, invalid allowlist, no
+// current deployment) keeps the CURRENT rules untouched — a transient
+// failure must not silently disable filtering — and audits
+// egress.rules_unknown (see the four-cause test below).
+func TestEgressUnknownManifestKeepsChains(t *testing.T) {
 	f := setupPipeline(t)
 	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	env := f.seedEgress("shop", "dev", sha)
@@ -619,56 +634,237 @@ func TestEgressUnknownManifestRemovesChains(t *testing.T) {
 	st.sampleNetworks(baseProjectName("shop", "dev", ""))
 	setupEgress(t, f, st)
 
-	if _, err := f.mgr.egressReconcileEnvCount(&env); err != nil {
+	if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
-	// git show fails from now on (the hook answers only while the manifest
-	// is set; an empty manifest is a manifest without an allowlist, so the
-	// error path needs the deployment to be gone).
+	// The deployment is gone: the manifest is not determinable, the rules
+	// stay.
 	env.CurrentDeploymentID = "dep_does_not_exist"
 	chain := egress.EnvChain("shop", "dev", "")
-	if _, err := f.mgr.egressReconcileEnvCount(&env); err != nil {
+	st.log = nil
+	changed, err := f.mgr.egressReconcileEnvCount(&env, "")
+	if err != nil {
 		t.Fatalf("reconcile without deployment: %v", err)
 	}
-	if _, ok := st.chains[chain]; ok {
-		t.Error("the chain survived the unknown manifest (fail closed)")
+	if changed != 0 {
+		t.Errorf("an unknown manifest must not change the rules, changed=%d", changed)
 	}
+	if _, ok := st.chains[chain]; !ok {
+		t.Error("the chain was removed although the manifest is not determinable")
+	}
+	st.mutateFree(t, "unknown manifest")
 }
 
-// The kill switch skips everything: no commands, no changes, no preflight
-// checks — and it removes nothing.
-func TestEgressKillSwitch(t *testing.T) {
-	t.Setenv("AIPLOY_EGRESS", "false")
+// The four causes of "rules unknown" (IMPORTANT 6): no current deployment,
+// git show failure, unparsable manifest, invalid allowlist — each keeps the
+// rules in place and writes one egress.rules_unknown audit row per
+// reconcile. A manifest WITHOUT an egress key stays the removal case.
+func TestEgressRulesUnknownCauses(t *testing.T) {
+	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	chain := func(project string) string { return egress.EnvChain(project, "dev", "") }
+	auditRows := func(f *pipelineFixture) []map[string]any {
+		rows, err := f.st.ListAudit(100)
+		if err != nil {
+			f.t.Fatalf("ListAudit: %v", err)
+		}
+		var out []map[string]any
+		for _, row := range rows {
+			if row["action"] == "egress.rules_unknown" {
+				out = append(out, row)
+			}
+		}
+		return out
+	}
+
+	t.Run("no current deployment", func(t *testing.T) {
+		f := setupPipeline(t)
+		env := f.seedEgress("shop", "dev", sha)
+		st := newEgressState(egressManifestAllow)
+		st.sampleNetworks(baseProjectName("shop", "dev", ""))
+		setupEgress(t, f, st)
+		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		env.CurrentDeploymentID = "dep_gone"
+		st.log = nil
+		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		if _, ok := st.chains[chain("shop")]; !ok {
+			t.Error("the chain was removed although the rules are unknown")
+		}
+		if rows := auditRows(f); len(rows) != 1 {
+			t.Errorf("audit rows = %d, want 1", len(rows))
+		}
+	})
+
+	t.Run("git show fails", func(t *testing.T) {
+		f := setupPipeline(t)
+		env := f.seedEgress("shop", "dev", sha)
+		st := newEgressState(egressManifestAllow)
+		st.sampleNetworks(baseProjectName("shop", "dev", ""))
+		setupEgress(t, f, st)
+		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		st.gitShowFails = true
+		st.log = nil
+		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		if _, ok := st.chains[chain("shop")]; !ok {
+			t.Error("the chain was removed although git show failed")
+		}
+		if rows := auditRows(f); len(rows) != 1 {
+			t.Errorf("audit rows = %d, want 1", len(rows))
+		}
+	})
+
+	t.Run("unparsable manifest", func(t *testing.T) {
+		f := setupPipeline(t)
+		env := f.seedEgress("shop", "dev", sha)
+		st := newEgressState(egressManifestAllow)
+		st.sampleNetworks(baseProjectName("shop", "dev", ""))
+		setupEgress(t, f, st)
+		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		st.manifest = "egress: [broken"
+		st.log = nil
+		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		if _, ok := st.chains[chain("shop")]; !ok {
+			t.Error("the chain was removed although the manifest is unparsable")
+		}
+		if rows := auditRows(f); len(rows) != 1 {
+			t.Errorf("audit rows = %d, want 1", len(rows))
+		}
+	})
+
+	t.Run("invalid allowlist", func(t *testing.T) {
+		f := setupPipeline(t)
+		env := f.seedEgress("shop", "dev", sha)
+		st := newEgressState(egressManifestAllow)
+		st.sampleNetworks(baseProjectName("shop", "dev", ""))
+		setupEgress(t, f, st)
+		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		st.manifest = "version: 1\nservice: web\negress:\n  allow:\n    - \"not a hostname!\"\n"
+		st.log = nil
+		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		if _, ok := st.chains[chain("shop")]; !ok {
+			t.Error("the chain was removed although the allowlist is invalid")
+		}
+		if rows := auditRows(f); len(rows) != 1 {
+			t.Errorf("audit rows = %d, want 1", len(rows))
+		}
+	})
+
+	// The contrast case: a manifest without an egress key is DETERMINED —
+	// the chains go (existing behavior), no audit row.
+	t.Run("no egress key removes", func(t *testing.T) {
+		f := setupPipeline(t)
+		env := f.seedEgress("shop", "dev", sha)
+		st := newEgressState(egressManifestAllow)
+		st.sampleNetworks(baseProjectName("shop", "dev", ""))
+		setupEgress(t, f, st)
+		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		st.manifest = fakeManifest
+		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		if _, ok := st.chains[chain("shop")]; ok {
+			t.Error("the chain survived the manifest without an egress key")
+		}
+		if rows := auditRows(f); len(rows) != 0 {
+			t.Errorf("audit rows = %d, want 0 (the manifest is determined)", len(rows))
+		}
+	})
+}
+
+// The kill switch (IMPORTANT 3): the enforcement is off and the environment
+// rules are REMOVED (chains, jumps, sets) — leaving them would blackhole the
+// allowlisted stack within ten minutes (the chain's DROP stays, the ipset
+// entries expire). Afterwards the pass is command-free and the platform
+// default applies. The preflight stays silent.
+func TestEgressKillSwitchRemovesRules(t *testing.T) {
 	f := setupPipeline(t)
 	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	env := f.seedEgress("shop", "dev", sha)
 	st := newEgressState(egressManifestAllow)
 	st.sampleNetworks(baseProjectName("shop", "dev", ""))
 	setupEgress(t, f, st)
-	// Even without the tools the preflight must stay silent.
-	oldLook := egressLookPath
-	egressLookPath = func(string) (string, error) { return "", fmt.Errorf("not found") }
-	t.Cleanup(func() { egressLookPath = oldLook })
 
+	// Phase 1: enforcement on, the rules exist.
+	if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	chain := egress.EnvChain("shop", "dev", "")
+	if _, ok := st.chains[chain]; !ok {
+		t.Fatal("the chain is missing after the reconcile")
+	}
+
+	// Phase 2: kill switch — the reconcile removes the rules.
+	t.Setenv("AIPLOY_EGRESS", "false")
+	// The preflight stays silent even with broken tooling (it short-circuits
+	// before the tool check); the removal itself needs iptables.
+	oldLook := egressLookPath
+	egressLookPath = func(bin string) (string, error) {
+		if bin == "ipset" {
+			return "", fmt.Errorf("exec: %s: not found", bin)
+		}
+		if bin == "iptables" {
+			return "/usr/sbin/iptables", nil
+		}
+		return oldLook(bin)
+	}
+	t.Cleanup(func() { egressLookPath = oldLook })
 	mf := Manifest{}
-	mf.Egress.Allow = []string{"10.20.0.0/16", "github.com:443"}
+	mf.Egress.Allow = []string{"203.0.113.0/24", "github.com:443"}
 	if err := f.mgr.egressPreflight(&mf); err != nil {
 		t.Errorf("preflight with kill switch = %v, want nil", err)
 	}
-	changed, err := f.mgr.egressReconcileEnvCount(&env)
+	changed, err := f.mgr.egressReconcileEnvCount(&env, "")
 	if err != nil {
 		t.Errorf("reconcile with kill switch = %v, want nil", err)
 	}
-	if changed != 0 {
-		t.Errorf("reconcile changed %d, want 0", changed)
+	if changed == 0 {
+		t.Error("the kill-switch reconcile must report the removal")
 	}
-	if len(st.log) != 0 {
-		t.Errorf("the kill switch ran commands: %v", st.log)
+	if _, ok := st.chains[chain]; ok {
+		t.Error("the chain survived the kill switch")
 	}
+	if len(st.jumps[egress.BaseChain]) != 0 {
+		t.Errorf("jumps survived the kill switch: %v", st.jumps[egress.BaseChain])
+	}
+	if len(st.sets) != 0 {
+		t.Errorf("sets survived the kill switch: %v", st.sets)
+	}
+
+	// Phase 3: the next pass finds nothing and mutates nothing.
+	st.log = nil
+	changed2, err := f.mgr.egressReconcileEnvCount(&env, "")
+	if err != nil {
+		t.Fatalf("second kill-switch reconcile: %v", err)
+	}
+	if changed2 != 0 {
+		t.Errorf("second pass changed %d, want 0", changed2)
+	}
+	st.mutateFree(t, "kill switch steady state")
+
+	// EgressReconcileAll removes for every live environment (this one has
+	// nothing left: no change).
 	n, err := f.mgr.EgressReconcileAll()
 	if err != nil || n != 0 {
 		t.Errorf("EgressReconcileAll = %d, %v, want 0, nil", n, err)
 	}
+	st.mutateFree(t, "kill switch reconcile all")
 }
 
 // The preflight requires iptables AND ipset when an allowlist is present;
@@ -964,11 +1160,11 @@ func TestEgressResolveHostsUsesDNSAddr(t *testing.T) {
 	f := setupEgressPipeline(t, dns.addr()) // the manager resolves through dns_addr
 	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	env := f.seedEgress("shop", "dev", sha)
-	st := newEgressState(egressManifestHosts) // 10.20.0.0/16 + github.com
+	st := newEgressState(egressManifestHosts) // 203.0.113.0/24 + github.com
 	st.sampleNetworks(baseProjectName("shop", "dev", ""))
 	setupEgressTools(t, f, st) // no resolver stub: the real resolver against the fake
 
-	changed, err := f.mgr.egressReconcileEnvCount(&env)
+	changed, err := f.mgr.egressReconcileEnvCount(&env, "")
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
@@ -997,5 +1193,270 @@ func TestEgressResolveHostsUsesDNSAddr(t *testing.T) {
 	}
 	if len(st.sets[base]) != 3 {
 		t.Errorf("the set holds %d members, want 3 (CIDR + both A records): %v", len(st.sets[base]), st.sets[base])
+	}
+}
+
+// egressManifestPrivate is a manifest whose hostname entry resolves into a
+// protected range (the resolved addresses are what the preflight cannot
+// know).
+const egressManifestPrivate = `version: 1
+service: web
+port: 8080
+egress:
+  allow:
+    - "metadata.internal.example"
+`
+
+// Protected-range hostnames (BLOCKER, resolution half): an address inside a
+// protected range is dropped from the set with a log line — an ACCEPT for it
+// would open LAN/metadata/foreign stacks again (AIPLOY-ENV is evaluated
+// before AIPLOY-FWD and Docker's isolation). With the platform opt-in
+// (egress_allow_private) it is kept and audited as egress.private_allowed
+// (system token, <project>/<kind>#<entry>) the first time the environment
+// uses it.
+func TestEgressProtectedHostnameResolution(t *testing.T) {
+	t.Run("dropped without opt-in", func(t *testing.T) {
+		f := setupPipeline(t)
+		sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		env := f.seedEgress("shop", "dev", sha)
+		st := newEgressState(egressManifestPrivate)
+		st.sampleNetworks(baseProjectName("shop", "dev", ""))
+		st.hosts["metadata.internal.example"] = []string{"169.254.169.254", "203.0.113.9"}
+		setupEgress(t, f, st)
+
+		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		base := egress.SetBase("shop", "dev", "")
+		if st.sets[base]["169.254.169.254/32"] {
+			t.Error("the protected address entered the set")
+		}
+		if !st.sets[base]["203.0.113.9/32"] {
+			t.Errorf("the unprotected address is missing: %v", st.sets[base])
+		}
+		// No opt-in, no audit row.
+		rows, err := f.st.ListAudit(100)
+		if err != nil {
+			t.Fatalf("ListAudit: %v", err)
+		}
+		for _, row := range rows {
+			if row["action"] == "egress.private_allowed" {
+				t.Errorf("private_allowed audited without the opt-in: %v", row)
+			}
+		}
+	})
+
+	t.Run("kept and audited with opt-in", func(t *testing.T) {
+		f := setupPipeline(t)
+		f.cfg.EgressAllowPrivate = "true"
+		f.mgr = NewManager(f.cfg, f.st) // the Manager copies the config
+		sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		env := f.seedEgress("shop", "dev", sha)
+		st := newEgressState(egressManifestPrivate)
+		st.sampleNetworks(baseProjectName("shop", "dev", ""))
+		st.hosts["metadata.internal.example"] = []string{"169.254.169.254"}
+		setupEgress(t, f, st)
+
+		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		base := egress.SetBase("shop", "dev", "")
+		if !st.sets[base]["169.254.169.254/32"] {
+			t.Errorf("the opt-in did not keep the protected address: %v", st.sets[base])
+		}
+		// The audit row: once per environment and entry.
+		rows, err := f.st.ListAudit(100)
+		if err != nil {
+			t.Fatalf("ListAudit: %v", err)
+		}
+		var found []map[string]any
+		for _, row := range rows {
+			if row["action"] == "egress.private_allowed" {
+				found = append(found, row)
+			}
+		}
+		if len(found) != 1 {
+			t.Fatalf("private_allowed rows = %d, want 1", len(found))
+		}
+		if got := fmt.Sprint(found[0]["resource"]); got != "shop/dev#metadata.internal.example" {
+			t.Errorf("resource = %q, want shop/dev#metadata.internal.example", got)
+		}
+		if got := fmt.Sprint(found[0]["token_id"]); got != "system" {
+			t.Errorf("token = %q, want system", got)
+		}
+		// The second reconcile is not audited again.
+		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+			t.Fatalf("second reconcile: %v", err)
+		}
+		rows, err = f.st.ListAudit(100)
+		if err != nil {
+			t.Fatalf("ListAudit: %v", err)
+		}
+		n := 0
+		for _, row := range rows {
+			if row["action"] == "egress.private_allowed" {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("private_allowed rows after the second reconcile = %d, want 1", n)
+		}
+	})
+
+	t.Run("private CIDR entry audited with opt-in", func(t *testing.T) {
+		f := setupPipeline(t)
+		f.cfg.EgressAllowPrivate = "true"
+		f.mgr = NewManager(f.cfg, f.st)
+		sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		env := f.seedEgress("shop", "dev", sha)
+		st := newEgressState("version: 1\nservice: web\nport: 8080\negress:\n  allow:\n    - \"192.168.50.0/24\"\n")
+		st.sampleNetworks(baseProjectName("shop", "dev", ""))
+		setupEgress(t, f, st)
+		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		base := egress.SetBase("shop", "dev", "")
+		if !st.sets[base]["192.168.50.0/24"] {
+			t.Errorf("the opt-in did not keep the private CIDR: %v", st.sets[base])
+		}
+		rows, err := f.st.ListAudit(100)
+		if err != nil {
+			t.Fatalf("ListAudit: %v", err)
+		}
+		for _, row := range rows {
+			if row["action"] == "egress.private_allowed" && fmt.Sprint(row["resource"]) == "shop/dev#192.168.50.0/24" {
+				return
+			}
+		}
+		t.Error("no private_allowed audit row for the private CIDR entry")
+	})
+}
+
+// The preflight reports allowlist problems as typed errors: the pipeline
+// maps invalid_egress_rule / egress_rule_protected 1:1 and keeps
+// egress_unavailable for tooling.
+func TestEgressPreflightTypedErrors(t *testing.T) {
+	f := setupPipeline(t)
+	oldLook := egressLookPath
+	t.Cleanup(func() { egressLookPath = oldLook })
+	egressLookPath = func(bin string) (string, error) {
+		if bin == "ipset" {
+			return "", fmt.Errorf("exec: %s: not found", bin)
+		}
+		if bin == "iptables" {
+			return "/usr/sbin/iptables", nil
+		}
+		return oldLook(bin)
+	}
+
+	// A protected entry is typed egress_rule_protected (a missing ipset
+	// does not matter: the parse error wins).
+	mf := Manifest{}
+	mf.Egress.Allow = []string{"169.254.169.254/32"}
+	err := f.mgr.egressPreflight(&mf)
+	var typed *egress.TypedError
+	if !errors.As(err, &typed) || typed.Code != "egress_rule_protected" {
+		t.Errorf("protected entry: error %v, want typed egress_rule_protected", err)
+	}
+	// A malformed entry is typed invalid_egress_rule.
+	mf.Egress.Allow = []string{"fe80::1"}
+	err = f.mgr.egressPreflight(&mf)
+	if !errors.As(err, &typed) || typed.Code != "invalid_egress_rule" {
+		t.Errorf("malformed entry: error %v, want typed invalid_egress_rule", err)
+	}
+	// A valid allowlist with a missing tool stays tooling.
+	mf.Egress.Allow = []string{"203.0.113.0/24", "github.com:443"}
+	err = f.mgr.egressPreflight(&mf)
+	if err == nil || errors.As(err, &typed) {
+		t.Errorf("missing tool: error %v, want untyped (egress_unavailable)", err)
+	}
+}
+
+// The pre-health reconcile (IMPORTANT 7): the iptables/ipset commands of the
+// INCOMING deployment's allowlist run right after the up commands, BEFORE
+// the first health probe — the first deployment of an allowlisted stack is
+// never unfiltered.
+func TestPipelineEgressReconcilesBeforeHealthCheck(t *testing.T) {
+	f := setupEgressPipeline(t, "10.10.10.5")
+	f.seed("shop", "dev", "creating")
+	repoDir := f.mgr.checkoutDir("shop", "dev", "")
+	if err := os.WriteFile(repoDir+"/aiploy.yaml", []byte(egressManifestAllow), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	st := newEgressState("")
+	// The reconciliation reads the manifest at the incoming SHA out of git.
+	st.manifest = egressManifestAllow
+	st.sampleNetworks(baseProjectName("shop", "dev", ""))
+	st.hosts["github.com"] = []string{"140.82.112.3"}
+	setupEgress(t, f, st)
+	// The health probe marks the log, so the order is provable.
+	f.health.setHook(func() { st.mark("health-probe") })
+
+	dep := f.newDeployment("shop", "dev", "main", "agent")
+	f.mgr.RunDeployment(dep.ID)
+
+	d := f.deployment(dep.ID)
+	if d.State != stateSucceeded {
+		t.Fatalf("state = %q, want succeeded (error: %s / %s)", d.State, d.ErrorCode, d.ErrorMessage)
+	}
+	st.mu.Lock()
+	log := append([]string{}, st.log...)
+	st.mu.Unlock()
+	firstChainCmd, firstProbe := -1, -1
+	for i, line := range log {
+		if firstChainCmd < 0 && (strings.Contains(line, "ipset create -exist "+egress.SetBase("shop", "dev", "")) ||
+			strings.Contains(line, "iptables -w -N "+egress.EnvChain("shop", "dev", ""))) {
+			firstChainCmd = i
+		}
+		if firstProbe < 0 && line == "health-probe" {
+			firstProbe = i
+		}
+	}
+	if firstChainCmd < 0 {
+		t.Fatalf("no chain command in the log:\n%s", strings.Join(log, "\n"))
+	}
+	if firstProbe < 0 {
+		t.Fatalf("no health probe in the log:\n%s", strings.Join(log, "\n"))
+	}
+	if firstChainCmd > firstProbe {
+		t.Errorf("the allowlist was applied AFTER the first health probe (chain at %d, probe at %d)", firstChainCmd, firstProbe)
+	}
+	// The chain exists with the incoming rules already.
+	chainRules := st.chains[egress.EnvChain("shop", "dev", "")]
+	if len(chainRules) == 0 || chainRules[len(chainRules)-1] != "-j DROP" {
+		t.Errorf("the chain is not built: %v", chainRules)
+	}
+}
+
+// Pipeline (BLOCKER, parse half): an agent-authored entry that overlaps a
+// protected range fails the deployment with egress_rule_protected before any
+// build/up — the stack never starts unfiltered.
+func TestPipelineEgressProtectedEntryFailsBeforeBuild(t *testing.T) {
+	f := setupPipeline(t)
+	f.seed("shop", "dev", "creating")
+	repoDir := f.mgr.checkoutDir("shop", "dev", "")
+	protected := "version: 1\nservice: web\nport: 8080\negress:\n  allow:\n    - \"169.254.169.254/32\"\n    - \"10.20.0.0/16\"\n"
+	if err := os.WriteFile(repoDir+"/aiploy.yaml", []byte(protected), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	dep := f.newDeployment("shop", "dev", "main", "agent")
+	f.mgr.RunDeployment(dep.ID)
+
+	d := f.deployment(dep.ID)
+	if d.State != stateFailed {
+		t.Fatalf("state = %q, want failed", d.State)
+	}
+	if d.ErrorCode != "egress_rule_protected" {
+		t.Errorf("error code = %q, want egress_rule_protected", d.ErrorCode)
+	}
+	if !strings.Contains(d.ErrorMessage, "169.254.0.0/16") {
+		t.Errorf("error message does not name the protected range: %q", d.ErrorMessage)
+	}
+	if calls := f.runner.callsOf("build"); len(calls) != 0 {
+		t.Errorf("the deployment built although the allowlist is protected: %v", calls)
+	}
+	if calls := f.runner.callsOf("up"); len(calls) != 0 {
+		t.Errorf("the deployment started although the allowlist is protected: %v", calls)
 	}
 }

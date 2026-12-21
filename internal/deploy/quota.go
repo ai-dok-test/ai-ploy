@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,10 +31,13 @@ import (
 //   - Quotas: the aiploy.yaml of a project can set a quota per compose
 //     volume key (`volumes: { db: { size: 1G } }`). Without an entry the
 //     platform default applies (volume_default_quota, 0/empty = unlimited).
-//     The manifest of the current deployment is authoritative: the loop
-//     reads it with `git show <sha>:aiploy.yaml` at the recorded SHA,
-//     without touching the working tree. A missing manifest or a missing
-//     key means "only the platform default".
+//     A manifest quota may only lower the platform default: the effective
+//     quota is min(manifest, default) whenever the default is > 0, so an
+//     agent cannot escape its quota by committing a larger size. The
+//     manifest of the current deployment is authoritative for the lookup:
+//     the loop reads it with `git show <sha>:aiploy.yaml` at the recorded
+//     SHA, without touching the working tree. A missing manifest or a
+//     missing key means "only the platform default".
 //   - Volumes of an environment: `docker volume ls -q --filter
 //     label=com.docker.compose.project=<project>` for the base stack and
 //     both blue-green slots (<base>-a, <base>-b). The compose volume key is
@@ -250,16 +254,26 @@ func (m *Manager) measureEnvVolumes(ctx context.Context, proj *store.Project, en
 }
 
 // envVolumeQuotas resolves the quota of every volume key: the entry of the
-// manifest (per-volume override) or the platform default. The result can
-// hold 0 (= unlimited) for a key.
+// manifest (per-volume) or the platform default.
+//
+// The manifest cannot raise the platform default: the effective quota is
+// min(manifest, default) whenever the default is > 0 — otherwise an agent
+// over its quota could simply commit a larger size in aiploy.yaml. A
+// manifest quota may only lower the platform default; an explicit "0"
+// (unlimited) in the manifest is therefore also clamped to the default.
+// With the default unlimited (0) the manifest applies as written.
 func (m *Manager) envVolumeQuotas(manifestQuotas map[string]int64, defaultQuota int64, keys []string) map[string]int64 {
 	out := make(map[string]int64, len(keys))
 	for _, key := range keys {
-		if n, ok := manifestQuotas[key]; ok {
-			out[key] = n
+		n, ok := manifestQuotas[key]
+		if !ok {
+			out[key] = defaultQuota
 			continue
 		}
-		out[key] = defaultQuota
+		if defaultQuota > 0 && (n <= 0 || n > defaultQuota) {
+			n = defaultQuota
+		}
+		out[key] = n
 	}
 	return out
 }
@@ -283,14 +297,12 @@ func manifestVolumeQuotas(mf *Manifest) (map[string]int64, error) {
 
 // checkVolumeQuotas is the gate before the build: a volume over its quota
 // blocks the deployment with a message naming the volume, the usage and the
-// quota. repoDir is the checkout the manifest was loaded from (the manifest
-// itself is passed in and authoritative for this deployment).
+// quota. The manifest is passed in and authoritative for this deployment.
 //
 // A measurement that cannot be taken (docker unreachable, du failed) skips
 // the gate for that volume: the loop alarms within one interval, the
 // deployment must not fail because a read-only probe was unavailable.
-func (m *Manager) checkVolumeQuotas(ctx context.Context, proj *store.Project, env *store.Environment, mf *Manifest, repoDir string) error {
-	_ = repoDir
+func (m *Manager) checkVolumeQuotas(ctx context.Context, proj *store.Project, env *store.Environment, mf *Manifest) error {
 	m.publishVolumeInterval()
 	defaultQuota, err := parseQuotaOrDefault(m.cfg.VolumeDefaultQuota)
 	if err != nil {
@@ -460,7 +472,7 @@ func (m *Manager) quotaPassEnvironment(proj *store.Project, e *store.Environment
 			}
 			m.quotaNotify(e, strings.Join(msgs, "; "), newly)
 			if m.cfg.VolumeQuotaAction == config.VolumeQuotaActionStop {
-				m.stopEnvStacks(e)
+				m.stopEnvStacks(proj, e)
 			}
 			log.Printf("volume quotas: %s is over its quota (%s)", resource, strings.Join(newly, ", "))
 		}
@@ -552,14 +564,32 @@ func (m *Manager) manifestQuotasAtCurrentDeployment(e *store.Environment) map[st
 // stop): the base project and both slots, best effort. A stopped stack is
 // not restarted automatically — the next successful deployment starts it
 // again.
-func (m *Manager) stopEnvStacks(e *store.Environment) {
-	for _, p := range envVolumeProjects(e.Project, e.Kind, e.Branch) {
-		out, err := runCmd(nil, "", "docker", "compose", "-p", p, "stop")
+//
+// The argument list is the one DestroyEnvironment uses: compose v2 loads
+// the project from the working directory, a bare `compose -p <project>
+// stop` without --project-directory and -f aborts with "no configuration
+// file provided" (aiployd's working directory is not a compose project).
+// The generated overrides are attached when they exist (the slot projects
+// are only defined by their slot override).
+func (m *Manager) stopEnvStacks(proj *store.Project, e *store.Environment) {
+	repoDir := m.checkoutDir(e.Project, e.Kind, e.Branch)
+	targets := []struct{ project, overridePath string }{
+		{baseProjectName(e.Project, e.Kind, e.Branch), baseOverridePath(m.cfg, e.Project, e.Kind, e.Branch)},
+		{slotProjectName(e.Project, e.Kind, e.Branch, slotA), slotOverridePath(m.cfg, e.Project, e.Kind, e.Branch, slotA)},
+		{slotProjectName(e.Project, e.Kind, e.Branch, slotB), slotOverridePath(m.cfg, e.Project, e.Kind, e.Branch, slotB)},
+	}
+	for _, t := range targets {
+		args := []string{"compose", "-p", t.project, "--project-directory", repoDir, "-f", filepath.Join(repoDir, proj.ComposePath)}
+		if _, err := os.Stat(t.overridePath); err == nil {
+			args = append(args, "-f", t.overridePath)
+		}
+		args = append(args, "stop")
+		out, err := runCmd(nil, "", "docker", args...)
 		if err != nil {
-			log.Printf("volume quotas: stopping %s failed: %v %s", p, err, tailLines(out, 10))
+			log.Printf("volume quotas: stopping %s failed: %v %s", t.project, err, tailLines(out, 10))
 			continue
 		}
-		log.Printf("volume quotas: stopped the stack %s (volume_quota_action: stop)", p)
+		log.Printf("volume quotas: stopped the stack %s (volume_quota_action: stop)", t.project)
 	}
 }
 

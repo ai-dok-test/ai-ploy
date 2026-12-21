@@ -23,6 +23,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"aiploy/internal/config"
+	"aiploy/internal/egress"
 	"aiploy/internal/policy"
 	"aiploy/internal/proxy"
 	"aiploy/internal/store"
@@ -733,10 +734,6 @@ func (m *Manager) RunDeployment(depID string) {
 			strings.Join(missingSecrets, ", "))
 		return
 	}
-	if lout, lerr := creds.login(ctx); lerr != nil {
-		fail(registryLoginFailedCode, "Registry login failed", lout)
-		return
-	}
 
 	// 2. Resolve agent config + policy (before the override)
 	if m.checkAbort(&dep, origEnv, stackTouched, bg) {
@@ -780,6 +777,14 @@ func (m *Manager) RunDeployment(depID string) {
 	if len(violations) > 0 {
 		details, _ := json.Marshal(map[string]any{"violations": violations})
 		fail("policy_violation", "Compose file violates the policy", string(details))
+		return
+	}
+	// The registry login runs after the policy check: a deployment that
+	// violates the policy must not authenticate against the operator's
+	// registry. A failed login still fails the deployment before the build
+	// (registry_login_failed), now with the Docker output filtered.
+	if lout, lerr := creds.login(ctx); lerr != nil {
+		fail(registryLoginFailedCode, "Registry login failed", lout)
 		return
 	}
 	var resolved bgConfig
@@ -850,7 +855,7 @@ func (m *Manager) RunDeployment(depID string) {
 	// stack. An environment whose named volume is over its quota gets no new
 	// deployment (C4); an egress allowlist that cannot be enforced (missing
 	// ipset for hostname entries) fails the deployment closed (C3).
-	if qerr := m.checkVolumeQuotas(ctx, &proj, &env, &mf, repoDir); qerr != nil {
+	if qerr := m.checkVolumeQuotas(ctx, &proj, &env, &mf); qerr != nil {
 		code := "volume_quota_exceeded"
 		if errors.Is(qerr, errInvalidQuotaManifest) {
 			code = "invalid_manifest"
@@ -859,6 +864,15 @@ func (m *Manager) RunDeployment(depID string) {
 		return
 	}
 	if eerr := m.egressPreflight(&mf); eerr != nil {
+		// Allowlist problems are typed (invalid_egress_rule /
+		// egress_rule_protected); everything else is tooling
+		// (egress_unavailable). Both fail the deployment closed before the
+		// build.
+		var typed *egress.TypedError
+		if errors.As(eerr, &typed) {
+			fail(typed.Code, typed.Msg, "")
+			return
+		}
 		fail("egress_unavailable", eerr.Error(), "")
 		return
 	}
@@ -952,6 +966,15 @@ func (m *Manager) RunDeployment(depID string) {
 			fail("start_failed", "Start failed", readTail(logPath, 50))
 			return
 		}
+	}
+
+	// Egress allowlist (phase C3): the rules follow the INCOMING deployment
+	// before the health check — the first deployment of an allowlisted stack
+	// must not run unfiltered until after the route switch. Computed from
+	// this deployment's SHA; a failure is logged (the preflight proved the
+	// tooling exists, the reconciliation loop retries within one interval).
+	if eerr := m.egressReconcileSHA(&env, sha); eerr != nil {
+		log.Printf("deployment %s: egress rules for %s/%s (pre-health): %v", dep.ID, dep.Project, dep.Env, eerr)
 	}
 
 	// Port lesen

@@ -14,7 +14,7 @@ import (
 // sampleRules is the sample allowlist: a CIDR, a hostname (any port), a
 // hostname restricted to TCP 443 and a CIDR restricted to TCP 5432.
 func sampleRules() []Rule {
-	rules, err := ParseRules([]string{"10.20.0.0/16", "github.com", "github.com:443", "10.20.0.0/16:5432"})
+	rules, err := ParseRules([]string{"203.0.113.0/24", "github.com", "github.com:443", "198.51.100.0/24:5432"}, false)
 	if err != nil {
 		panic(err)
 	}
@@ -33,18 +33,19 @@ func sampleRules() []Rule {
 func sampleLines() []string {
 	h := EnvHash("shop", "beta", "")
 	return []string{
-		// The base set (the entries without a port: the CIDR and both
-		// resolved IPv4 addresses of github.com; the IPv6 address is gone).
+		// The base set (the entries without a port: the resolved IPv4
+		// addresses of github.com and the CIDR, sorted; the IPv6 address is
+		// gone).
 		"ipset create -exist aiploy-egress-" + h + " hash:net timeout 600",
-		"ipset add -exist aiploy-egress-" + h + " 10.20.0.0/16 timeout 600",
 		"ipset add -exist aiploy-egress-" + h + " 140.82.112.3/32 timeout 600",
 		"ipset add -exist aiploy-egress-" + h + " 140.82.113.3/32 timeout 600",
+		"ipset add -exist aiploy-egress-" + h + " 203.0.113.0/24 timeout 600",
 		// The port sets (443 for github.com, 5432 for the CIDR).
 		"ipset create -exist aiploy-egress-" + h + "-p443 hash:net timeout 600",
 		"ipset add -exist aiploy-egress-" + h + "-p443 140.82.112.3/32 timeout 600",
 		"ipset add -exist aiploy-egress-" + h + "-p443 140.82.113.3/32 timeout 600",
 		"ipset create -exist aiploy-egress-" + h + "-p5432 hash:net timeout 600",
-		"ipset add -exist aiploy-egress-" + h + "-p5432 10.20.0.0/16 timeout 600",
+		"ipset add -exist aiploy-egress-" + h + "-p5432 198.51.100.0/24 timeout 600",
 		// The sub-chain: create-or-flush, conntrack, DNS, entries, DROP.
 		"iptables -w -N AIPLOY-ENV-" + h,
 		"iptables -w -F AIPLOY-ENV-" + h,
@@ -145,7 +146,7 @@ func TestPlanEnvTouchesOnlyItsOwnRules(t *testing.T) {
 // the base set and its rule are absent.
 func TestPlanEnvOptionalParts(t *testing.T) {
 	h := EnvHash("shop", "beta", "")
-	rules, err := ParseRules([]string{"github.com:443"})
+	rules, err := ParseRules([]string{"github.com:443"}, false)
 	if err != nil {
 		t.Fatalf("ParseRules: %v", err)
 	}
@@ -241,7 +242,7 @@ func TestSetScoping(t *testing.T) {
 	if got := SetsOfEnv([]string{base + "-pxyz", base + "-extra"}, "shop", "beta", ""); len(got) != 0 {
 		t.Errorf("SetsOfEnv returned non-port names: %v", got)
 	}
-	rules, err := ParseRules([]string{"10.0.0.0/8"})
+	rules, err := ParseRules([]string{"203.0.113.0/24"}, false)
 	if err != nil {
 		t.Fatalf("ParseRules: %v", err)
 	}

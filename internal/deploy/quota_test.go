@@ -95,19 +95,43 @@ func labelArgValue(args []string, prefix string) string {
 	return ""
 }
 
-// stopCalls returns the recorded "docker compose -p <project> stop"
-// commands.
-func (f *pipelineFixture) stopCalls() []string {
-	var projects []string
+// stopCalls returns the recorded "docker compose … stop" commands (the
+// full argument list, without the leading program name).
+func (f *pipelineFixture) stopCalls() [][]string {
+	var calls [][]string
 	for _, c := range f.runner.snapshot() {
-		if c.name != "docker" || len(c.args) != 4 {
+		if c.name != "docker" || len(c.args) == 0 || c.args[len(c.args)-1] != "stop" {
 			continue
 		}
-		if c.args[0] == "compose" && c.args[1] == "-p" && c.args[3] == "stop" {
-			projects = append(projects, c.args[2])
+		if c.args[0] == "compose" {
+			calls = append(calls, c.args)
 		}
 	}
-	return projects
+	return calls
+}
+
+// stopCallFor returns the stop command of one compose project.
+func (f *pipelineFixture) stopCallFor(project string) []string {
+	f.t.Helper()
+	for _, args := range f.stopCalls() {
+		for i, a := range args {
+			if a == "-p" && i+1 < len(args) && args[i+1] == project {
+				return args
+			}
+		}
+	}
+	f.t.Fatalf("no stop command for %s was recorded: %v", project, f.stopCalls())
+	return nil
+}
+
+// writeGeneratedOverride writes one of the generated override files (the
+// quota stop attaches them when they exist, like the destroy path).
+func (f *pipelineFixture) writeGeneratedOverride(name, content string) {
+	f.t.Helper()
+	path := filepath.Join(envWorkDir(f.cfg, "shop", "dev", ""), name)
+	if err := os.WriteFile(path, []byte(content), 0o640); err != nil {
+		f.t.Fatalf("write override %s: %v", name, err)
+	}
 }
 
 // seedWithCurrentDeployment seeds a ready environment whose current
@@ -303,6 +327,67 @@ func TestQuotaGateUsesPlatformDefault(t *testing.T) {
 	}
 }
 
+// A manifest quota cannot raise the platform default: the effective quota
+// is min(manifest, default) whenever the default is > 0 (a manifest quota
+// may only lower the platform default — otherwise an agent over its quota
+// could simply commit a larger size).
+func TestQuotaManifestClampedByPlatformDefault(t *testing.T) {
+	f := setupPipeline(t)
+	cases := []struct {
+		name         string
+		manifest     int64
+		defaultQuota int64
+		want         int64
+	}{
+		{"manifest above the default is clamped", 100 << 30, 10 << 30, 10 << 30},
+		{"manifest below the default applies", 1 << 30, 10 << 30, 1 << 30},
+		{"manifest equal to the default applies", 10 << 30, 10 << 30, 10 << 30},
+		{"manifest unlimited is clamped to the default", 0, 10 << 30, 10 << 30},
+		{"manifest applies when the default is unlimited", 1 << 30, 0, 1 << 30},
+		{"no manifest entry takes the default", -1, 10 << 30, 10 << 30},
+	}
+	for _, c := range cases {
+		manifest := map[string]int64{}
+		keys := []string{"db"}
+		if c.manifest >= 0 {
+			manifest["db"] = c.manifest
+		} // c.manifest < 0 simulates a missing entry
+		got := f.mgr.envVolumeQuotas(manifest, c.defaultQuota, keys)
+		if got["db"] != c.want {
+			t.Errorf("%s: quota = %d, want %d", c.name, got["db"], c.want)
+		}
+	}
+}
+
+// End to end: an agent commits a 100G quota while the platform default is
+// 10G — the gate still blocks at the platform default.
+func TestQuotaGateClampsManifestAboveDefault(t *testing.T) {
+	f := setupPipeline(t)
+	f.mgr.cfg.VolumeDefaultQuota = "10G"
+	f.seed("shop", "dev", "creating")
+	// The agent tries to raise the quota to 100G.
+	f.writeCheckoutManifest("shop", "dev", strings.Replace(manifestWithDBQuota, "size: 1G", "size: 100G", 1))
+	vol := overQuotaVolume() // 2G used — above 10G? no: below. Use 20G.
+	vol.duBytes = 20 << 30
+	f.installQuotaHook("", []fakeVolume{vol})
+
+	dep := f.newDeployment("shop", "dev", "main", "agent")
+	f.mgr.RunDeployment(dep.ID)
+
+	d := f.deployment(dep.ID)
+	if d.State != stateFailed || d.ErrorCode != "volume_quota_exceeded" {
+		t.Fatalf("state = %q code = %q, want failed/volume_quota_exceeded", d.State, d.ErrorCode)
+	}
+	// The message must carry the platform default (10G = 10737418240), not
+	// the manifest size (100G).
+	if !strings.Contains(d.ErrorMessage, "21474836480") || !strings.Contains(d.ErrorMessage, "10737418240") {
+		t.Errorf("error message does not name usage and the clamped quota: %q", d.ErrorMessage)
+	}
+	if strings.Contains(d.ErrorMessage, "107374182400") {
+		t.Errorf("the gate enforced the manifest quota instead of the platform default: %q", d.ErrorMessage)
+	}
+}
+
 // An invalid size in the manifest fails the deployment closed as an
 // invalid manifest (the message names the volume and the bad size).
 func TestQuotaGateInvalidManifestSizeFailsClosed(t *testing.T) {
@@ -475,12 +560,22 @@ func TestQuotaLoopMarksAuditsWebhooksAndRecovers(t *testing.T) {
 }
 
 // volume_quota_action: stop additionally stops the stack (base and both
-// slots); the default block does not.
+// slots) with the same argument list the destroy path uses:
+// --project-directory plus the compose file (and the generated override
+// when it exists) — a bare `compose -p <project> stop` would abort with
+// "no configuration file provided". The default block does not stop.
 func TestQuotaLoopStopAction(t *testing.T) {
 	f := setupPipeline(t)
-	f.seedWithCurrentDeployment("shop", "dev")
+	env := f.seedWithCurrentDeployment("shop", "dev")
 	f.mgr.cfg.VolumeDefaultQuota = "1G"
 	f.installQuotaHook("", []fakeVolume{overQuotaVolume()})
+
+	// The generated overrides: the base and slot-a overrides exist, the
+	// slot-b override does not (an environment that runs in place has no
+	// slot overrides at all — the conditional attachment is part of the
+	// behavior).
+	f.writeGeneratedOverride("override.generated.yaml", "services: {}\n")
+	f.writeGeneratedOverride("override.a.generated.yaml", "services: {}\n")
 
 	// Default action "block": nothing is stopped.
 	if _, err := f.mgr.QuotaOnce(); err != nil {
@@ -493,7 +588,7 @@ func TestQuotaLoopStopAction(t *testing.T) {
 	// Action "stop": the base stack and both slots are stopped.
 	f.mgr.cfg.VolumeQuotaAction = config.VolumeQuotaActionStop
 	// Reset the alarm state so that the pass takes the alarm path again.
-	if err := f.st.ClearVolumeQuotaExceeded(f.environment("shop", "dev").ID, "db"); err != nil {
+	if err := f.st.ClearVolumeQuotaExceeded(env.ID, "db"); err != nil {
 		t.Fatalf("reset alarm: %v", err)
 	}
 	if _, err := f.mgr.QuotaOnce(); err != nil {
@@ -504,17 +599,59 @@ func TestQuotaLoopStopAction(t *testing.T) {
 	if len(calls) != len(want) {
 		t.Fatalf("stop commands = %v, want the projects %v", calls, want)
 	}
+	repoDir := f.mgr.checkoutDir("shop", "dev", "")
+	compose := filepath.Join(repoDir, "compose.yaml")
 	for _, p := range want {
-		found := false
-		for _, c := range calls {
-			if c == p {
-				found = true
+		args := f.stopCallFor(p)
+		// compose -p <project> --project-directory <repoDir> -f <compose> [-f <override>] stop
+		if len(args) < 8 || args[0] != "compose" || args[1] != "-p" || args[2] != p ||
+			args[3] != "--project-directory" || args[4] != repoDir ||
+			args[5] != "-f" || args[6] != compose || args[len(args)-1] != "stop" {
+			t.Errorf("stop command of %s = %v, want compose -p %s --project-directory %s -f %s … stop", p, args, p, repoDir, compose)
+		}
+		switch p {
+		case "aiploy-shop-dev":
+			// The base override is attached when it exists.
+			if !hasArgAt(args, "-f", filepath.Join(envWorkDir(f.cfg, "shop", "dev", ""), "override.generated.yaml")) {
+				t.Errorf("the stop of the base stack misses the generated override: %v", args)
+			}
+		case "aiploy-shop-dev-a":
+			if !hasArgAt(args, "-f", filepath.Join(envWorkDir(f.cfg, "shop", "dev", ""), "override.a.generated.yaml")) {
+				t.Errorf("the stop of slot a misses its slot override: %v", args)
+			}
+		case "aiploy-shop-dev-b":
+			// No slot override exists for b: exactly one -f (the compose file).
+			if n := countArgs(args, "-f"); n != 1 {
+				t.Errorf("the stop of slot b carries %d -f arguments, want 1: %v", n, args)
 			}
 		}
-		if !found {
-			t.Errorf("the stack %s was not stopped: %v", p, calls)
+	}
+	// The overrides of the environment exist after the sweep: nothing was
+	// deleted (the stop must not touch the checkout or the overrides).
+	if _, err := os.Stat(filepath.Join(repoDir, "compose.yaml")); err != nil {
+		t.Errorf("compose.yaml vanished: %v", err)
+	}
+}
+
+// hasArgAt reports whether the value follows directly after the flag.
+func hasArgAt(args []string, flag, value string) bool {
+	for i, a := range args {
+		if a == flag && i+1 < len(args) && args[i+1] == value {
+			return true
 		}
 	}
+	return false
+}
+
+// countArgs counts the occurrences of an argument.
+func countArgs(args []string, arg string) int {
+	n := 0
+	for _, a := range args {
+		if a == arg {
+			n++
+		}
+	}
+	return n
 }
 
 // An environment without volumes stays untouched: no rows, no audit, no

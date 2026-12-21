@@ -197,7 +197,14 @@ func (s *Server) putProjectGitHub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, tok, "github_installation.set", name, 200)
-	writeJSON(w, 200, map[string]any{"ok": true, "installation_id": inst, "app_configured": true})
+	// The installation can exist without an App credential set (set later):
+	// report the real state, not a hardcoded true.
+	appCfg, aerr := s.st.GitHubAppConfigured()
+	if aerr != nil {
+		writeErr(w, 500, "internal", aerr.Error(), "", nil)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "installation_id": inst, "app_configured": appCfg})
 }
 
 // getProjectGitHub reports the GitHub connection of a project: the

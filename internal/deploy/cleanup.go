@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"time"
 
@@ -111,16 +110,107 @@ func (m *Manager) CleanupOnce() {
 		}
 	}
 	_ = m.st.DeleteAuditOlder(now.Add(-180 * 24 * time.Hour).Format(time.RFC3339))
+	// Transient registry credentials and build secrets (phase C7): a crash
+	// between two start-ups must not leave them on disk forever.
+	m.sweepTransientCredentials()
 	// Prune Docker (only unused artifacts older than 7 days).
 	for _, args := range [][]string{
 		{"image", "prune", "-f", "--filter", "until=168h"},
 		{"builder", "prune", "-f", "--filter", "until=168h"},
 	} {
-		_ = exec.Command("docker", args...).Run()
+		_, _ = runCmd(nil, "", "docker", args...)
 	}
 }
 
+// transientCredentialDirs are the directory names the deployment pipeline
+// creates directly under an environment work directory for the transient
+// registry credentials and build secrets (phase C7). A crash (SIGKILL,
+// panic) skips the defer of the pipeline and leaves them behind — they hold
+// a DOCKER_CONFIG with login credentials and 0600 build secret files.
+var transientCredentialDirs = []string{"docker-config", "build-secrets"}
+
+// sweepTransientCredentials removes leftover docker-config and
+// build-secrets directories under every environment work directory. It runs
+// once at start-up (a crash of the previous process is the usual reason for
+// leftovers) and daily with the cleanup. Everything in them is transient:
+// the next deployment recreates both directories.
+//
+// The sweep only touches the direct children of the environment work
+// directories (<work>/<project>/<kind>[/branch-slug]) — never the checkout
+// below them (repo/), so a directory of the repository with the same name
+// survives.
+func (m *Manager) sweepTransientCredentials() {
+	root := m.cfg.WorkDir()
+	projects, err := os.ReadDir(root)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("credential sweep: reading %s failed: %v", root, err)
+		}
+		return
+	}
+	removed := 0
+	for _, p := range projects {
+		if !p.IsDir() {
+			continue
+		}
+		projDir := filepath.Join(root, p.Name())
+		envs, err := os.ReadDir(projDir)
+		if err != nil {
+			continue
+		}
+		for _, e := range envs {
+			if !e.IsDir() {
+				continue
+			}
+			envDir := filepath.Join(projDir, e.Name())
+			// The default environment of a kind (no branch) and the branch
+			// environments (one directory below) both hold their
+			// transient credential directories directly.
+			removed += sweepCredentialDirsIn(envDir)
+			branches, err := os.ReadDir(envDir)
+			if err != nil {
+				continue
+			}
+			for _, b := range branches {
+				if !b.IsDir() || b.Name() == "repo" {
+					// "repo" is the checkout of the environment (a fixed
+					// name, see checkoutDir): the sweep must never enter
+					// it — a directory of the repository with the same
+					// name is not the pipeline's transient directory.
+					continue
+				}
+				removed += sweepCredentialDirsIn(filepath.Join(envDir, b.Name()))
+			}
+		}
+	}
+	if removed > 0 {
+		log.Printf("credential sweep: %d transient credential director(y/ies) removed", removed)
+	}
+}
+
+// sweepCredentialDirsIn removes the transient credential directories of one
+// work directory and returns how many existed.
+func sweepCredentialDirsIn(dir string) int {
+	removed := 0
+	for _, name := range transientCredentialDirs {
+		p := filepath.Join(dir, name)
+		if _, err := os.Lstat(p); err != nil {
+			continue // not there
+		}
+		if err := os.RemoveAll(p); err != nil {
+			log.Printf("credential sweep: removing %s failed: %v", p, err)
+			continue
+		}
+		removed++
+	}
+	return removed
+}
+
 func (m *Manager) StartLoops() {
+	// Transient credentials (phase C7): the sweep runs synchronously before
+	// the loops — a crash of the previous process must not leave the
+	// DOCKER_CONFIG or the build secret files on disk for a day.
+	m.sweepTransientCredentials()
 	go func() {
 		m.CleanupOnce()
 		time.Sleep(24 * time.Hour)

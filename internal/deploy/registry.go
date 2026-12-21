@@ -95,10 +95,12 @@ type deployCredentials struct {
 // transient files up. refs are the build secret references of the agent's
 // compose file; the returned missing list names every reference the operator
 // never stored (the deployment fails with build_secret_missing before the
-// build). The credentials return value is nil when the project stores
-// neither registry credentials nor build secrets and nothing is missing —
-// then the deployment behaves exactly as before C7. On error the partial
-// directories are removed again.
+// build). Only the referenced secrets are written as files — a stored secret
+// the compose file does not reference gets no file and no entry in the
+// override (final gate). The credentials return value is nil when the
+// project stores neither referenced build secrets nor registry credentials
+// and nothing is missing — then the deployment behaves exactly as before C7.
+// On error the partial directories are removed again.
 func (m *Manager) prepareCredentials(project *store.Project, env *store.Environment, refs []string) (*deployCredentials, []string, error) {
 	secrets, err := m.st.BuildSecrets(project.Name)
 	if err != nil {
@@ -107,6 +109,10 @@ func (m *Manager) prepareCredentials(project *store.Project, env *store.Environm
 	auths, err := m.st.RegistryCredentials(project.Name)
 	if err != nil {
 		return nil, nil, err
+	}
+	refSet := make(map[string]bool, len(refs))
+	for _, ref := range refs {
+		refSet[ref] = true
 	}
 	var missing []string
 	for _, ref := range refs {
@@ -118,7 +124,14 @@ func (m *Manager) prepareCredentials(project *store.Project, env *store.Environm
 	if len(missing) > 0 {
 		return nil, missing, nil
 	}
-	if len(secrets) == 0 && len(auths) == 0 {
+	referencedStored := false
+	for _, ref := range refs {
+		if _, ok := secrets[ref]; ok {
+			referencedStored = true
+			break
+		}
+	}
+	if !referencedStored && len(auths) == 0 {
 		return nil, nil, nil
 	}
 	c := &deployCredentials{
@@ -135,10 +148,15 @@ func (m *Manager) prepareCredentials(project *store.Project, env *store.Environm
 		c.cleanup()
 		return nil, nil, err
 	}
-	for name, value := range secrets {
+	if referencedStored {
 		if err := os.MkdirAll(c.secretDir, 0o700); err != nil {
 			c.cleanup()
 			return nil, nil, err
+		}
+	}
+	for name, value := range secrets {
+		if !refSet[name] {
+			continue
 		}
 		path := filepath.Join(c.secretDir, name)
 		if err := os.WriteFile(path, []byte(value), 0o600); err != nil {
@@ -306,12 +324,13 @@ func (m *Manager) writeExternalSecretsStub(project *store.Project, env *store.En
 }
 
 // writeSecretsBlock renders the top-level secrets block of a generated
-// override: every build secret of the project as a file source (phase C7).
-// The compose file of the agent references the names with build.secrets —
-// the short form and the long form ({source, target, uid, gid, mode}) both
-// resolve against this block, Compose mounts the file contents during the
-// build. The values live only in the 0600 files the paths point to. An empty
-// map renders no block at all.
+// override: every build secret the map carries as a file source (phase C7).
+// The pipeline writes files only for the secrets the compose file actually
+// references, so only those names appear here. The compose file references
+// them with build.secrets — the short form and the long form ({source,
+// target, uid, gid, mode}) both resolve against this block, Compose mounts
+// the file contents during the build. The values live only in the 0600
+// files the paths point to. An empty map renders no block at all.
 func writeSecretsBlock(b *strings.Builder, secretFiles map[string]string) {
 	if len(secretFiles) == 0 {
 		return

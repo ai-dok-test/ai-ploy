@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -10,16 +11,16 @@ import (
 
 func TestParseRulesAcceptsEveryForm(t *testing.T) {
 	rules, err := ParseRules([]string{
-		"1.1.1.1/32",        // CIDR /32
-		"10.20.0.0/16",      // CIDR
-		"10.20.0.0/16:5432", // CIDR with TCP port
-		"1.2.3.4",           // bare IP (= /32)
-		"1.2.3.4:443",       // bare IP with TCP port
-		"github.com",        // hostname
-		"GitHub.COM:443",    // hostname (normalized to lower case) with port
+		"1.1.1.1/32",          // CIDR /32
+		"203.0.113.0/24",      // CIDR
+		"203.0.113.0/24:5432", // CIDR with TCP port
+		"1.2.3.4",             // bare IP (= /32)
+		"1.2.3.4:443",         // bare IP with TCP port
+		"github.com",          // hostname
+		"GitHub.COM:443",      // hostname (normalized to lower case) with port
 		"api.example.com:8443",
 		"  github.io  ", // whitespace around the entry
-	})
+	}, false)
 	if err != nil {
 		t.Fatalf("ParseRules: %v", err)
 	}
@@ -34,8 +35,8 @@ func TestParseRulesAcceptsEveryForm(t *testing.T) {
 	}
 	cases := []want{
 		{KindCIDR, "1.1.1.1/32", "", 0},
-		{KindCIDR, "10.20.0.0/16", "", 0},
-		{KindCIDR, "10.20.0.0/16", "", 5432},
+		{KindCIDR, "203.0.113.0/24", "", 0},
+		{KindCIDR, "203.0.113.0/24", "", 5432},
 		{KindCIDR, "1.2.3.4/32", "", 0},
 		{KindCIDR, "1.2.3.4/32", "", 443},
 		{KindHost, "", "github.com", 0},
@@ -63,12 +64,12 @@ func TestParseRulesAcceptsEveryForm(t *testing.T) {
 // The full port range 1–65535 is accepted; 0 and 65536 are rejected.
 func TestParseRulesPortRange(t *testing.T) {
 	for _, port := range []string{"1", "80", "65535"} {
-		if _, err := ParseRules([]string{"github.com:" + port}); err != nil {
+		if _, err := ParseRules([]string{"github.com:" + port}, false); err != nil {
 			t.Errorf("port %s must be accepted: %v", port, err)
 		}
 	}
 	for _, port := range []string{"0", "65536", "99999", "-1", "abc", ""} {
-		_, err := ParseRules([]string{"github.com:" + port})
+		_, err := ParseRules([]string{"github.com:" + port}, false)
 		if err == nil {
 			t.Errorf("port %q must be rejected", port)
 			continue
@@ -108,7 +109,7 @@ func TestParseRulesRejections(t *testing.T) {
 		{"github.com:", "colons are only allowed"},
 	}
 	for _, c := range cases {
-		_, err := ParseRules([]string{c.entry})
+		_, err := ParseRules([]string{c.entry}, false)
 		if err == nil {
 			t.Errorf("%q must be rejected", c.entry)
 			continue
@@ -126,14 +127,14 @@ func TestParseRulesRejections(t *testing.T) {
 func TestParseRulesRejectsDuplicates(t *testing.T) {
 	cases := [][]string{
 		{"1.1.1.1", "1.1.1.1/32"}, // a bare IP normalizes to the same /32
-		{"10.20.0.0/16", "10.20.0.0/16"},
+		{"203.0.113.0/24", "203.0.113.0/24"},
 		{"github.com", "github.com"},
 		{"GitHub.com", "github.com"}, // host names are case-insensitive
 		{"github.com:443", "github.com:443"},
-		{"10.0.0.0/8:5432", "10.0.0.0/8:5432"},
+		{"198.51.100.0/24:5432", "198.51.100.0/24:5432"},
 	}
 	for _, entries := range cases {
-		_, err := ParseRules(entries)
+		_, err := ParseRules(entries, false)
 		if err == nil {
 			t.Errorf("%v must be rejected as duplicate", entries)
 			continue
@@ -143,12 +144,86 @@ func TestParseRulesRejectsDuplicates(t *testing.T) {
 		}
 	}
 	// The same host with different ports is not a duplicate.
-	if _, err := ParseRules([]string{"github.com:443", "github.com:8443"}); err != nil {
+	if _, err := ParseRules([]string{"github.com:443", "github.com:8443"}, false); err != nil {
 		t.Errorf("github.com:443 and github.com:8443 must both be accepted: %v", err)
 	}
 	// The same CIDR with and without a port is not a duplicate.
-	if _, err := ParseRules([]string{"10.20.0.0/16", "10.20.0.0/16:5432"}); err != nil {
-		t.Errorf("10.20.0.0/16 and 10.20.0.0/16:5432 must both be accepted: %v", err)
+	if _, err := ParseRules([]string{"203.0.113.0/24", "203.0.113.0/24:5432"}, false); err != nil {
+		t.Errorf("203.0.113.0/24 and 203.0.113.0/24:5432 must both be accepted: %v", err)
+	}
+}
+
+// Protected ranges (BLOCKER of the fix pass): an entry whose network
+// overlaps 10/8, 172.16/12, 192.168/16 or 169.254/16 would open the LAN,
+// the cloud metadata endpoint or foreign stacks again (AIPLOY-ENV is
+// evaluated before AIPLOY-FWD and before Docker's isolation) — rejected
+// with egress_rule_protected naming the entry and the range. The
+// platform-side opt-in accepts them.
+func TestParseRulesProtectedRanges(t *testing.T) {
+	protected := []struct {
+		entry string
+		rng   string
+	}{
+		{"0.0.0.0/0", "10.0.0.0/8"},
+		{"10.0.0.0/8", "10.0.0.0/8"},
+		{"10.20.0.0/16", "10.0.0.0/8"},
+		{"10.1.2.3", "10.0.0.0/8"},
+		{"10.1.2.3:5432", "10.0.0.0/8"},
+		{"172.16.5.0/24", "172.16.0.0/12"},
+		{"172.31.255.255/32", "172.16.0.0/12"},
+		{"192.168.1.1", "192.168.0.0/16"},
+		{"192.168.0.0/16", "192.168.0.0/16"},
+		{"169.254.169.254", "169.254.0.0/16"},
+		{"169.254.169.254/32", "169.254.0.0/16"},
+	}
+	for _, c := range protected {
+		_, err := ParseRules([]string{c.entry}, false)
+		if err == nil {
+			t.Errorf("%q must be rejected (protected range)", c.entry)
+			continue
+		}
+		var typed *TypedError
+		if !errors.As(err, &typed) || typed.Code != "egress_rule_protected" {
+			t.Errorf("%q: error %v is not egress_rule_protected", c.entry, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), c.rng) {
+			t.Errorf("%q: error does not name the range %s: %v", c.entry, c.rng, err)
+		}
+		if !strings.Contains(err.Error(), c.entry) {
+			t.Errorf("%q: error does not name the entry: %v", c.entry, err)
+		}
+	}
+	// IPv6 entries keep their own distinct message (not protected).
+	_, err := ParseRules([]string{"fe80::1"}, false)
+	var typed *TypedError
+	if !errors.As(err, &typed) || typed.Code != "invalid_egress_rule" {
+		t.Errorf("fe80::1: error %v, want invalid_egress_rule (IPv6)", err)
+	}
+	// Non-overlapping entries are accepted.
+	for _, entry := range []string{"1.1.1.1/32", "8.8.8.0/24", "203.0.113.7", "1.0.0.0/8", "9.9.9.9:443", "github.com"} {
+		if _, err := ParseRules([]string{entry}, false); err != nil {
+			t.Errorf("%q must be accepted: %v", entry, err)
+		}
+	}
+	// A protected entry right NEXT to a range does not overlap.
+	for _, entry := range []string{"9.0.0.0/8", "172.32.0.0/16", "192.169.0.0/16", "169.255.0.0/16", "11.0.0.0/8"} {
+		if _, err := ParseRules([]string{entry}, false); err != nil {
+			t.Errorf("%q (adjacent to a protected range) must be accepted: %v", entry, err)
+		}
+	}
+	// The platform opt-in accepts protected entries.
+	rules, err := ParseRules([]string{"10.20.0.0/16", "169.254.169.254/32", "192.168.1.1"}, true)
+	if err != nil {
+		t.Fatalf("opt-in must accept protected entries: %v", err)
+	}
+	if len(rules) != 3 {
+		t.Fatalf("opt-in rules = %d, want 3", len(rules))
+	}
+	// Generic parse errors stay invalid_egress_rule (typed).
+	_, err = ParseRules([]string{"not a hostname!"}, false)
+	if !errors.As(err, &typed) || typed.Code != "invalid_egress_rule" {
+		t.Errorf("parse error %v is not typed invalid_egress_rule", err)
 	}
 }
 

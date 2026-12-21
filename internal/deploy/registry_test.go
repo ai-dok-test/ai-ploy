@@ -204,9 +204,11 @@ func assertNoSecretInLog(t *testing.T, d store.Deployment, values ...string) {
 	}
 }
 
-// A deployment with stored registry credentials logs in before the build,
-// passes DOCKER_CONFIG to the build and the start (and to nothing else), and
-// removes the directory when the deployment ends.
+// A deployment with stored registry credentials logs in after the policy
+// check (a policy-violating deployment must not authenticate against the
+// operator's registry), before the build. It passes DOCKER_CONFIG to the
+// build and the start (and to nothing else) and removes the directory when
+// the deployment ends.
 func TestPipelineRegistryLoginBeforeBuild(t *testing.T) {
 	f := setupPipeline(t)
 	f.seed("shop", "dev", "creating")
@@ -247,10 +249,11 @@ func TestPipelineRegistryLoginBeforeBuild(t *testing.T) {
 		t.Errorf("DOCKER_CONFIG dir mode = %v (exists=%v), want 0700", login.dirMode, login.dirOK)
 	}
 	loginIdx := rec.indexOf(func(r cmdRecord) bool { return len(r.args) > 0 && r.args[0] == "login" })
+	configIdx := rec.indexOf(func(r cmdRecord) bool { return r.sub() == "config" })
 	buildIdx := rec.indexOf(func(r cmdRecord) bool { return r.sub() == "build" })
 	upIdx := rec.indexOf(func(r cmdRecord) bool { return r.sub() == "up" })
-	if loginIdx < 0 || buildIdx < 0 || upIdx < 0 || !(loginIdx < buildIdx && buildIdx < upIdx) {
-		t.Fatalf("wrong order: login=%d build=%d up=%d", loginIdx, buildIdx, upIdx)
+	if loginIdx < 0 || configIdx < 0 || buildIdx < 0 || upIdx < 0 || !(configIdx < loginIdx && loginIdx < buildIdx && buildIdx < upIdx) {
+		t.Fatalf("wrong order: config=%d login=%d build=%d up=%d (the login must run after the policy check and before the build)", configIdx, loginIdx, buildIdx, upIdx)
 	}
 
 	// Build and up carry DOCKER_CONFIG, the config step (policy) does not.
@@ -315,8 +318,9 @@ func TestPipelineNoCredentialsNoChange(t *testing.T) {
 	assertGone(t, f, dockerConfigDir, secretDir)
 }
 
-// A failed login fails the deployment with registry_login_failed before the
-// build, and the error details never contain the password.
+// A failed login fails the deployment with registry_login_failed — after
+// the policy check ran, but before the build — and the error details never
+// contain the password.
 func TestPipelineRegistryLoginFailure(t *testing.T) {
 	f := setupPipeline(t)
 	f.seed("shop", "dev", "creating")
@@ -342,6 +346,10 @@ func TestPipelineRegistryLoginFailure(t *testing.T) {
 	}
 	if !strings.Contains(d.ErrorDetails, "***") {
 		t.Errorf("the password was not replaced in the details: %s", d.ErrorDetails)
+	}
+	// The policy step ran before the login failed.
+	if rec.indexOf(func(r cmdRecord) bool { return r.sub() == "config" }) < 0 {
+		t.Error("the policy config command did not run before the login failed")
 	}
 	if rec.indexOf(func(r cmdRecord) bool { return r.sub() == "build" }) >= 0 {
 		t.Error("the build ran although the login failed")
@@ -505,6 +513,63 @@ func TestPipelineBuildSecretFiles(t *testing.T) {
 	}
 }
 
+// Only the referenced build secrets are written and rendered: a stored
+// secret the compose file does not reference gets no file and no entry in
+// the override.
+func TestPipelineOnlyReferencedBuildSecretsAreWritten(t *testing.T) {
+	f := setupPipeline(t)
+	f.seed("shop", "dev", "creating")
+	repoDir := f.mgr.checkoutDir("shop", "dev", "")
+	if err := os.WriteFile(filepath.Join(repoDir, "compose.yaml"), []byte(composeShortSecret), 0o600); err != nil {
+		t.Fatalf("write compose.yaml: %v", err)
+	}
+	if err := f.st.SetBuildSecret("shop", "npm_token", testSecretValue); err != nil {
+		t.Fatalf("store referenced build secret: %v", err)
+	}
+	if err := f.st.SetBuildSecret("shop", "extra_secret", "never-used-value"); err != nil {
+		t.Fatalf("store unreferenced build secret: %v", err)
+	}
+	_, secretDir := f.workPaths(t, "shop", "dev")
+
+	// While the build runs, the secret directory holds only the referenced
+	// secret.
+	var dirEntries []string
+	f.runner.setHook(func(ctx context.Context, c fakeCall) (string, error, bool) {
+		if c.sub() == "build" {
+			entries, err := os.ReadDir(secretDir)
+			if err != nil {
+				t.Errorf("read secret dir during the build: %v", err)
+			}
+			for _, e := range entries {
+				dirEntries = append(dirEntries, e.Name())
+			}
+		}
+		return "", nil, false
+	})
+	dep := f.newDeployment("shop", "dev", "main", "agent")
+
+	f.mgr.RunDeployment(dep.ID)
+
+	d := f.deployment(dep.ID)
+	if d.State != stateSucceeded {
+		t.Fatalf("state = %q, want succeeded (error: %s / %s)", d.State, d.ErrorCode, d.ErrorMessage)
+	}
+	if len(dirEntries) != 1 || dirEntries[0] != "npm_token" {
+		t.Fatalf("secret files during the build = %v, want only [npm_token]", dirEntries)
+	}
+	override, err := os.ReadFile(baseOverridePath(f.mgr.cfg, "shop", "dev", ""))
+	if err != nil {
+		t.Fatalf("read override: %v", err)
+	}
+	if !strings.Contains(string(override), "npm_token:") {
+		t.Errorf("the override misses the referenced secret:\n%s", override)
+	}
+	if strings.Contains(string(override), "extra_secret") || strings.Contains(string(override), "never-used-value") {
+		t.Errorf("the override contains the unreferenced secret:\n%s", override)
+	}
+	assertNoSecretInLog(t, d, "never-used-value")
+}
+
 // The cleanup also runs on the failure path of the build and when the
 // deployment is canceled during the build.
 func TestPipelineCredentialCleanupOnFailureAndCancel(t *testing.T) {
@@ -591,6 +656,11 @@ func TestPipelineBlueGreenSlotUsesCredentials(t *testing.T) {
 	f := setupBlueGreen(t)
 	f.base = "cccccccccccc"
 	f.seedReady("shop", "dev")
+	// The compose file references the secret: the slot override carries the
+	// block only for referenced secrets.
+	if err := os.WriteFile(filepath.Join(f.mgr.checkoutDir("shop", "dev", ""), "compose.yaml"), []byte(composeShortSecret), 0o600); err != nil {
+		t.Fatalf("write compose.yaml: %v", err)
+	}
 	if err := f.st.SetRegistryCredential("shop", testRegistryHost, "bot", testRegistryPassword); err != nil {
 		t.Fatalf("store registry credential: %v", err)
 	}

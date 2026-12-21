@@ -927,3 +927,61 @@ func TestConfigGitHubAPIURLValidation(t *testing.T) {
 		t.Error("an AIPLOY_GITHUB_API_URL with whitespace must be an error")
 	}
 }
+
+// egress_allow_private (phase C3): default off, boolean-validated, both the
+// config key and the environment override; an unknown value is a start-up
+// error.
+func TestConfigEgressAllowPrivateDefaultOff(t *testing.T) {
+	t.Setenv("AIPLOY_EGRESS_ALLOW_PRIVATE", "")
+	t.Setenv("AIPLOY_DOMAIN", "test.local")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.EgressAllowPrivateEnabled() {
+		t.Error("egress_allow_private must be off by default")
+	}
+}
+
+func TestConfigEgressAllowPrivateFromFileAndEnv(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("domain: test.local\negress_allow_private: true\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv("AIPLOY_EGRESS_ALLOW_PRIVATE", "")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.EgressAllowPrivateEnabled() {
+		t.Error("egress_allow_private: true must enable the opt-in")
+	}
+	// The environment wins over the file — including back to false.
+	t.Setenv("AIPLOY_EGRESS_ALLOW_PRIVATE", "false")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load with env: %v", err)
+	}
+	if cfg.EgressAllowPrivateEnabled() {
+		t.Error("AIPLOY_EGRESS_ALLOW_PRIVATE=false must disable the opt-in")
+	}
+}
+
+func TestConfigEgressAllowPrivateInvalidIsError(t *testing.T) {
+	for _, v := range []string{"yes", "TRUE", "1", "on"} {
+		cfg := Defaults()
+		cfg.Domain = "test.local"
+		cfg.EgressAllowPrivate = v
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "egress_allow_private must be true or false") {
+			t.Errorf("egress_allow_private=%q must fail validation, got %v", v, err)
+		}
+	}
+	// The environment override is validated too.
+	t.Setenv("AIPLOY_EGRESS_ALLOW_PRIVATE", "yes")
+	t.Setenv("AIPLOY_DOMAIN", "test.local")
+	if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "egress_allow_private") {
+		t.Errorf("invalid env override must fail Load, got %v", err)
+	}
+}

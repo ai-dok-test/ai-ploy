@@ -83,6 +83,14 @@ type Config struct {
 	// the hermetic tests uses http://127.0.0.1:<port> — plain http is
 	// therefore accepted only for loopback hosts (Validate).
 	GitHubAPIURL string `yaml:"github_api_url"`
+	// EgressAllowPrivate is the platform-side opt-in (phase C3) that
+	// egress.allow entries may overlap the protected ranges (10/8,
+	// 172.16/12, 192.168/16, 169.254/16): without it such entries are
+	// rejected at parse time (egress_rule_protected) and resolved hostname
+	// addresses inside a protected range are dropped from the set. Raw
+	// string, validated as a boolean in Validate (empty = "false"); env
+	// override AIPLOY_EGRESS_ALLOW_PRIVATE.
+	EgressAllowPrivate string `yaml:"egress_allow_private"`
 }
 
 // CA modes (ca_mode). Anything else is rejected by Validate.
@@ -305,6 +313,8 @@ func Load(path string) (Config, error) {
 				cfg.VolumeCheckIntervalSec = parseIntOrZero(v)
 			case "github_api_url":
 				cfg.GitHubAPIURL = v
+			case "egress_allow_private":
+				cfg.EgressAllowPrivate = v
 			}
 		}
 	}
@@ -353,6 +363,9 @@ func Load(path string) (Config, error) {
 	if v := os.Getenv("AIPLOY_MONITOR_WEBHOOK_URL"); v != "" {
 		cfg.MonitorWebhookURL = v
 	}
+	if v := os.Getenv("AIPLOY_EGRESS_ALLOW_PRIVATE"); v != "" {
+		cfg.EgressAllowPrivate = v
+	}
 	// The volume quota settings (phase C4): the environment wins over the
 	// file. An unknown action fails the validation below.
 	if v := os.Getenv("AIPLOY_VOLUME_DEFAULT_QUOTA"); v != "" {
@@ -387,6 +400,13 @@ func Load(path string) (Config, error) {
 // checked for the hostname/path charset: an unusable value is a start-up
 // error, not a broken reload.
 func (c Config) Validate() error {
+	// --- egress_allow_private (phase C3): validated as a boolean ---
+	switch c.EgressAllowPrivate {
+	case "", "false", "true":
+	default:
+		return fmt.Errorf("egress_allow_private must be true or false, got %q (config or AIPLOY_EGRESS_ALLOW_PRIVATE)", c.EgressAllowPrivate)
+	}
+
 	// --- ca_mode ---
 	switch c.CAMode {
 	case CAModeManaged:
@@ -596,6 +616,11 @@ func (c Config) MTLSEnabled() bool {
 func (c Config) CertTTL() time.Duration {
 	return time.Duration(c.MTLSCertTTLHours) * time.Hour
 }
+
+// EgressAllowPrivateEnabled reports whether egress.allow entries may
+// overlap the protected ranges (the platform-side opt-in; an unknown raw
+// value never enables it, Validate rejects those).
+func (c Config) EgressAllowPrivateEnabled() bool { return c.EgressAllowPrivate == "true" }
 
 // parseIntOrZero parses an integer. An invalid value becomes 0, which the
 // normalizers of the monitoring settings turn into the default.
