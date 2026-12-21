@@ -111,7 +111,8 @@ func (m *Manager) CleanupOnce() {
 	}
 	_ = m.st.DeleteAuditOlder(now.Add(-180 * 24 * time.Hour).Format(time.RFC3339))
 	// Transient registry credentials and build secrets (phase C7): a crash
-	// between two start-ups must not leave them on disk forever.
+	// between two start-ups must not leave them on disk forever. Skips the
+	// work directories of queued or running deployments.
 	m.sweepTransientCredentials()
 	// Prune Docker (only unused artifacts older than 7 days).
 	for _, args := range [][]string{
@@ -165,7 +166,13 @@ func (m *Manager) sweepTransientCredentials() {
 			envDir := filepath.Join(projDir, e.Name())
 			// The default environment of a kind (no branch) and the branch
 			// environments (one directory below) both hold their
-			// transient credential directories directly.
+			// transient credential directories directly. A directory with
+			// a queued or running deployment is skipped: its transient
+			// directories are in use (DOCKER_CONFIG of the build, build
+			// secret files) — sweeping them would break the deployment.
+			if m.deploymentInFlight(p.Name(), e.Name(), "") {
+				continue
+			}
 			removed += sweepCredentialDirsIn(envDir)
 			branches, err := os.ReadDir(envDir)
 			if err != nil {
@@ -179,6 +186,9 @@ func (m *Manager) sweepTransientCredentials() {
 					// name is not the pipeline's transient directory.
 					continue
 				}
+				if m.deploymentInFlight(p.Name(), e.Name(), b.Name()) {
+					continue
+				}
 				removed += sweepCredentialDirsIn(filepath.Join(envDir, b.Name()))
 			}
 		}
@@ -187,6 +197,12 @@ func (m *Manager) sweepTransientCredentials() {
 		log.Printf("credential sweep: %d transient credential director(y/ies) removed", removed)
 	}
 }
+
+// SweepTransientCredentials is the exported start-up sweep: it must run
+// before RecoverOrphanedDeployments restarts queued deployments (their
+// transient directories are in use from the first command on). It skips the
+// work directories of queued or running deployments.
+func (m *Manager) SweepTransientCredentials() { m.sweepTransientCredentials() }
 
 // sweepCredentialDirsIn removes the transient credential directories of one
 // work directory and returns how many existed.

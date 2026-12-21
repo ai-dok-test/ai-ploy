@@ -175,6 +175,9 @@ func TestParseRulesProtectedRanges(t *testing.T) {
 		{"192.168.0.0/16", "192.168.0.0/16"},
 		{"169.254.169.254", "169.254.0.0/16"},
 		{"169.254.169.254/32", "169.254.0.0/16"},
+		{"100.100.100.200/32", "100.64.0.0/10"},
+		{"100.64.0.0/10", "100.64.0.0/10"},
+		{"100.100.100.200", "100.64.0.0/10"},
 	}
 	for _, c := range protected {
 		_, err := ParseRules([]string{c.entry}, false)
@@ -207,7 +210,7 @@ func TestParseRulesProtectedRanges(t *testing.T) {
 		}
 	}
 	// A protected entry right NEXT to a range does not overlap.
-	for _, entry := range []string{"9.0.0.0/8", "172.32.0.0/16", "192.169.0.0/16", "169.255.0.0/16", "11.0.0.0/8"} {
+	for _, entry := range []string{"9.0.0.0/8", "172.32.0.0/16", "192.169.0.0/16", "169.255.0.0/16", "11.0.0.0/8", "100.63.0.0/16", "100.128.0.0/16"} {
 		if _, err := ParseRules([]string{entry}, false); err != nil {
 			t.Errorf("%q (adjacent to a protected range) must be accepted: %v", entry, err)
 		}
@@ -224,6 +227,77 @@ func TestParseRulesProtectedRanges(t *testing.T) {
 	_, err = ParseRules([]string{"not a hostname!"}, false)
 	if !errors.As(err, &typed) || typed.Code != "invalid_egress_rule" {
 		t.Errorf("parse error %v is not typed invalid_egress_rule", err)
+	}
+}
+
+// v4-mapped CIDRs (I-1): the decision is made on the MASKED network — a
+// mapped CIDR with a prefix below 96 masks to a pure IPv6 network and is
+// rejected like every IPv6 entry (it would otherwise miss the protected
+// check and later fail in the IPv4-only ipset while the deployment
+// succeeds). A mapped network with a higher prefix normalizes to the
+// equivalent IPv4 CIDR.
+func TestParseRulesMappedCIDRs(t *testing.T) {
+	ipv6Cases := []string{"::ffff:0:0/0", "::ffff:0:0/80", "::ffff:0:0/95"}
+	for _, entry := range ipv6Cases {
+		_, err := ParseRules([]string{entry}, false)
+		var typed *TypedError
+		if !errors.As(err, &typed) || typed.Code != "invalid_egress_rule" || !strings.Contains(err.Error(), "IPv6") {
+			t.Errorf("%q: error %v, want invalid_egress_rule (IPv6)", entry, err)
+		}
+	}
+	protectedCases := []struct {
+		entry string
+		rng   string
+	}{
+		{"::ffff:10.0.0.0/104", "10.0.0.0/8"}, // a mapped /104 is an IPv4 /8
+		{"::ffff:0a01:0203", "10.0.0.0/8"},
+		{"::ffff:169.254.169.254/128", "169.254.0.0/16"},
+	}
+	for _, c := range protectedCases {
+		_, err := ParseRules([]string{c.entry}, false)
+		var typed *TypedError
+		if !errors.As(err, &typed) || typed.Code != "egress_rule_protected" {
+			t.Errorf("%q: error %v, want egress_rule_protected", c.entry, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), c.rng) || !strings.Contains(err.Error(), c.entry) {
+			t.Errorf("%q: the error does not name the entry and the range %s: %v", c.entry, c.rng, err)
+		}
+	}
+	// A mapped public network normalizes to its IPv4 equivalent.
+	rules, err := ParseRules([]string{"::ffff:203.0.113.0/120"}, false)
+	if err != nil {
+		t.Fatalf("::ffff:203.0.113.0/120 must be accepted: %v", err)
+	}
+	if rules[0].CIDR != "203.0.113.0/24" {
+		t.Errorf("CIDR = %q, want 203.0.113.0/24", rules[0].CIDR)
+	}
+}
+
+// MergeRules is the union by entry identity — the planning input of the
+// pre-health reconcile (the serving slot is never narrowed before the
+// switch).
+func TestMergeRules(t *testing.T) {
+	a, err := ParseRules([]string{"203.0.113.0/24", "github.com:443"}, false)
+	if err != nil {
+		t.Fatalf("ParseRules: %v", err)
+	}
+	a[0].Resolved = []string{"192.0.2.1"}
+	b, err := ParseRules([]string{"github.com:443", "198.51.100.0/24:5432"}, false)
+	if err != nil {
+		t.Fatalf("ParseRules: %v", err)
+	}
+	merged := MergeRules(a, b)
+	if len(merged) != 3 {
+		t.Fatalf("merged = %d rules, want 3 (the duplicate github.com:443 from b dropped)", len(merged))
+	}
+	// The identity of a: its resolutions survive the merge (first list
+	// wins).
+	if merged[0].CIDR != "203.0.113.0/24" || len(merged[0].Resolved) != 1 {
+		t.Errorf("the first list's resolutions did not survive: %+v", merged[0])
+	}
+	if MergeRules(nil, nil) != nil {
+		t.Error("merging nothing must yield nothing")
 	}
 }
 

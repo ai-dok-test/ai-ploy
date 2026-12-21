@@ -595,6 +595,12 @@ func (m *Manager) RunDeployment(depID string) {
 				if bg.ownNetwork {
 					m.removeSlotNetwork(dep.Project, dep.Env, dep.Branch, bg.slot)
 				}
+				// Egress allowlist (phase C3): the serving slot ran under
+				// the pre-health union during the deployment — after the
+				// teardown it runs the old version, so the rules of the
+				// last good deployment go back immediately (instead of
+				// waiting for the loop pass).
+				m.egressRestoreLastGood(&origEnv)
 			}
 			if origEnv.State == envStateReady && origEnv.Port > 0 {
 				cur, ok := m.st.EnvironmentByBranch(dep.Project, dep.Env, dep.Branch)
@@ -970,10 +976,12 @@ func (m *Manager) RunDeployment(depID string) {
 
 	// Egress allowlist (phase C3): the rules follow the INCOMING deployment
 	// before the health check — the first deployment of an allowlisted stack
-	// must not run unfiltered until after the route switch. Computed from
-	// this deployment's SHA; a failure is logged (the preflight proved the
-	// tooling exists, the reconciliation loop retries within one interval).
-	if eerr := m.egressReconcileSHA(&env, sha); eerr != nil {
+	// must not run unfiltered until after the route switch. The applied
+	// rules are the union of the incoming and the current allowlist, so the
+	// serving slot of a blue-green deployment is never narrowed before the
+	// switch; a failure is logged (the preflight proved the tooling exists,
+	// the reconciliation loop retries within one interval).
+	if eerr := m.egressReconcilePreHealth(&env, sha); eerr != nil {
 		log.Printf("deployment %s: egress rules for %s/%s (pre-health): %v", dep.ID, dep.Project, dep.Env, eerr)
 	}
 
@@ -1129,16 +1137,19 @@ func (m *Manager) RunDeployment(depID string) {
 		dep.ErrorDetails = fmt.Sprintf("proxy reload failed: %v", rerr)
 		_, _ = m.st.FinishDeployment(dep, stateSucceeded)
 	}
-	// Egress allowlist (phase C3): the rules follow the networks of the new
-	// stack. The preflight ran before the build, so a failure here is logged
-	// and retried by the reconciliation loop.
-	if eerr := m.egressReconcileEnv(&target); eerr != nil {
-		log.Printf("deployment %s: egress rules for %s/%s: %v", dep.ID, dep.Project, dep.Env, eerr)
-	}
 
 	// 9. Drain and teardown of the old slot
 	if bg.enabled {
 		m.drainAndTearDown(ctx, &dep, bg, mf)
+	}
+
+	// Egress allowlist (phase C3): the rules follow the networks of the new
+	// stack, reconciled AFTER the drain and teardown of the old slot — the
+	// stale jump of the old slot's subnet goes with the teardown instead of
+	// lingering for a loop interval. The preflight ran before the build, so
+	// a failure here is logged and retried by the reconciliation loop.
+	if eerr := m.egressReconcileEnv(&target); eerr != nil {
+		log.Printf("deployment %s: egress rules for %s/%s: %v", dep.ID, dep.Project, dep.Env, eerr)
 	}
 }
 

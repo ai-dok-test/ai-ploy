@@ -158,14 +158,22 @@ func (m *Manager) egressReconcileEnv(env *store.Environment) error {
 	return err
 }
 
-// egressReconcileSHA reconciles an environment against the allowlist of a
-// specific commit (the incoming deployment, before the health check — the
-// first deployment of an allowlisted stack must not run unfiltered until
-// after the switch).
-func (m *Manager) egressReconcileSHA(env *store.Environment, sha string) error {
-	_, err := m.egressReconcileEnvCount(env, sha)
-	return err
-}
+// The state of the manifest read (see egressRules).
+type egressRulesState int
+
+const (
+	// egressRulesKnown: the manifest was read; the rules carry the
+	// allowlist (possibly empty = "no allowlist").
+	egressRulesKnown egressRulesState = iota
+	// egressRulesUnknown: not determinable (no current deployment, no SHA,
+	// git error, unparsable manifest or allowlist) — the current rules stay
+	// in place, their members are refreshed; logged and audited.
+	egressRulesUnknown
+	// egressRulesProtected: the manifest's allowlist contains an entry
+	// overlapping a protected range and the opt-in is off — the installed
+	// rules must not survive; the caller removes them (audited).
+	egressRulesProtected
+)
 
 // egressReconcileEnvCount reconciles one environment against the allowlist
 // of sha (or of its current deployment when sha is empty) and reports
@@ -180,19 +188,60 @@ func (m *Manager) egressReconcileEnvCount(env *store.Environment, sha string) (i
 	if _, err := egressLookPath("iptables"); err != nil {
 		return 0, fmt.Errorf("iptables is required for the egress reconciliation (%v)", err)
 	}
-	rules, known := m.egressRules(env, sha)
-	if !known {
-		// The manifest is not determinable (no current deployment, no SHA,
-		// git error, unparsable file): keep the current rules untouched —
-		// a transient failure must not silently disable filtering. Logged
-		// and audited by egressRules.
-		return 0, nil
-	}
-	if len(rules) == 0 {
-		// Determined: no egress key (or an empty allowlist) — the chains of
-		// the environment go.
+	rules, state := m.egressRules(env, sha)
+	switch state {
+	case egressRulesKnown:
+		if len(rules) == 0 {
+			// Determined: no egress key (or an empty allowlist) — the
+			// chains of the environment go.
+			return m.egressRemoveEnvCount(env)
+		}
+		return m.egressApplyRules(env, rules)
+	case egressRulesProtected:
+		// The opt-in is off and the manifest carries a protected entry: the
+		// installed rules must not survive (they were built under the
+		// opt-in) — removed, audited in egressRules.
 		return m.egressRemoveEnvCount(env)
+	default:
+		// Unknown (git error, unparsable file, no current deployment): keep
+		// the current rules untouched and REFRESH their installed members —
+		// without the refresh they would expire after ten minutes and a
+		// persistent unknown would degrade to drop-everything.
+		return m.egressRefreshSetMembers(env)
 	}
+}
+
+// egressReconcilePreHealth reconciles the environment for the INCOMING
+// deployment right after its up commands, before the health check: the
+// first deployment of an allowlisted stack must not run unfiltered until
+// after the switch. The applied rules are the UNION of the incoming and the
+// current allowlist (merge by entry identity) — the serving slot is never
+// narrowed by the pre-health reconcile. With an incoming allowlist that is
+// empty or not determinable, it does nothing: the current rules keep
+// serving until the post-success reconcile applies the new state. It also
+// records the commit whose up last started (the loop reconciles the running
+// stack; the memory falls back to the last good deployment after a restart).
+func (m *Manager) egressReconcilePreHealth(env *store.Environment, sha string) error {
+	egressSetRunningSHA(env.ID, sha)
+	newRules, state := m.egressRules(env, sha)
+	if state != egressRulesKnown || len(newRules) == 0 {
+		return nil
+	}
+	rules := newRules
+	oldRules, oldState := m.egressRules(env, "")
+	if oldState == egressRulesKnown && len(oldRules) > 0 {
+		rules = egress.MergeRules(newRules, oldRules)
+	}
+	// Old state unknown/protected/no current deployment: the incoming rules
+	// are applied as they are (a first deployment has no old rules; a
+	// failing restore is covered by the failure and abort paths).
+	_, err := m.egressApplyRules(env, rules)
+	return err
+}
+
+// egressApplyRules brings the environment's rules in line with the given
+// (already validated) rules: sets, chain, jumps, stale removals.
+func (m *Manager) egressApplyRules(env *store.Environment, rules []egress.Rule) (int, error) {
 	if err := egressToolsAvailable(); err != nil {
 		return 0, err
 	}
@@ -208,7 +257,7 @@ func (m *Manager) egressReconcileEnvCount(env *store.Environment, sha string) (i
 		// A hostname that does not resolve contributes no entries; its old
 		// entries expire via the ipset timeout (that destination is blocked
 		// — fail closed). The rest of the allowlist stays enforced.
-		log.Printf("egress %s/%s: resolving hostnames: %v", env.Project, env.Kind, err)
+		log.Printf("egress %s/%s: resolving hostnames: %v", env.Project, env.Kind, rerr)
 	}
 	m.egressAuditPrivateOnce(env, privateUsed)
 	chain := egress.EnvChain(env.Project, env.Kind, env.Branch)
@@ -227,6 +276,48 @@ func (m *Manager) egressReconcileEnvCount(env *store.Environment, sha string) (i
 	return egress.Apply(context.Background(), egress.RunnerFunc(egressRunner), plan)
 }
 
+// egressRefreshSetMembers refreshes the installed members of the
+// environment's existing sets (entry timeout 600): the rules-unknown path
+// does not run a plan through the executor, so without the refresh the
+// members would expire and a persistent unknown would degrade to
+// drop-everything after ten minutes. A set that no longer exists is not an
+// error; chains and jumps are not touched.
+func (m *Manager) egressRefreshSetMembers(env *store.Environment) (int, error) {
+	_, setNames := m.egressCurrentRules(env)
+	if len(setNames) == 0 {
+		return 0, nil
+	}
+	var cmds []egress.Command
+	for _, set := range setNames {
+		out, err := runCmd(nil, "", "ipset", "list", set)
+		if err != nil {
+			continue
+		}
+		cmds = append(cmds, egress.PlanRefreshMembers(set, egress.ParseSetMembers(out))...)
+	}
+	if len(cmds) == 0 {
+		return 0, nil
+	}
+	return egress.Apply(context.Background(), egress.RunnerFunc(egressRunner), cmds)
+}
+
+// egressRestoreLastGood reconciles the environment against the allowlist of
+// its last good deployment (the one that served before the failed one) and
+// resets the running-SHA memory to it: after a blue-green failure teardown
+// the serving slot runs the old version, and the loop must not re-apply the
+// failed deployment's rules. Used by the blue-green failure path and the
+// abort path.
+func (m *Manager) egressRestoreLastGood(env *store.Environment) {
+	dep, ok := m.st.DeploymentByID(env.CurrentDeploymentID)
+	if !ok || dep.SHA == "" {
+		return // nothing determinable: the loop keeps refreshing the members
+	}
+	egressSetRunningSHA(env.ID, dep.SHA)
+	if _, err := m.egressReconcileEnvCount(env, dep.SHA); err != nil {
+		log.Printf("egress %s/%s: restoring the rules of %s: %v", env.Project, env.Kind, shortSHA(dep.SHA), err)
+	}
+}
+
 // egressRunner adapts the pipeline runner (replaceable in tests) to the
 // egress executor.
 func egressRunner(ctx context.Context, bin string, args []string) (string, error) {
@@ -235,33 +326,40 @@ func egressRunner(ctx context.Context, bin string, args []string) (string, error
 
 // egressRules reads the allowlist the environment's rules must follow: the
 // aiploy.yaml of the incoming commit sha — or, with an empty sha, of the
-// current deployment's commit — read out of git without touching the working
-// tree (same pattern as the quota loop).
+// commit whose up last started (the running stack; the memory falls back to
+// the current deployment's commit after a restart) — read out of git without
+// touching the working tree (same pattern as the quota loop).
 //
-// The bool reports whether the manifest was determinable:
+// The state tells the caller what to do:
 //
-//   - read, no egress key (or an empty allowlist) → (nil, true): the caller
-//     removes the chains.
-//   - no current deployment / no SHA / git error / unparsable manifest /
-//     unparsable allowlist → (nil, false): the caller keeps the CURRENT
-//     rules untouched — a transient git failure or a corrupted manifest
-//     must not silently disable filtering. Logged loudly and audited as
-//     egress.rules_unknown (system token, <project>/<kind>, 503) once per
-//     reconcile.
-func (m *Manager) egressRules(env *store.Environment, sha string) ([]egress.Rule, bool) {
+//   - egressRulesKnown: the manifest was read; the rules carry the allowlist
+//     (possibly empty = "remove the chains").
+//   - egressRulesUnknown: not determinable (no current deployment, no SHA,
+//     git error, unparsable manifest or allowlist) — the caller keeps the
+//     CURRENT rules and refreshes their members; a transient git failure or
+//     a corrupted manifest must not silently disable filtering. Logged
+//     loudly every pass; audited as egress.rules_unknown (system token,
+//     <project>/<kind>, 503) at most once per ten minutes per environment.
+//   - egressRulesProtected: the allowlist contains an entry overlapping a
+//     protected range and the opt-in is off — the installed rules must not
+//     survive; the caller removes them. Audited as egress.rules_protected
+//     (403).
+func (m *Manager) egressRules(env *store.Environment, sha string) ([]egress.Rule, egressRulesState) {
 	resource := env.Project + "/" + env.Kind
-	unknown := func(why string, detail string) ([]egress.Rule, bool) {
-		log.Printf("egress %s: the rules are UNKNOWN (%s: %s) — the current rules stay in place", resource, why, detail)
-		m.st.Audit("system", "egress.rules_unknown", resource, http.StatusServiceUnavailable, why+": "+detail)
-		return nil, false
+	unknown := func(why, detail string) ([]egress.Rule, egressRulesState) {
+		return nil, m.egressAuditRulesUnknown(env, why, detail)
 	}
 	target := sha
 	if target == "" {
-		dep, ok := m.st.DeploymentByID(env.CurrentDeploymentID)
-		if !ok {
-			return unknown("no current deployment", env.CurrentDeploymentID)
+		if running, ok := egressRunningSHA(env.ID); ok {
+			target = running
+		} else {
+			dep, ok := m.st.DeploymentByID(env.CurrentDeploymentID)
+			if !ok {
+				return unknown("no current deployment", env.CurrentDeploymentID)
+			}
+			target = dep.SHA
 		}
-		target = dep.SHA
 	}
 	if target == "" || strings.HasPrefix(target, "-") {
 		return unknown("no commit", target)
@@ -276,13 +374,22 @@ func (m *Manager) egressRules(env *store.Environment, sha string) ([]egress.Rule
 		return unknown("aiploy.yaml is invalid", fmt.Sprintf("%s: %v", shortSHA(target), err))
 	}
 	if len(mf.Egress.Allow) == 0 {
-		return nil, true
+		return nil, egressRulesKnown
 	}
 	rules, err := egress.ParseRules(mf.Egress.Allow, m.cfg.EgressAllowPrivateEnabled())
 	if err != nil {
+		var typed *egress.TypedError
+		if errors.As(err, &typed) && typed.Code == "egress_rule_protected" {
+			// The opt-in is off and the manifest carries a protected entry:
+			// the rules must not survive via the unknown path — the caller
+			// removes them.
+			log.Printf("egress %s: the manifest carries a protected entry and the opt-in is off — the rules are removed (%s)", resource, typed.Msg)
+			m.st.Audit("system", "egress.rules_protected", resource, http.StatusForbidden, typed.Msg)
+			return nil, egressRulesProtected
+		}
 		return unknown("the allowlist is invalid", fmt.Sprintf("%s: %v", shortSHA(target), err))
 	}
-	return rules, true
+	return rules, egressRulesKnown
 }
 
 // egressSubnets discovers the subnets of every Docker network of the stack
@@ -509,4 +616,54 @@ func (m *Manager) egressAuditPrivateOnce(env *store.Environment, entries []strin
 		m.st.Audit("system", "egress.private_allowed", resource+"#"+entry, http.StatusOK, "")
 		log.Printf("egress %s: entry %s overlaps a protected range (egress_allow_private=true)", resource, entry)
 	}
+}
+
+// The running-SHA memory (LATER 4 of the fix pass): the commit whose up
+// last started per environment. The loop reconciles the RUNNING stack —
+// after a failed in-place deployment the new containers keep running while
+// the current deployment is still the last good one. In-memory: after a
+// restart the memory is empty and the last good deployment applies.
+var (
+	egressRunningSHAMu sync.Mutex
+	egressRunningSHAs  = map[string]string{} // environment id -> commit
+)
+
+func egressSetRunningSHA(envID, sha string) {
+	egressRunningSHAMu.Lock()
+	defer egressRunningSHAMu.Unlock()
+	egressRunningSHAs[envID] = sha
+}
+
+func egressRunningSHA(envID string) (string, bool) {
+	egressRunningSHAMu.Lock()
+	defer egressRunningSHAMu.Unlock()
+	sha, ok := egressRunningSHAs[envID]
+	return sha, ok
+}
+
+// The audit throttle of egress.rules_unknown (LATER 5): a persistent
+// unknown would otherwise write an audit row on every 60 s pass (1440 rows
+// a day per environment) — at most one row per ten minutes and environment,
+// the log line runs every pass.
+var (
+	egressUnknownAuditMu sync.Mutex
+	egressUnknownAuditAt = map[string]time.Time{} // environment id -> last audit
+)
+
+// egressAuditRulesUnknown logs loudly and writes the egress.rules_unknown
+// audit row, throttled to once per ten minutes per environment.
+func (m *Manager) egressAuditRulesUnknown(env *store.Environment, why, detail string) egressRulesState {
+	resource := env.Project + "/" + env.Kind
+	log.Printf("egress %s: the rules are UNKNOWN (%s: %s) — the current rules stay in place, their members are refreshed", resource, why, detail)
+	egressUnknownAuditMu.Lock()
+	last, seen := egressUnknownAuditAt[env.ID]
+	now := time.Now()
+	if !seen || now.Sub(last) >= 10*time.Minute {
+		egressUnknownAuditAt[env.ID] = now
+		egressUnknownAuditMu.Unlock()
+		m.st.Audit("system", "egress.rules_unknown", resource, http.StatusServiceUnavailable, why+": "+detail)
+		return egressRulesUnknown
+	}
+	egressUnknownAuditMu.Unlock()
+	return egressRulesUnknown
 }

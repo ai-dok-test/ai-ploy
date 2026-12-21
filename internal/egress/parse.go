@@ -75,12 +75,12 @@ type TypedError struct {
 func (e *TypedError) Error() string { return e.Msg }
 
 // protectedRanges are the networks an allowlist entry must not open: the
-// AIPLOY-ENV chain is evaluated before AIPLOY-FWD and before Docker's
-// isolation, and an ACCEPT there would make the LAN, the cloud metadata
-// endpoint and foreign stacks reachable again. install/firewall.sh carries
-// the same list in LAN_NETS — keep both in sync.
+// private LAN ranges, the CGNAT range (RFC 6598 — many LANs and carrier
+// networks use it) and the link-local metadata range. install/firewall.sh
+// carries the same list in LAN_NETS — keep both in sync.
 var protectedRanges = mustCIDRs([]string{
 	"10.0.0.0/8",
+	"100.64.0.0/10",
 	"172.16.0.0/12",
 	"192.168.0.0/16",
 	"169.254.0.0/16",
@@ -213,17 +213,29 @@ func parseRule(raw string, allowPrivate bool) (Rule, error) {
 		return Rule{}, invalidRule(raw, "looks like a URL — write a hostname (github.com) or a CIDR (10.20.0.0/16)")
 	}
 	if strings.Contains(hostPart, "/") {
-		parsed, ipnet, err := net.ParseCIDR(hostPart)
+		_, ipnet, err := net.ParseCIDR(hostPart)
 		if err != nil {
 			return Rule{}, invalidRule(raw, "not a valid CIDR (example: 10.20.0.0/16)")
 		}
-		if parsed.To4() == nil {
+		// Decide on the MASKED network: a v4-mapped CIDR with a prefix below
+		// 96 ("::ffff:0:0/80", /95, /0) masks to a pure IPv6 network — it
+		// would pass an address-based check, miss the protected check and
+		// later fail in the IPv4-only ipset. Rejected like every IPv6 entry.
+		if ipnet.IP.To4() == nil {
 			return Rule{}, ipv6Rule(raw)
 		}
-		if err := protectedCheck(raw, ipnet.String(), allowPrivate); err != nil {
+		// The masked network is IPv4 (a v4-mapped one): normalize to the
+		// equivalent IPv4 CIDR — a mapped /104 is an IPv4 /8. Go's String()
+		// would fold the mask ("10.0.0.0/104" → "10.0.0.0/32") and silently
+		// change the semantics.
+		cidr := ipnet.String()
+		if ones, _ := ipnet.Mask.Size(); ones > 32 {
+			cidr = ipnet.IP.To4().String() + "/" + strconv.Itoa(ones-96)
+		}
+		if err := protectedCheck(raw, cidr, allowPrivate); err != nil {
 			return Rule{}, err
 		}
-		return Rule{Raw: raw, Kind: KindCIDR, CIDR: ipnet.String(), Port: port}, nil
+		return Rule{Raw: raw, Kind: KindCIDR, CIDR: cidr, Port: port}, nil
 	}
 	if strings.Contains(hostPart, ":") {
 		// Not an IP, not a CIDR: an IPv6 fragment the parser could not split

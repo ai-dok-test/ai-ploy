@@ -19,7 +19,12 @@ DOCKER_NETS="172.16.0.0/12"
 # (measured on test-03: seven environment networks were on 192.168.x). The
 # interface match covers every bridge network regardless of its subnet.
 DOCKER_IFS="docker0 br-+"
-LAN_NETS="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16"
+# The private ranges containers must not reach: the private LAN ranges, the
+# CGNAT range (RFC 6598 — LANs and carrier networks behind it) and the
+# link-local metadata range. Keep in sync with protectedRanges in
+# internal/egress/parse.go (the egress allowlist rejects entries overlapping
+# exactly this list).
+LAN_NETS="10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16"
 DNS_ADDR="${AIPLOY_DNS_ADDR:-}"
 
 ipt() { iptables -w "$@"; }

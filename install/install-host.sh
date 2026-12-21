@@ -104,6 +104,17 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# aiploy_cfg_get KEY FILE — YAML-tolerant scalar read of the flat server
+# configuration: tolerates leading indentation and blank lines, strips
+# surrounding single/double quotes and a trailing " # comment" (aiployd's
+# yaml.v3 reads values the awk-based read used to misparse — e.g.
+# ca_mode: "offline" silently reverted to managed on a re-run).
+aiploy_cfg_get() {
+  sed -n "s/^[[:space:]]*$1:[[:space:]]*//p" "$2" 2>/dev/null | head -n 1 \
+    | sed -E "s/^\"([^\"]*)\"([[:space:]]+#.*)?$/\1/; s/^'([^']*)'([[:space:]]+#.*)?$/\1/; s/[[:space:]]+#.*$//"
+}
+die() { printf 'FEHLER: %s\n' "$*" >&2; exit 1; }
+
 # --- Argument validation (usage errors exit 2, before anything runs) ---
 if { [ -n "$CA_ROOT_CERT" ] || [ -n "$CA_INTER_CERT" ] || [ -n "$CA_INTER_KEY" ]; } \
    && { [ -z "$CA_ROOT_CERT" ] || [ -z "$CA_INTER_CERT" ] || [ -z "$CA_INTER_KEY" ]; }; then
@@ -151,19 +162,33 @@ if [ -n "$MTLS_ENROLL_CIDRS" ]; then
 fi
 # Resolve the effective mTLS mode once: --mtls wins; a fresh installation
 # (no database) defaults to required; an existing installation keeps its
-# configured value (absent key = previously unconfigured, stays unchanged).
+# configured value. A present-but-unusable value is an abort, never an
+# implicit fallback (aiployd would read it while the installer guessed).
 RESOLVED_MTLS_MODE="$MTLS_MODE"
 if [ -z "$RESOLVED_MTLS_MODE" ]; then
   if [ ! -f /var/lib/aiploy/aiploy.db ]; then
     RESOLVED_MTLS_MODE=required
   elif [ -f /etc/aiploy/config.yaml ]; then
-    cfg_mtls=$(awk -F': ' '/^mtls_mode:/{print $2; exit}' /etc/aiploy/config.yaml 2>/dev/null | tr -d '[:space:]')
-    case "$cfg_mtls" in off|optional|required) RESOLVED_MTLS_MODE="$cfg_mtls" ;; esac
+    cfg_mtls=$(aiploy_cfg_get mtls_mode /etc/aiploy/config.yaml)
+    if [ -n "$cfg_mtls" ]; then
+      case "$cfg_mtls" in
+        off|optional|required) RESOLVED_MTLS_MODE="$cfg_mtls" ;;
+        *) die "the existing /etc/aiploy/config.yaml has an unusable mtls_mode '$cfg_mtls' (line: $(grep -n '^[[:space:]]*mtls_mode:' /etc/aiploy/config.yaml | head -n 1)) — expected off, optional or required; fix the line or pass --mtls" ;;
+      esac
+    fi
   fi
 fi
 if [ "$RESOLVED_MTLS_MODE" = required ] && [ "$EXPOSURE" = public ] && [ -z "$MTLS_ENROLL_CIDRS" ]; then
-  echo "--mtls-enroll-cidrs is mandatory with --exposure public and mtls required (fresh installations default to required)" >&2
-  exit 2
+  # The enrollment CIDRs may be carried over from the existing configuration;
+  # only refuse when they are not.
+  preserved_cidrs=""
+  if [ -f /etc/aiploy/config.yaml ]; then
+    preserved_cidrs=$(aiploy_cfg_get mtls_enroll_cidrs /etc/aiploy/config.yaml)
+  fi
+  if [ -z "$preserved_cidrs" ]; then
+    echo "--mtls-enroll-cidrs is mandatory with --exposure public and mtls required (fresh installations default to required, and the existing configuration carries none)" >&2
+    exit 2
+  fi
 fi
 # --- Uninstall (before the domain requirement, since no domain is needed for this) ---
 if [ "$UNINSTALL" = 1 ]; then
@@ -233,14 +258,6 @@ fi
 
 log()  { printf '\n== %s\n' "$*"; }
 info() { printf '   %s\n' "$*"; }
-die()  { printf 'FEHLER: %s\n' "$*" >&2; exit 1; }
-
-# aiploy_cfg_get KEY FILE — scalar value of KEY in the flat `key: value`
-# server configuration (empty when the key is absent). Used for the
-# re-run carry-over (never drop operator keys the installer does not set).
-aiploy_cfg_get() {
-  sed -n "s/^$1:[[:space:]]*//p" "$2" 2>/dev/null | head -n 1
-}
 
 # Private per-run work directory (0700): no predictable root-owned paths in
 # /tmp that a local user could pre-create or swap between checksum check and
@@ -577,11 +594,19 @@ CA_SWITCHED=0
 CA_CHANGED=0
 # Previous CA mode (read-only): a managed->offline switch must warn (clients
 # have to fetch the new root), and a re-run without the trio on an offline
-# host must keep the offline mode.
+# host must keep the offline mode. A present-but-unusable value is an abort,
+# never an implicit fallback (aiployd's yaml.v3 would read what this parse
+# used to misread).
 PREV_CA_MODE=""
 if [ -f /etc/aiploy/config.yaml ]; then
-  PREV_CA_MODE=$(awk -F': ' '/^ca_mode:/{print $2; exit}' /etc/aiploy/config.yaml 2>/dev/null | tr -d '[:space:]')
-  if [ "$PREV_CA_MODE" != offline ]; then CA_SWITCHED=1; fi
+  PREV_CA_MODE=$(aiploy_cfg_get ca_mode /etc/aiploy/config.yaml)
+  if [ -n "$PREV_CA_MODE" ]; then
+    case "$PREV_CA_MODE" in
+      managed|offline) ;;
+      *) die "the existing /etc/aiploy/config.yaml has an unusable ca_mode '$PREV_CA_MODE' (line: $(grep -n '^[[:space:]]*ca_mode:' /etc/aiploy/config.yaml | head -n 1)) — expected managed or offline; fix the line first" ;;
+    esac
+  fi
+  if [ -n "$PREV_CA_MODE" ] && [ "$PREV_CA_MODE" != offline ]; then CA_SWITCHED=1; fi
 fi
 # (a) Effective CA mode/dir of the resulting configuration. With the trio the
 # host goes offline; without it an already-offline host STAYS offline —
@@ -593,16 +618,21 @@ CA_DIR_CFG="/var/lib/caddy/.local/share/caddy/pki/authorities/local"
 CA_OFFLINE_EFF=0
 if [ "$PREV_CA_MODE" = offline ] && [ -z "$CA_ROOT_CERT" ]; then
   PREV_CA_DIR=$(aiploy_cfg_get ca_dir /etc/aiploy/config.yaml)
-  if [ -z "$PREV_CA_DIR" ]; then PREV_CA_DIR="$PKI_DIR"; fi
+  if [ -z "$PREV_CA_DIR" ]; then
+    die "the existing configuration is ca_mode: offline but carries no ca_dir — set ca_dir or pass --ca-root-cert/--ca-intermediate-cert/--ca-intermediate-key; refusing to guess"
+  fi
   for pki_file in root.crt intermediate.crt intermediate.key; do
     if [ ! -f "$PREV_CA_DIR/$pki_file" ]; then
       die "the existing configuration is ca_mode: offline ($PREV_CA_DIR) but $pki_file is missing — pass --ca-root-cert/--ca-intermediate-cert/--ca-intermediate-key or restore the files; refusing to fall back to the managed CA"
     fi
   done
+  # The same read-only checks as for an installed trio: chain, key match,
+  # CA:TRUE, validity (abort on expiry, warning below 30 days).
+  aiploy_ca_preflight "$PREV_CA_DIR/root.crt" "$PREV_CA_DIR/intermediate.crt" "$PREV_CA_DIR/intermediate.key"
   CA_MODE_CFG="offline"
   CA_DIR_CFG="$PREV_CA_DIR"
   CA_OFFLINE_EFF=1
-  info "existing offline CA kept ($PREV_CA_DIR) — this run does not change the CA (no handover needed)"
+  info "existing offline CA kept and verified ($PREV_CA_DIR) — this run does not change the CA (no handover needed)"
 fi
 if [ -n "$CA_ROOT_CERT" ]; then
   log "Offline root CA preflight"
@@ -669,12 +699,15 @@ info "$(docker --version), $(docker compose version)"
 # fresh install), with this policy:
 #   - default-address-pools: the platform pins 172.16.0.0/12 (size 20) ONLY
 #     when the key is absent — an operator-defined pool list is kept, with a
-#     notice that the firewall matches bridge interfaces (docker0/br-+)
-#     regardless of the pool range (phase C3). Docker 29 otherwise moves to
-#     192.168.0.0/16 (/20) once the 172.17-172.31 pools are exhausted
-#     (measured on test-03; docs/plan/phaseC.md §2.4).
-#   - live-restore: true is always enforced (operator values for it are not
-#     kept — containers must survive daemon upgrades).
+#     notice that pools outside 172.16.0.0/12 are not covered by the
+#     firewall's destination drops (the interface match on docker0/br-+ still
+#     protects host and LAN, and 100.64.0.0/10 is part of the protected
+#     ranges). Docker 29 otherwise moves to 192.168.0.0/16 (/20) once the
+#     172.17-172.31 pools are exhausted (measured on test-03; docs/plan/
+#     phaseC.md §2.4).
+#   - live-restore: true and ipv6: false are always enforced (spec 06 lists
+#     IPv6 off as a measure: the egress chains and the firewall rules are
+#     IPv4-only). An operator's ipv6: true is overridden with a notice.
 #   - log-driver/log-opts: platform values are defaults; an operator's
 #     existing values win, log-opts are merged key by key (never dropped or
 #     replaced wholesale).
@@ -684,9 +717,10 @@ info "$(docker --version), $(docker compose version)"
 # live-restore was already active).
 log "Docker daemon configuration"
 DAEMON_JSON=/etc/docker/daemon.json
-DAEMON_BASE='{"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"},"ipv6":false}'
+DAEMON_BASE='{"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"}}'
+DAEMON_ENFORCED='{"live-restore":true,"ipv6":false}'
 DAEMON_POOLS='{"default-address-pools":[{"base":"172.16.0.0/12","size":20}]}'
-if plan "docker daemon.json (default address pools, live-restore)"; then
+if plan "docker daemon.json (default address pools, live-restore, ipv6 off)"; then
   mkdir -p /etc/docker
   DAEMON_TMP=$(mktemp "${TMPDIR:-/tmp}/aiploy-daemon.XXXXXX")
   DAEMON_NEW=$(mktemp "${TMPDIR:-/tmp}/aiploy-daemon.XXXXXX")
@@ -694,24 +728,30 @@ if plan "docker daemon.json (default address pools, live-restore)"; then
     jq -e . "$DAEMON_JSON" >/dev/null 2>&1 \
       || die "/etc/docker/daemon.json is not valid JSON — fix or remove it first (the installer does not overwrite it)"
     # Platform defaults as base, operator values win per key (log-opts merge
-    # key by key), live-restore always re-enforced, pools only when absent.
-    jq --argjson pools "$DAEMON_POOLS" \
-      '({"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"},"ipv6":false} * .)
-       * {"live-restore":true}
+    # key by key), live-restore/ipv6 always re-enforced, pools only when absent.
+    if jq -e '.ipv6 == true' "$DAEMON_JSON" >/dev/null 2>&1; then
+      echo "NOTICE: ipv6 in /etc/docker/daemon.json was overridden to false —"
+      echo "        the egress chains and the firewall rules are IPv4-only (spec 06 lists IPv6 off as a measure)."
+    fi
+    jq --argjson enforced "$DAEMON_ENFORCED" --argjson pools "$DAEMON_POOLS" \
+      '({"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"}} * .)
+       * $enforced
        | . * (if .["default-address-pools"] == null then $pools else {} end)' \
       "$DAEMON_JSON" > "$DAEMON_NEW" \
       || die "could not merge the Docker daemon configuration into $DAEMON_JSON"
     if jq -e 'has("default-address-pools")' "$DAEMON_JSON" >/dev/null 2>&1; then
       echo "NOTICE: keeping the operator-defined default-address-pools in /etc/docker/daemon.json —"
-      echo "        the aiploy firewall matches bridge interfaces (docker0/br-+) regardless of the pool range."
+      echo "        pools outside 172.16.0.0/12 are not covered by the firewall's destination drops"
+      echo "        (the interface match on docker0/br-+ still protects host and LAN, and 100.64.0.0/10 is part of the protected ranges)."
     fi
   else
-    printf '%s' "$DAEMON_BASE" | jq --argjson pools "$DAEMON_POOLS" '. * $pools' > "$DAEMON_NEW" \
+    printf '%s' "$DAEMON_BASE" | jq --argjson enforced "$DAEMON_ENFORCED" --argjson pools "$DAEMON_POOLS" \
+      '. * $enforced * $pools' > "$DAEMON_NEW" \
       || die "could not build the Docker daemon configuration"
   fi
   if [ ! -f "$DAEMON_JSON" ] || ! jq -sS -e '.[0] == .[1]' "$DAEMON_JSON" "$DAEMON_NEW" >/dev/null 2>&1; then
     install -m 0644 "$DAEMON_NEW" "$DAEMON_JSON"
-    echo "NOTICE: /etc/docker/daemon.json changed (live-restore enforced; default-address-pools pinned to 172.16.0.0/12/20 unless the operator defined own pools; log-opts merged key by key)."
+    echo "NOTICE: /etc/docker/daemon.json changed (live-restore on, ipv6 off; default-address-pools pinned to 172.16.0.0/12/20 unless the operator defined own pools; log-opts merged key by key)."
     echo "        Run 'systemctl restart docker' for the pools to take effect — containers restart unless live-restore was already active."
   else
     info "daemon.json already up to date"

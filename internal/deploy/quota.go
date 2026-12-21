@@ -10,7 +10,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -53,11 +52,13 @@ import (
 //     exceedance per volume writes last_error_code
 //     volume_quota_exceeded (column-scoped), an audit row
 //     volume.quota_exceeded and a webhook through the monitor webhook;
-//     volume_quota_action: stop additionally stops the stack (base and both
-//     slots). Further exceedances do not repeat the alarm. When every
-//     previously over-quota volume is back below its quota (or gone), the
-//     error is cleared and audited as volume.quota_ok — a stopped stack is
-//     never restarted automatically.
+//     volume_quota_action: stop additionally stops the containers of the
+//     project by compose label (base and both slots — without loading the
+//     compose model, so stacks with required variables stop as well).
+//     Further exceedances do not repeat the alarm. When every previously
+//     over-quota volume is back below its quota (or gone), the error is
+//     cleared and audited as volume.quota_ok — a stopped stack is never
+//     restarted automatically.
 //
 // Known limitation (documented in the runbook): the quota is
 // measurement-based, not a filesystem cap. A volume can exceed its quota by
@@ -253,6 +254,19 @@ func (m *Manager) measureEnvVolumes(ctx context.Context, proj *store.Project, en
 	return out, nil
 }
 
+// resolvedQuota is the effective quota of one volume key after the clamp,
+// with the clamp decision for the message.
+type resolvedQuota struct {
+	// bytes is the effective quota (0 = unlimited).
+	bytes int64
+	// clamped reports whether the manifest asked for more than the
+	// platform default allows.
+	clamped bool
+	// manifest is the quota the manifest asked for (meaningful when
+	// clamped).
+	manifest int64
+}
+
 // envVolumeQuotas resolves the quota of every volume key: the entry of the
 // manifest (per-volume) or the platform default.
 //
@@ -262,18 +276,19 @@ func (m *Manager) measureEnvVolumes(ctx context.Context, proj *store.Project, en
 // manifest quota may only lower the platform default; an explicit "0"
 // (unlimited) in the manifest is therefore also clamped to the default.
 // With the default unlimited (0) the manifest applies as written.
-func (m *Manager) envVolumeQuotas(manifestQuotas map[string]int64, defaultQuota int64, keys []string) map[string]int64 {
-	out := make(map[string]int64, len(keys))
+func (m *Manager) envVolumeQuotas(manifestQuotas map[string]int64, defaultQuota int64, keys []string) map[string]resolvedQuota {
+	out := make(map[string]resolvedQuota, len(keys))
 	for _, key := range keys {
 		n, ok := manifestQuotas[key]
 		if !ok {
-			out[key] = defaultQuota
+			out[key] = resolvedQuota{bytes: defaultQuota}
 			continue
 		}
 		if defaultQuota > 0 && (n <= 0 || n > defaultQuota) {
-			n = defaultQuota
+			out[key] = resolvedQuota{bytes: defaultQuota, clamped: true, manifest: n}
+			continue
 		}
-		out[key] = n
+		out[key] = resolvedQuota{bytes: n}
 	}
 	return out
 }
@@ -323,9 +338,9 @@ func (m *Manager) checkVolumeQuotas(ctx context.Context, proj *store.Project, en
 		if !u.measured {
 			continue
 		}
-		quota := quotas[u.key]
-		if quota > 0 && u.bytes > quota {
-			over = append(over, quotaMessage(u.key, u.bytes, quota))
+		q := quotas[u.key]
+		if q.bytes > 0 && u.bytes > q.bytes {
+			over = append(over, quotaMessage(u.key, u.bytes, q))
 		}
 	}
 	if len(over) == 0 {
@@ -344,9 +359,14 @@ func volumeKeys(usage []volumeUsage) []string {
 }
 
 // quotaMessage is the message of one over-quota volume: it names the
-// volume, the usage and the quota.
-func quotaMessage(key string, bytes, quota int64) string {
-	return fmt.Sprintf("volume %q is over its quota: %d bytes used, quota %d bytes", key, bytes, quota)
+// volume, the usage and the quota — and, when the manifest quota was
+// clamped to the platform default, the limit that reduced it.
+func quotaMessage(key string, used int64, q resolvedQuota) string {
+	msg := fmt.Sprintf("volume %q is over its quota: %d bytes used, quota %d bytes", key, used, q.bytes)
+	if q.clamped {
+		msg += fmt.Sprintf(" (the manifest quota of %d bytes is limited by the platform default volume_default_quota)", q.manifest)
+	}
+	return msg
 }
 
 // QuotaOnce measures every live environment with volumes and raises or
@@ -424,12 +444,12 @@ func (m *Manager) quotaPassEnvironment(proj *store.Project, e *store.Environment
 			// Unmeasurable volume: the previous state stays untouched.
 			continue
 		}
-		exceeded := quotas[u.key] > 0 && u.bytes > quotas[u.key]
+		exceeded := quotas[u.key].bytes > 0 && u.bytes > quotas[u.key].bytes
 		if err := m.st.UpsertVolumeQuota(store.VolumeQuota{
 			EnvironmentID: e.ID,
 			VolumeKey:     u.key,
 			DockerName:    u.dockerName,
-			QuotaBytes:    quotas[u.key],
+			QuotaBytes:    quotas[u.key].bytes,
 			LastBytes:     u.bytes,
 			LastCheckedAt: stamp,
 		}, exceeded); err != nil {
@@ -450,8 +470,7 @@ func (m *Manager) quotaPassEnvironment(proj *store.Project, e *store.Environment
 		msgs := make([]string, 0, len(keys))
 		for _, key := range keys {
 			msgs = append(msgs, quotaMessage(key, overNow[key].bytes, quotas[key]))
-		}
-		// The alarm is raised only on the first exceedance of a volume;
+		} // The alarm is raised only on the first exceedance of a volume;
 		// further passes with the same state do not spam.
 		var newly []string
 		for _, key := range keys {
@@ -464,7 +483,7 @@ func (m *Manager) quotaPassEnvironment(proj *store.Project, e *store.Environment
 			for _, key := range newly {
 				u := overNow[key]
 				m.st.Audit("system", "volume.quota_exceeded",
-					fmt.Sprintf("%s#%s used=%d quota=%d", resource, key, u.bytes, quotas[key]),
+					fmt.Sprintf("%s#%s used=%d quota=%d", resource, key, u.bytes, quotas[key].bytes),
 					http.StatusInsufficientStorage, "")
 			}
 			if _, err := m.st.SetEnvironmentLastError(e.ID, volumeQuotaErrorCode, strings.Join(msgs, "; ")); err != nil {
@@ -472,7 +491,7 @@ func (m *Manager) quotaPassEnvironment(proj *store.Project, e *store.Environment
 			}
 			m.quotaNotify(e, strings.Join(msgs, "; "), newly)
 			if m.cfg.VolumeQuotaAction == config.VolumeQuotaActionStop {
-				m.stopEnvStacks(proj, e)
+				m.stopEnvStacks(e)
 			}
 			log.Printf("volume quotas: %s is over its quota (%s)", resource, strings.Join(newly, ", "))
 		}
@@ -561,35 +580,39 @@ func (m *Manager) manifestQuotasAtCurrentDeployment(e *store.Environment) map[st
 }
 
 // stopEnvStacks stops the stack of an environment (volume_quota_action:
-// stop): the base project and both slots, best effort. A stopped stack is
-// not restarted automatically — the next successful deployment starts it
-// again.
+// stop): the containers of the base project and both slots, best effort.
 //
-// The argument list is the one DestroyEnvironment uses: compose v2 loads
-// the project from the working directory, a bare `compose -p <project>
-// stop` without --project-directory and -f aborts with "no configuration
-// file provided" (aiployd's working directory is not a compose project).
-// The generated overrides are attached when they exist (the slot projects
-// are only defined by their slot override).
-func (m *Manager) stopEnvStacks(proj *store.Project, e *store.Environment) {
-	repoDir := m.checkoutDir(e.Project, e.Kind, e.Branch)
-	targets := []struct{ project, overridePath string }{
-		{baseProjectName(e.Project, e.Kind, e.Branch), baseOverridePath(m.cfg, e.Project, e.Kind, e.Branch)},
-		{slotProjectName(e.Project, e.Kind, e.Branch, slotA), slotOverridePath(m.cfg, e.Project, e.Kind, e.Branch, slotA)},
-		{slotProjectName(e.Project, e.Kind, e.Branch, slotB), slotOverridePath(m.cfg, e.Project, e.Kind, e.Branch, slotB)},
-	}
-	for _, t := range targets {
-		args := []string{"compose", "-p", t.project, "--project-directory", repoDir, "-f", filepath.Join(repoDir, proj.ComposePath)}
-		if _, err := os.Stat(t.overridePath); err == nil {
-			args = append(args, "-f", t.overridePath)
-		}
-		args = append(args, "stop")
-		out, err := runCmd(nil, "", "docker", args...)
+// The containers are looked up by compose project label, not through the
+// compose model: `docker compose -p <project> stop` loads and interpolates
+// the compose file, and a stack that requires a variable (`${VAR:?err}`)
+// fails to load without the env file of the environment — the stop would
+// then only be logged and never happen. The label lookup needs no model
+// (and no compose file at all). A project without containers is skipped;
+// a failing `docker ps` is logged, never fatal. A stopped stack is not
+// restarted automatically — the next successful deployment starts it
+// again.
+func (m *Manager) stopEnvStacks(e *store.Environment) {
+	for _, p := range envVolumeProjects(e.Project, e.Kind, e.Branch) {
+		out, err := runCmd(nil, "", "docker", "ps", "-q", "--filter", "label=com.docker.compose.project="+p)
 		if err != nil {
-			log.Printf("volume quotas: stopping %s failed: %v %s", t.project, err, tailLines(out, 10))
+			log.Printf("volume quotas: listing the containers of %s failed, the stack is not stopped: %v %s", p, err, tailLines(out, 10))
 			continue
 		}
-		log.Printf("volume quotas: stopped the stack %s (volume_quota_action: stop)", t.project)
+		var ids []string
+		for _, line := range strings.Split(out, "\n") {
+			if line = strings.TrimSpace(line); line != "" {
+				ids = append(ids, line)
+			}
+		}
+		if len(ids) == 0 {
+			continue // nothing runs for this project
+		}
+		out, err = runCmd(nil, "", "docker", append([]string{"stop"}, ids...)...)
+		if err != nil {
+			log.Printf("volume quotas: stopping %s failed: %v %s", p, err, tailLines(out, 10))
+			continue
+		}
+		log.Printf("volume quotas: stopped %d container(s) of %s (volume_quota_action: stop)", len(ids), p)
 	}
 }
 

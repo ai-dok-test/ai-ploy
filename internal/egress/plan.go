@@ -3,6 +3,7 @@ package egress
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"regexp"
 	"sort"
 	"strconv"
@@ -320,6 +321,56 @@ var subnetRE = regexp.MustCompile(`(?:\d{1,3}\.){3}\d{1,3}/\d{1,2}`)
 // splitting on whitespace.
 func ParseSubnets(output string) []string {
 	return subnetRE.FindAllString(output, -1)
+}
+
+// MergeRules merges two rule lists by entry identity (network or hostname
+// plus port): the union, the first list wins on duplicates. It is the
+// planning input of the pre-health reconcile: the union of the incoming and
+// the current allowlist is never narrower than the rules the serving slot
+// currently runs under.
+func MergeRules(a, b []Rule) []Rule {
+	seen := map[string]bool{}
+	var out []Rule
+	for _, list := range [][]Rule{a, b} {
+		for _, r := range list {
+			id := r.CIDR
+			if r.Kind == KindHost {
+				id = r.Host
+			}
+			key := fmt.Sprintf("%d|%d|%s", r.Kind, r.Port, id)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// ParseSetMembers parses `ipset list <set>` output: the members are the
+// non-empty lines after the "Members:" header.
+func ParseSetMembers(output string) []string {
+	var out []string
+	inMembers := false
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "Members:" {
+			inMembers = true
+			continue
+		}
+		if inMembers && line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// PlanRefreshMembers plans the (re-)add of every installed member with the
+// entry timeout — the refresh of an environment whose allowlist cannot be
+// determined (the members must not expire while the rules stay in place).
+func PlanRefreshMembers(set string, members []string) []Command {
+	return addEntries(set, members)
 }
 
 // createSet plans the create of one hash:net set with the entry timeout.

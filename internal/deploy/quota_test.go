@@ -32,6 +32,22 @@ type fakeVolume struct {
 	duFails      bool   // du fails (unmeasurable)
 }
 
+// quotaStopState is the fixture state of the label-based stop: the
+// container ids per compose project that the fake `docker ps -q` answers
+// with, and an error to make docker ps fail. The pipelineFixture struct
+// lives in pipeline_test.go (outside this file's write scope), so the stop
+// state is package-level; the tests of the package run sequentially.
+var (
+	quotaStopContainers = map[string][]string{}
+	quotaStopPsErr      error
+)
+
+// resetQuotaStopState clears the stop state of the fake docker.
+func resetQuotaStopState() {
+	quotaStopContainers = map[string][]string{}
+	quotaStopPsErr = nil
+}
+
 // installQuotaHook teaches the fake runner the quota commands. Everything
 // else falls through to the default answers of the pipeline fake.
 func (f *pipelineFixture) installQuotaHook(manifestAtSHA string, vols []fakeVolume) {
@@ -45,6 +61,17 @@ func (f *pipelineFixture) installQuotaHook(manifestAtSHA string, vols []fakeVolu
 				return manifestAtSHA, nil, true
 			}
 		case "docker":
+			if len(c.args) >= 2 && c.args[0] == "ps" && c.args[1] == "-q" {
+				proj := labelArgValue(c.args, "label=com.docker.compose.project=")
+				if quotaStopPsErr != nil {
+					return "", quotaStopPsErr, true
+				}
+				var b strings.Builder
+				for _, id := range quotaStopContainers[proj] {
+					b.WriteString(id + "\n")
+				}
+				return b.String(), nil, true
+			}
 			if len(c.args) >= 2 && c.args[0] == "volume" {
 				switch c.args[1] {
 				case "ls":
@@ -95,43 +122,28 @@ func labelArgValue(args []string, prefix string) string {
 	return ""
 }
 
-// stopCalls returns the recorded "docker compose … stop" commands (the
-// full argument list, without the leading program name).
+// stopCalls returns the recorded "docker stop <ids…>" commands (the full
+// argument list, without the leading program name).
 func (f *pipelineFixture) stopCalls() [][]string {
 	var calls [][]string
 	for _, c := range f.runner.snapshot() {
-		if c.name != "docker" || len(c.args) == 0 || c.args[len(c.args)-1] != "stop" {
-			continue
-		}
-		if c.args[0] == "compose" {
+		if c.name == "docker" && len(c.args) >= 2 && c.args[0] == "stop" {
 			calls = append(calls, c.args)
 		}
 	}
 	return calls
 }
 
-// stopCallFor returns the stop command of one compose project.
-func (f *pipelineFixture) stopCallFor(project string) []string {
-	f.t.Helper()
-	for _, args := range f.stopCalls() {
-		for i, a := range args {
-			if a == "-p" && i+1 < len(args) && args[i+1] == project {
-				return args
-			}
+// psCalls returns the recorded "docker ps -q --filter label=…" lookups
+// with their compose project.
+func (f *pipelineFixture) psCalls() []string {
+	var projects []string
+	for _, c := range f.runner.snapshot() {
+		if c.name == "docker" && len(c.args) >= 2 && c.args[0] == "ps" && c.args[1] == "-q" {
+			projects = append(projects, labelArgValue(c.args, "label=com.docker.compose.project="))
 		}
 	}
-	f.t.Fatalf("no stop command for %s was recorded: %v", project, f.stopCalls())
-	return nil
-}
-
-// writeGeneratedOverride writes one of the generated override files (the
-// quota stop attaches them when they exist, like the destroy path).
-func (f *pipelineFixture) writeGeneratedOverride(name, content string) {
-	f.t.Helper()
-	path := filepath.Join(envWorkDir(f.cfg, "shop", "dev", ""), name)
-	if err := os.WriteFile(path, []byte(content), 0o640); err != nil {
-		f.t.Fatalf("write override %s: %v", name, err)
-	}
+	return projects
 }
 
 // seedWithCurrentDeployment seeds a ready environment whose current
@@ -338,13 +350,14 @@ func TestQuotaManifestClampedByPlatformDefault(t *testing.T) {
 		manifest     int64
 		defaultQuota int64
 		want         int64
+		wantClamped  bool
 	}{
-		{"manifest above the default is clamped", 100 << 30, 10 << 30, 10 << 30},
-		{"manifest below the default applies", 1 << 30, 10 << 30, 1 << 30},
-		{"manifest equal to the default applies", 10 << 30, 10 << 30, 10 << 30},
-		{"manifest unlimited is clamped to the default", 0, 10 << 30, 10 << 30},
-		{"manifest applies when the default is unlimited", 1 << 30, 0, 1 << 30},
-		{"no manifest entry takes the default", -1, 10 << 30, 10 << 30},
+		{"manifest above the default is clamped", 100 << 30, 10 << 30, 10 << 30, true},
+		{"manifest below the default applies", 1 << 30, 10 << 30, 1 << 30, false},
+		{"manifest equal to the default applies", 10 << 30, 10 << 30, 10 << 30, false},
+		{"manifest unlimited is clamped to the default", 0, 10 << 30, 10 << 30, true},
+		{"manifest applies when the default is unlimited", 1 << 30, 0, 1 << 30, false},
+		{"no manifest entry takes the default", -1, 10 << 30, 10 << 30, false},
 	}
 	for _, c := range cases {
 		manifest := map[string]int64{}
@@ -353,9 +366,31 @@ func TestQuotaManifestClampedByPlatformDefault(t *testing.T) {
 			manifest["db"] = c.manifest
 		} // c.manifest < 0 simulates a missing entry
 		got := f.mgr.envVolumeQuotas(manifest, c.defaultQuota, keys)
-		if got["db"] != c.want {
-			t.Errorf("%s: quota = %d, want %d", c.name, got["db"], c.want)
+		if got["db"].bytes != c.want {
+			t.Errorf("%s: quota = %d, want %d", c.name, got["db"].bytes, c.want)
 		}
+		if got["db"].clamped != c.wantClamped {
+			t.Errorf("%s: clamped = %v, want %v", c.name, got["db"].clamped, c.wantClamped)
+		}
+		if c.wantClamped && got["db"].manifest != c.manifest {
+			t.Errorf("%s: manifest quota = %d, want %d (the clamp must name it)", c.name, got["db"].manifest, c.manifest)
+		}
+	}
+}
+
+// The clamp is visible in the message: a clamped quota names the manifest
+// quota and the platform default that limits it.
+func TestQuotaClampMessage(t *testing.T) {
+	clamped := quotaMessage("db", 20<<30, resolvedQuota{bytes: 10 << 30, clamped: true, manifest: 100 << 30})
+	if !strings.Contains(clamped, `"db"`) || !strings.Contains(clamped, "2147483648") || !strings.Contains(clamped, "10737418240") {
+		t.Errorf("clamped message misses volume/usage/quota: %q", clamped)
+	}
+	if want := "(the manifest quota of 107374182400 bytes is limited by the platform default volume_default_quota)"; !strings.Contains(clamped, want) {
+		t.Errorf("clamped message misses the clamp note %q: %q", want, clamped)
+	}
+	plain := quotaMessage("db", 100, resolvedQuota{bytes: 10})
+	if strings.Contains(plain, "limited by") {
+		t.Errorf("an unclamped quota must not carry the clamp note: %q", plain)
 	}
 }
 
@@ -378,13 +413,14 @@ func TestQuotaGateClampsManifestAboveDefault(t *testing.T) {
 	if d.State != stateFailed || d.ErrorCode != "volume_quota_exceeded" {
 		t.Fatalf("state = %q code = %q, want failed/volume_quota_exceeded", d.State, d.ErrorCode)
 	}
-	// The message must carry the platform default (10G = 10737418240), not
-	// the manifest size (100G).
+	// The message carries the effective (clamped) quota and names the
+	// clamp: the platform default (10G = 10737418240) limited the manifest
+	// quota (100G = 107374182400).
 	if !strings.Contains(d.ErrorMessage, "21474836480") || !strings.Contains(d.ErrorMessage, "10737418240") {
 		t.Errorf("error message does not name usage and the clamped quota: %q", d.ErrorMessage)
 	}
-	if strings.Contains(d.ErrorMessage, "107374182400") {
-		t.Errorf("the gate enforced the manifest quota instead of the platform default: %q", d.ErrorMessage)
+	if want := "(the manifest quota of 107374182400 bytes is limited by the platform default volume_default_quota)"; !strings.Contains(d.ErrorMessage, want) {
+		t.Errorf("error message does not name the clamp: %q", d.ErrorMessage)
 	}
 }
 
@@ -559,99 +595,161 @@ func TestQuotaLoopMarksAuditsWebhooksAndRecovers(t *testing.T) {
 	}
 }
 
-// volume_quota_action: stop additionally stops the stack (base and both
-// slots) with the same argument list the destroy path uses:
-// --project-directory plus the compose file (and the generated override
-// when it exists) — a bare `compose -p <project> stop` would abort with
-// "no configuration file provided". The default block does not stop.
+// volume_quota_action: stop stops the containers of the project by compose
+// label — `docker ps -q --filter label=com.docker.compose.project=<p>` for
+// the base project and both slots, then one `docker stop` with exactly the
+// found ids. No compose model is loaded (a stack with `${VAR:?}` would not
+// load without the env file); a project without containers gets no stop
+// command. The default block action stops nothing.
 func TestQuotaLoopStopAction(t *testing.T) {
 	f := setupPipeline(t)
-	env := f.seedWithCurrentDeployment("shop", "dev")
+	f.seedWithCurrentDeployment("shop", "dev")
 	f.mgr.cfg.VolumeDefaultQuota = "1G"
 	f.installQuotaHook("", []fakeVolume{overQuotaVolume()})
+	t.Cleanup(resetQuotaStopState)
+	quotaStopContainers = map[string][]string{
+		"aiploy-shop-dev":   {"c0ntainer1"},
+		"aiploy-shop-dev-a": {"c0ntainer2", "c0ntainer3"},
+		"aiploy-shop-dev-b": nil, // nothing runs in slot b
+	}
 
-	// The generated overrides: the base and slot-a overrides exist, the
-	// slot-b override does not (an environment that runs in place has no
-	// slot overrides at all — the conditional attachment is part of the
-	// behavior).
-	f.writeGeneratedOverride("override.generated.yaml", "services: {}\n")
-	f.writeGeneratedOverride("override.a.generated.yaml", "services: {}\n")
-
-	// Default action "block": nothing is stopped.
+	// Default action "block": nothing is looked up, nothing is stopped.
 	if _, err := f.mgr.QuotaOnce(); err != nil {
 		t.Fatalf("quota once: %v", err)
 	}
 	if calls := f.stopCalls(); len(calls) != 0 {
-		t.Fatalf("block mode stopped stacks: %v", calls)
+		t.Fatalf("block mode stopped containers: %v", calls)
+	}
+	if ps := f.psCalls(); len(ps) != 0 {
+		t.Fatalf("block mode listed containers: %v", ps)
 	}
 
-	// Action "stop": the base stack and both slots are stopped.
+	// Action "stop": the containers of all three projects are looked up by
+	// label and stopped.
 	f.mgr.cfg.VolumeQuotaAction = config.VolumeQuotaActionStop
 	// Reset the alarm state so that the pass takes the alarm path again.
-	if err := f.st.ClearVolumeQuotaExceeded(env.ID, "db"); err != nil {
+	if err := f.st.ClearVolumeQuotaExceeded(f.environment("shop", "dev").ID, "db"); err != nil {
 		t.Fatalf("reset alarm: %v", err)
 	}
 	if _, err := f.mgr.QuotaOnce(); err != nil {
 		t.Fatalf("quota once with stop: %v", err)
 	}
-	want := []string{"aiploy-shop-dev", "aiploy-shop-dev-a", "aiploy-shop-dev-b"}
+
+	wantPS := []string{"aiploy-shop-dev", "aiploy-shop-dev-a", "aiploy-shop-dev-b"}
+	ps := f.psCalls()
+	if len(ps) != len(wantPS) {
+		t.Fatalf("container lookups = %v, want the projects %v", ps, wantPS)
+	}
+	for _, p := range wantPS {
+		found := false
+		for _, x := range ps {
+			if x == p {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("the containers of %s were not looked up: %v", p, ps)
+		}
+	}
+
+	// Exactly one stop per project that has containers, with exactly the
+	// found ids; slot b has none and gets no stop.
 	calls := f.stopCalls()
-	if len(calls) != len(want) {
-		t.Fatalf("stop commands = %v, want the projects %v", calls, want)
+	if len(calls) != 2 {
+		t.Fatalf("stop commands = %v, want 2 (base and slot a only)", calls)
 	}
-	repoDir := f.mgr.checkoutDir("shop", "dev", "")
-	compose := filepath.Join(repoDir, "compose.yaml")
-	for _, p := range want {
-		args := f.stopCallFor(p)
-		// compose -p <project> --project-directory <repoDir> -f <compose> [-f <override>] stop
-		if len(args) < 8 || args[0] != "compose" || args[1] != "-p" || args[2] != p ||
-			args[3] != "--project-directory" || args[4] != repoDir ||
-			args[5] != "-f" || args[6] != compose || args[len(args)-1] != "stop" {
-			t.Errorf("stop command of %s = %v, want compose -p %s --project-directory %s -f %s … stop", p, args, p, repoDir, compose)
-		}
-		switch p {
-		case "aiploy-shop-dev":
-			// The base override is attached when it exists.
-			if !hasArgAt(args, "-f", filepath.Join(envWorkDir(f.cfg, "shop", "dev", ""), "override.generated.yaml")) {
-				t.Errorf("the stop of the base stack misses the generated override: %v", args)
-			}
-		case "aiploy-shop-dev-a":
-			if !hasArgAt(args, "-f", filepath.Join(envWorkDir(f.cfg, "shop", "dev", ""), "override.a.generated.yaml")) {
-				t.Errorf("the stop of slot a misses its slot override: %v", args)
-			}
-		case "aiploy-shop-dev-b":
-			// No slot override exists for b: exactly one -f (the compose file).
-			if n := countArgs(args, "-f"); n != 1 {
-				t.Errorf("the stop of slot b carries %d -f arguments, want 1: %v", n, args)
+	wantStops := map[string][]string{
+		"aiploy-shop-dev":   {"c0ntainer1"},
+		"aiploy-shop-dev-a": {"c0ntainer2", "c0ntainer3"},
+	}
+	for _, args := range calls {
+		ids := args[1:]
+		matched := ""
+		for p, want := range wantStops {
+			if len(ids) == len(want) {
+				same := true
+				for i := range want {
+					if ids[i] != want[i] {
+						same = false
+					}
+				}
+				if same {
+					matched = p
+				}
 			}
 		}
+		if matched == "" {
+			t.Errorf("unexpected stop command: %v", args)
+		} else {
+			delete(wantStops, matched)
+		}
 	}
-	// The overrides of the environment exist after the sweep: nothing was
-	// deleted (the stop must not touch the checkout or the overrides).
-	if _, err := os.Stat(filepath.Join(repoDir, "compose.yaml")); err != nil {
-		t.Errorf("compose.yaml vanished: %v", err)
+	for p := range wantStops {
+		t.Errorf("the containers of %s were not stopped: %v", p, calls)
+	}
+	// No compose model is loaded for the stop: no "compose" command with a
+	// stop argument at all.
+	for _, c := range f.runner.snapshot() {
+		if c.name == "docker" && len(c.args) > 0 && c.args[0] == "compose" {
+			for _, a := range c.args {
+				if a == "stop" {
+					t.Errorf("the stop loaded the compose model: %v", c.args)
+				}
+			}
+		}
 	}
 }
 
-// hasArgAt reports whether the value follows directly after the flag.
-func hasArgAt(args []string, flag, value string) bool {
-	for i, a := range args {
-		if a == flag && i+1 < len(args) && args[i+1] == value {
-			return true
-		}
+// A project without running containers gets no stop command (but is still
+// looked up).
+func TestQuotaStopActionWithoutContainers(t *testing.T) {
+	f := setupPipeline(t)
+	f.seedWithCurrentDeployment("shop", "dev")
+	f.mgr.cfg.VolumeDefaultQuota = "1G"
+	f.installQuotaHook("", []fakeVolume{overQuotaVolume()})
+	t.Cleanup(resetQuotaStopState)
+	quotaStopContainers = nil // nothing runs anywhere
+	f.mgr.cfg.VolumeQuotaAction = config.VolumeQuotaActionStop
+
+	n, err := f.mgr.QuotaOnce()
+	if err != nil || n != 1 {
+		t.Fatalf("quota once: n=%d err=%v", n, err)
 	}
-	return false
+	if ps := f.psCalls(); len(ps) != 3 {
+		t.Errorf("container lookups = %v, want the three projects", ps)
+	}
+	if calls := f.stopCalls(); len(calls) != 0 {
+		t.Errorf("stop commands without containers: %v", calls)
+	}
+	if e := f.environment("shop", "dev"); e.LastErrorCode != "volume_quota_exceeded" {
+		t.Errorf("last error code = %q, want volume_quota_exceeded (the stop is best effort)", e.LastErrorCode)
+	}
 }
 
-// countArgs counts the occurrences of an argument.
-func countArgs(args []string, arg string) int {
-	n := 0
-	for _, a := range args {
-		if a == arg {
-			n++
-		}
+// A failing `docker ps` is logged, not fatal: the alarm is still raised and
+// no stop command runs.
+func TestQuotaStopActionSurvivesFailingDockerPs(t *testing.T) {
+	f := setupPipeline(t)
+	f.seedWithCurrentDeployment("shop", "dev")
+	f.mgr.cfg.VolumeDefaultQuota = "1G"
+	f.installQuotaHook("", []fakeVolume{overQuotaVolume()})
+	t.Cleanup(resetQuotaStopState)
+	quotaStopPsErr = fmt.Errorf("Cannot connect to the Docker daemon")
+	f.mgr.cfg.VolumeQuotaAction = config.VolumeQuotaActionStop
+
+	n, err := f.mgr.QuotaOnce()
+	if err != nil || n != 1 {
+		t.Fatalf("quota once: n=%d err=%v", n, err)
 	}
-	return n
+	if calls := f.stopCalls(); len(calls) != 0 {
+		t.Errorf("stop commands with a failing docker ps: %v", calls)
+	}
+	if e := f.environment("shop", "dev"); e.LastErrorCode != "volume_quota_exceeded" {
+		t.Errorf("last error code = %q, want volume_quota_exceeded", e.LastErrorCode)
+	}
+	if got := f.auditCount("volume.quota_exceeded"); got != 1 {
+		t.Errorf("volume.quota_exceeded audit rows = %d, want 1", got)
+	}
 }
 
 // An environment without volumes stays untouched: no rows, no audit, no

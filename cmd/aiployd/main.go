@@ -170,6 +170,13 @@ func main() {
 		}
 	}
 
+	// Transient registry credentials and build secrets (phase C7): swept
+	// BEFORE the orphaned deployments recover — a queued deployment that is
+	// restarted needs its transient directories from the first command on
+	// (the sweep itself skips directories with a queued or running
+	// deployment; see SweepTransientCredentials).
+	mgr.SweepTransientCredentials()
+
 	// Deployments of a previous process: running ones are marked failed
 	// (interrupted), queued ones are started again. After the start-up
 	// verification above — a fatal configuration must not churn deployments.

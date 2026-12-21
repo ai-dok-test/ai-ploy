@@ -342,3 +342,42 @@ func TestPlanRemoveStaleJumps(t *testing.T) {
 		t.Errorf("removal = %q", got)
 	}
 }
+
+// ParseSetMembers reads the members of `ipset list <set>` output (the lines
+// after the "Members:" header) — the input of the member refresh in the
+// rules-unknown path.
+func TestParseSetMembers(t *testing.T) {
+	out := `Name: aiploy-egress-x
+Type: hash:net
+Revision: 5
+Header: family inet hashsize 1024 maxelem 65536 timeout 600
+Size in memory: 1234
+References: 1
+Members:
+1.2.3.4
+203.0.113.0/24
+`
+	got := ParseSetMembers(out)
+	if strings.Join(got, "|") != "1.2.3.4|203.0.113.0/24" {
+		t.Errorf("members = %v", got)
+	}
+	if got := ParseSetMembers("Name: x\nMembers:\n"); len(got) != 0 {
+		t.Errorf("empty member list parsed to %v", got)
+	}
+}
+
+// PlanRefreshMembers plans the timeout refresh of installed members.
+func TestPlanRefreshMembers(t *testing.T) {
+	cmds := PlanRefreshMembers("aiploy-egress-x", []string{"1.2.3.4", "203.0.113.0/24"})
+	var lines []string
+	for _, c := range cmds {
+		lines = append(lines, c.String())
+	}
+	want := []string{
+		"ipset add -exist aiploy-egress-x 1.2.3.4 timeout 600",
+		"ipset add -exist aiploy-egress-x 203.0.113.0/24 timeout 600",
+	}
+	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
+		t.Errorf("refresh commands:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
+	}
+}

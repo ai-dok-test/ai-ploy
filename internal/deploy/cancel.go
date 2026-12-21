@@ -175,6 +175,13 @@ func (m *Manager) abortDeployment(dep *store.Deployment, origEnv store.Environme
 	_, _ = m.st.SetFinishedAtIfEmpty(dep.ID, nowStamp(), stateCanceled, stateSuperseded)
 	if bg != nil && bg.enabled {
 		m.abortBlueGreen(dep, origEnv, bg)
+		if stackTouched {
+			// Egress allowlist (phase C3): the serving slot ran under the
+			// pre-health union during the deployment — after the slot
+			// teardown it runs the old version, so the rules of the last
+			// good deployment go back immediately.
+			m.egressRestoreLastGood(&origEnv)
+		}
 		return
 	}
 	if origEnv.ID != "" {
@@ -189,6 +196,13 @@ func (m *Manager) abortDeployment(dep *store.Deployment, origEnv store.Environme
 		// while the environment is still the one of this deployment. A
 		// newer job or a destroy in the meantime wins.
 		_, _ = m.st.RestoreEnvironmentIfDeploying(restored)
+	}
+	if stackTouched {
+		// Egress allowlist (phase C3): the containers of the incoming
+		// deployment run (half-started, in place) — their rules were
+		// installed by the pre-health reconcile; reconcile so the members
+		// stay fresh and the rules follow the running stack.
+		m.egressReconcileEnv(&origEnv)
 	}
 	if reason == stateCanceled && stackTouched {
 		m.queueRollbackAfterCancel(dep)

@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -60,12 +63,14 @@ type egressState struct {
 	jumps  map[string][]string        // parent chain -> jump specs ("-s net -j target")
 	sets   map[string]map[string]bool // set -> members
 
-	// Answers of the fakes. The manifest is answered per checkout directory
-	// (manifestByDir) with a fallback (manifest) — several environments of
-	// one fixture read different manifests. gitShowFails makes `git show`
-	// fail (the rules-unknown path).
+	// Answers of the fakes. The manifest is answered per commit
+	// (manifestBySHA), per checkout directory (manifestByDir) and as a
+	// fallback (manifest) — several environments of one fixture read
+	// different manifests. gitShowFails makes `git show` fail (the
+	// rules-unknown path).
 	manifest      string
 	manifestByDir map[string]string
+	manifestBySHA map[string]string
 	gitShowFails  bool
 	networks      map[string][]string // compose project -> network ids
 	subnetOf      map[string]string   // network id -> inspect output
@@ -83,6 +88,7 @@ func newEgressState(manifest string) *egressState {
 		sets:          map[string]map[string]bool{},
 		manifest:      manifest,
 		manifestByDir: map[string]string{},
+		manifestBySHA: map[string]string{},
 		networks:      map[string][]string{},
 		subnetOf:      map[string]string{},
 		hosts:         map[string][]string{},
@@ -99,10 +105,14 @@ func (s *egressState) hook(ctx context.Context, c fakeCall) (string, error, bool
 		return s.ipset(c.args)
 	case "git":
 		if len(c.args) >= 2 && c.args[0] == "show" && strings.HasSuffix(c.args[1], ":aiploy.yaml") {
+			sha, _ := strings.CutSuffix(c.args[1], ":aiploy.yaml")
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if s.gitShowFails {
 				return "", fmt.Errorf("fatal: bad object %s", c.args[1]), true
+			}
+			if m, ok := s.manifestBySHA[sha]; ok {
+				return m, nil, true
 			}
 			if m, ok := s.manifestByDir[c.dir]; ok {
 				return m, nil, true
@@ -246,15 +256,24 @@ func (s *egressState) ipset(args []string) (string, error, bool) {
 		delete(s.sets, args[1])
 		return "", nil, true
 	case "list":
+		if len(args) >= 2 && args[1] != "-name" {
+			// ipset list <set>: the members of one set.
+			set, ok := s.sets[args[1]]
+			if !ok {
+				return "", fmt.Errorf("ipset: the set %s does not exist", args[1]), true
+			}
+			members := make([]string, 0, len(set))
+			for m := range set {
+				members = append(members, m)
+			}
+			sort.Strings(members)
+			return "Name: " + args[1] + "\nType: hash:net\nMembers:\n" + strings.Join(members, "\n") + "\n", nil, true
+		}
 		names := make([]string, 0, len(s.sets))
 		for name := range s.sets {
 			names = append(names, name)
 		}
-		for i := 1; i < len(names); i++ {
-			for j := i; j > 0 && names[j] < names[j-1]; j-- {
-				names[j], names[j-1] = names[j-1], names[j]
-			}
-		}
+		sort.Strings(names)
 		if len(names) == 0 {
 			return "", nil, true
 		}
@@ -323,7 +342,8 @@ func (s *egressState) mutateFree(t *testing.T, where string) {
 // covered by TestEgressResolveHostsUsesDNSAddr).
 func setupEgress(t *testing.T, f *pipelineFixture, st *egressState) {
 	t.Helper()
-	setupEgressTools(t, f, st)
+	f.runner.setHook(st.hook)
+	setupEgressLookPath(t)
 	oldResolver := egressResolverFor
 	egressResolverFor = func(string) egressResolver {
 		return stateResolver{st: st}
@@ -331,11 +351,11 @@ func setupEgress(t *testing.T, f *pipelineFixture, st *egressState) {
 	t.Cleanup(func() { egressResolverFor = oldResolver })
 }
 
-// setupEgressTools wires the runner hook and the binary lookup only; the
-// resolver stays the production one (used by the fake-DNS test).
-func setupEgressTools(t *testing.T, f *pipelineFixture, st *egressState) {
+// setupEgressLookPath wires only the binary lookup (the runner hook and the
+// resolver stay free for fixtures that combine hooks, e.g. the blue-green
+// tests).
+func setupEgressLookPath(t *testing.T) {
 	t.Helper()
-	f.runner.setHook(st.hook)
 	oldLook := egressLookPath
 	egressLookPath = func(bin string) (string, error) {
 		if bin == "iptables" || bin == "ipset" {
@@ -1162,7 +1182,11 @@ func TestEgressResolveHostsUsesDNSAddr(t *testing.T) {
 	env := f.seedEgress("shop", "dev", sha)
 	st := newEgressState(egressManifestHosts) // 203.0.113.0/24 + github.com
 	st.sampleNetworks(baseProjectName("shop", "dev", ""))
-	setupEgressTools(t, f, st) // no resolver stub: the real resolver against the fake
+	// The state machine answers the runner (but not resolution); the
+	// resolver stays the production one — it queries the fake DNS server.
+	f.runner.setHook(st.hook)
+	setupEgressLookPath(t)
+	egressResetTestState()
 
 	changed, err := f.mgr.egressReconcileEnvCount(&env, "")
 	if err != nil {
@@ -1458,5 +1482,426 @@ func TestPipelineEgressProtectedEntryFailsBeforeBuild(t *testing.T) {
 	}
 	if calls := f.runner.callsOf("up"); len(calls) != 0 {
 		t.Errorf("the deployment started although the allowlist is protected: %v", calls)
+	}
+}
+
+// egressResetTestState clears the package-level egress memories (running
+// SHA, unknown-audit throttle) so tests start deterministic.
+func egressResetTestState() {
+	egressRunningSHAMu.Lock()
+	egressRunningSHAs = map[string]string{}
+	egressRunningSHAMu.Unlock()
+	egressUnknownAuditMu.Lock()
+	egressUnknownAuditAt = map[string]time.Time{}
+	egressUnknownAuditMu.Unlock()
+}
+
+// auditRowsOf returns the audit rows of one action, newest first.
+func auditRowsOf(f *pipelineFixture, action string) []map[string]any {
+	f.t.Helper()
+	rows, err := f.st.ListAudit(200)
+	if err != nil {
+		f.t.Fatalf("ListAudit: %v", err)
+	}
+	var out []map[string]any
+	for _, row := range rows {
+		if row["action"] == action {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+// The unknown branch (I-4) refreshes the installed members of the
+// environment's existing sets — without the refresh they would expire after
+// ten minutes and a persistent unknown would degrade to drop-everything.
+// Chains and jumps are not touched.
+func TestEgressUnknownRefreshesSetMembers(t *testing.T) {
+	f := setupPipeline(t)
+	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	env := f.seedEgress("shop", "dev", sha)
+	st := newEgressState(egressManifestAllow)
+	st.sampleNetworks(baseProjectName("shop", "dev", ""))
+	st.hosts["github.com"] = []string{"140.82.112.3"}
+	setupEgress(t, f, st)
+
+	if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	chain := egress.EnvChain("shop", "dev", "")
+	base := egress.SetBase("shop", "dev", "")
+	rulesBefore := append([]string{}, st.chains[chain]...)
+
+	// git show fails from now on: the rules are unknown.
+	st.gitShowFails = true
+	st.log = nil
+	changed, err := f.mgr.egressReconcileEnvCount(&env, "")
+	if err != nil {
+		t.Fatalf("reconcile unknown: %v", err)
+	}
+	if changed != 0 {
+		t.Errorf("a member refresh is maintenance and must not count as change, got %d", changed)
+	}
+	// Every installed member was refreshed with the timeout.
+	wantRefresh := []string{
+		"ipset add -exist " + base + " 203.0.113.0/24 timeout 600",
+		"ipset add -exist " + base + "-p443 140.82.112.3/32 timeout 600",
+		"ipset add -exist " + base + "-p5432 198.51.100.0/24 timeout 600",
+	}
+	for _, w := range wantRefresh {
+		found := false
+		for _, line := range st.log {
+			if strings.Contains(line, w) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("missing member refresh %q in:\n%s", w, strings.Join(st.log, "\n"))
+		}
+	}
+	// Chains and jumps untouched: no mutating iptables op (the -S/-L queries
+	// of the discovery are fine).
+	for _, line := range st.log {
+		if !strings.HasPrefix(line, "iptables") {
+			continue
+		}
+		for _, op := range []string{" -A ", " -F ", " -I ", " -N ", " -X ", " -D "} {
+			if strings.Contains(line, op) {
+				t.Errorf("the refresh mutated iptables: %s", line)
+			}
+		}
+	}
+	if strings.Join(st.chains[chain], "\n") != strings.Join(rulesBefore, "\n") {
+		t.Error("the chain rules changed during the unknown refresh")
+	}
+	// A set that no longer exists is not an error: remove one set from the
+	// fake and reconcile again.
+	delete(st.sets, base+"-p5432")
+	if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+		t.Fatalf("reconcile with a vanished set: %v", err)
+	}
+}
+
+// LATER 11: a manifest with a protected entry while the opt-in is off must
+// not keep the installed rules via the unknown path — the rules are removed
+// (logged and audited as egress.rules_protected).
+func TestEgressProtectedManifestRemovesRules(t *testing.T) {
+	f := setupPipeline(t)
+	f.cfg.EgressAllowPrivate = "true"
+	f.mgr = NewManager(f.cfg, f.st) // the Manager copies the config
+	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	env := f.seedEgress("shop", "dev", sha)
+	st := newEgressState("version: 1\nservice: web\nport: 8080\negress:\n  allow:\n    - \"192.168.50.0/24\"\n")
+	st.sampleNetworks(baseProjectName("shop", "dev", ""))
+	setupEgress(t, f, st)
+
+	if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+		t.Fatalf("reconcile with opt-in: %v", err)
+	}
+	chain := egress.EnvChain("shop", "dev", "")
+	if len(st.chains[chain]) == 0 {
+		t.Fatal("the chain is missing after the opt-in reconcile")
+	}
+
+	// The opt-in goes away (platform-side config change): the loop now sees
+	// a protected entry in the manifest.
+	f.cfg.EgressAllowPrivate = ""
+	f.mgr = NewManager(f.cfg, f.st)
+	egressResetTestState()
+	st.log = nil
+	changed, err := f.mgr.egressReconcileEnvCount(&env, "")
+	if err != nil {
+		t.Fatalf("reconcile without opt-in: %v", err)
+	}
+	if changed == 0 {
+		t.Error("the removal must be reported as a change")
+	}
+	if _, ok := st.chains[chain]; ok {
+		t.Error("the chain survived the protected manifest (opt-in off)")
+	}
+	if len(st.jumps[egress.BaseChain]) != 0 || len(st.sets) != 0 {
+		t.Errorf("jumps/sets survived: %v / %v", st.jumps[egress.BaseChain], st.sets)
+	}
+	rows := auditRowsOf(f, "egress.rules_protected")
+	if len(rows) != 1 {
+		t.Fatalf("egress.rules_protected rows = %d, want 1", len(rows))
+	}
+	if got := fmt.Sprint(rows[0]["resource"]); got != "shop/dev" {
+		t.Errorf("resource = %q, want shop/dev", got)
+	}
+	if got := int(rows[0]["status"].(int)); got != http.StatusForbidden {
+		t.Errorf("status = %d, want 403", got)
+	}
+}
+
+// LATER 5: the egress.rules_unknown audit is throttled to once per ten
+// minutes per environment — the log line runs every pass.
+func TestEgressRulesUnknownAuditThrottle(t *testing.T) {
+	f := setupPipeline(t)
+	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	env := f.seedEgress("shop", "dev", sha)
+	st := newEgressState(egressManifestAllow)
+	st.sampleNetworks(baseProjectName("shop", "dev", ""))
+	setupEgress(t, f, st)
+	if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	egressResetTestState()
+	st.gitShowFails = true
+
+	if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+		t.Fatalf("first unknown reconcile: %v", err)
+	}
+	if n := len(auditRowsOf(f, "egress.rules_unknown")); n != 1 {
+		t.Fatalf("rows after the first unknown = %d, want 1", n)
+	}
+	// The second pass within ten minutes logs but does not audit again.
+	if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+		t.Fatalf("second unknown reconcile: %v", err)
+	}
+	if n := len(auditRowsOf(f, "egress.rules_unknown")); n != 1 {
+		t.Errorf("rows after the second unknown = %d, want 1 (throttled)", n)
+	}
+}
+
+// LATER 4: the loop reconciles the RUNNING stack — the commit whose up last
+// started (remembered at the pre-health reconcile) wins over the last good
+// deployment; after a restart the memory is empty and the last good
+// deployment applies.
+func TestEgressLoopReconcilesRunningSHA(t *testing.T) {
+	f := setupPipeline(t)
+	shaA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	shaB := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	env := f.seedEgress("shop", "dev", shaA)
+	st := newEgressState("")
+	st.manifestBySHA[shaA] = "version: 1\nservice: web\nport: 8080\negress:\n  allow:\n    - \"203.0.113.0/24\"\n"
+	st.manifestBySHA[shaB] = "version: 1\nservice: web\nport: 8080\negress:\n  allow:\n    - \"198.51.100.0/24:8443\"\n"
+	st.sampleNetworks(baseProjectName("shop", "dev", ""))
+	setupEgress(t, f, st)
+	egressResetTestState()
+
+	if _, err := f.mgr.egressReconcileEnvCount(&env, shaA); err != nil {
+		t.Fatalf("reconcile A: %v", err)
+	}
+	// The new deployment started its up (pre-health) — the memory holds B;
+	// B's manifest has a port entry, A's does not.
+	if err := f.mgr.egressReconcilePreHealth(&env, shaB); err != nil {
+		t.Fatalf("pre-health: %v", err)
+	}
+	chain := st.chains[egress.EnvChain("shop", "dev", "")]
+	has8443 := false
+	for _, r := range chain {
+		if strings.Contains(r, "--dport 8443") {
+			has8443 = true
+		}
+	}
+	if !has8443 {
+		t.Fatalf("the union after the pre-health misses B's port rule: %v", chain)
+	}
+
+	// The loop (empty sha) reconciles the running stack: B's rules win over
+	// the last good deployment A.
+	if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+		t.Fatalf("loop reconcile: %v", err)
+	}
+	chain = st.chains[egress.EnvChain("shop", "dev", "")]
+	has8443 = false
+	for _, r := range chain {
+		if strings.Contains(r, "--dport 8443") {
+			has8443 = true
+		}
+	}
+	if !has8443 {
+		t.Errorf("the loop reconciled A's manifest although B's stack is running: %v", chain)
+	}
+
+	// After a restart the memory is empty: the last good deployment applies.
+	egressResetTestState()
+	if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
+		t.Fatalf("restart reconcile: %v", err)
+	}
+	chain = st.chains[egress.EnvChain("shop", "dev", "")]
+	has8443 = false
+	for _, r := range chain {
+		if strings.Contains(r, "--dport 8443") {
+			has8443 = true
+		}
+	}
+	if has8443 {
+		t.Errorf("after the restart the loop must reconcile the last good deployment: %v", chain)
+	}
+}
+
+// I-3 (union + restore): a blue-green deployment whose incoming allowlist
+// does not contain the old entry (a narrowed allowlist) fails its health
+// check — the pre-health union never removed the old entries during the
+// window, and the failure teardown restores the old rules immediately (the
+// new port set is destroyed, the old port rule is back, the base accept is
+// gone).
+func TestPipelineEgressBlueGreenFailureRestoresRules(t *testing.T) {
+	bg := setupBlueGreen(t)
+	f := bg.pipelineFixture
+	bg.resolved = bgResolvedWebOnly // web-only: the slot gets its own network
+	shaA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	shaB := bg.runner.sha
+	oldManifest := "version: 1\nservice: web\nport: 8080\nhealth:\n  path: /healthz\n  interval: 10ms\n  timeout: 1s\n  retries: 3\n  start_period: 10ms\negress:\n  allow:\n    - \"203.0.113.0/24:8443\"\n"
+	newManifest := "version: 1\nservice: web\nport: 8080\nhealth:\n  path: /healthz\n  interval: 10ms\n  timeout: 1s\n  retries: 3\n  start_period: 10ms\negress:\n  allow:\n    - \"198.51.100.0/24\"\n"
+	st := newEgressState(oldManifest)
+	st.manifestBySHA[shaB] = newManifest
+	base := baseProjectName("shop", "dev", "")
+	st.networks[base] = []string{"net-base"}
+	st.subnetOf["net-base"] = "172.18.0.0/16"
+	st.networks[base+"-a"] = []string{"net-slot-a"}
+	st.subnetOf["net-slot-a"] = "172.19.0.0/16"
+	setupEgressLookPath(t)
+	oldResolver := egressResolverFor
+	egressResolverFor = func(string) egressResolver { return stateResolver{st: st} }
+	t.Cleanup(func() { egressResolverFor = oldResolver })
+	// Combined hook: the egress state answers first, the bg fixture next.
+	f.runner.setHook(func(ctx context.Context, c fakeCall) (string, error, bool) {
+		if out, err, handled := st.hook(ctx, c); handled {
+			return out, err, handled
+		}
+		return bg.hook(ctx, c)
+	})
+	egressResetTestState()
+
+	// Project + environment + the last good deployment A (shaA). The seed
+	// creates the checkout (compose.yaml, .git, aiploy.yaml).
+	f.seed("shop", "dev", "ready")
+	depA := store.Deployment{
+		ID: store.RandID("dep_"), Project: "shop", Env: "dev", Ref: "main",
+		SHA: shaA, Source: "agent", State: stateSucceeded,
+		StartedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := f.st.CreateDeployment(depA); err != nil {
+		t.Fatalf("create deployment A: %v", err)
+	}
+	env := f.environment("shop", "dev")
+	env.CurrentDeploymentID = depA.ID
+	env.State = "ready"
+	if err := f.st.UpdateEnvironment(env); err != nil {
+		t.Fatalf("update environment: %v", err)
+	}
+	repoDir := f.mgr.checkoutDir("shop", "dev", "")
+	if err := os.WriteFile(repoDir+"/aiploy.yaml", []byte(newManifest), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	// The rules of A are installed.
+	if _, err := f.mgr.egressReconcileEnvCount(&env, shaA); err != nil {
+		t.Fatalf("reconcile A: %v", err)
+	}
+	chain := egress.EnvChain("shop", "dev", "")
+	setOld := egress.SetBase("shop", "dev", "") + "-p8443"
+	if !st.sets[setOld]["203.0.113.0/24"] {
+		t.Fatalf("the old port set is missing after the reconcile of A: %v", st.sets)
+	}
+
+	// The blue-green deployment B with the narrowed allowlist fails its
+	// health check.
+	f.health.setStatus(http.StatusInternalServerError)
+	dep := f.newDeployment("shop", "dev", "main", "agent")
+	f.mgr.RunDeployment(dep.ID)
+
+	d := f.deployment(dep.ID)
+	if d.State != stateFailed {
+		t.Fatalf("state = %q, want failed (error: %s / %s)", d.State, d.ErrorCode, d.ErrorMessage)
+	}
+	// Restored: the old rules are back, the new entries are gone.
+	if _, ok := st.sets[egress.SetBase("shop", "dev", "")]; ok {
+		t.Error("the base set (the new entry) survived the restore")
+	}
+	if !st.sets[setOld]["203.0.113.0/24"] {
+		t.Errorf("the old entry is missing after the restore: %v", st.sets[setOld])
+	}
+	chainRules := st.chains[chain]
+	has8443, hasBaseAccept := false, false
+	for _, r := range chainRules {
+		if strings.Contains(r, "--dport 8443") {
+			has8443 = true
+		}
+		if strings.Contains(r, "--match-set "+egress.SetBase("shop", "dev", "")+" dst") {
+			hasBaseAccept = true
+		}
+	}
+	if !has8443 {
+		t.Errorf("the old port rule is missing after the restore: %v", chainRules)
+	}
+	if hasBaseAccept {
+		t.Errorf("the base accept (the new entry) survived the restore: %v", chainRules)
+	}
+	// The running-SHA memory points at the restored commit.
+	if got, _ := egressRunningSHA(env.ID); got != shaA {
+		t.Errorf("running sha = %q, want the last good %q", got, shaA)
+	}
+}
+
+// LATER 1: the transient-credential sweep skips the work directories of
+// environments with a queued or running deployment — the directories hold
+// the DOCKER_CONFIG and the build secret files the deployment is using.
+func TestSweepSkipsInFlightWorkDirs(t *testing.T) {
+	f := setupPipeline(t)
+	work := f.cfg.WorkDir()
+	mkInFlight := func(parts ...string) string {
+		t.Helper()
+		dir := filepath.Join(work, filepath.Join(parts...))
+		if err := os.MkdirAll(filepath.Join(dir, "docker-config"), 0o750); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "docker-config", "config.json"), []byte("{}"), 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		return dir
+	}
+	// shop/dev: queued deployment → skipped.
+	if err := f.st.CreateProject(store.Project{
+		Name: "shop", RepoURL: "/tmp/shop", DefaultBranch: "main",
+		ComposePath: "compose.yaml", State: "active",
+	}); err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+	envShop, err := f.st.CreateEnvironment("shop", "dev", "", "lan")
+	if err != nil {
+		t.Fatalf("create environment: %v", err)
+	}
+	_ = envShop
+	depQueued := store.Deployment{
+		ID: store.RandID("dep_"), Project: "shop", Env: "dev", Ref: "main",
+		Source: "agent", State: stateQueued, Phase: stateQueued,
+	}
+	if err := f.st.CreateDeployment(depQueued); err != nil {
+		t.Fatalf("create deployment: %v", err)
+	}
+	inFlightDir := mkInFlight("shop", "dev")
+	// A branch environment in flight: the branch directory is skipped, the
+	// kind-level directory (the default env) is swept.
+	envBranch, err := f.st.CreateEnvironment("shop", "dev", "feature-x", "lan")
+	if err != nil {
+		t.Fatalf("create branch environment: %v", err)
+	}
+	_ = envBranch
+	depBranch := store.Deployment{
+		ID: store.RandID("dep_"), Project: "shop", Env: "dev", Branch: "feature-x",
+		Ref: "feature-x", Source: "agent", State: stateRunning, Phase: stateRunning,
+	}
+	if err := f.st.CreateDeployment(depBranch); err != nil {
+		t.Fatalf("create branch deployment: %v", err)
+	}
+	branchDir := mkInFlight("shop", "dev", "feature-x")
+	// other/preview: nothing in flight → swept.
+	idleDir := mkInFlight("other", "preview")
+
+	f.mgr.sweepTransientCredentials()
+
+	if _, err := os.Stat(filepath.Join(inFlightDir, "docker-config")); err != nil {
+		t.Error("the docker-config of the environment with the queued deployment was swept")
+	}
+	if _, err := os.Stat(filepath.Join(branchDir, "docker-config")); err != nil {
+		t.Error("the docker-config of the branch environment with the running deployment was swept")
+	}
+	if _, err := os.Stat(filepath.Join(idleDir, "docker-config")); !os.IsNotExist(err) {
+		t.Error("the idle environment's docker-config was not swept")
 	}
 }
