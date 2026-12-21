@@ -19,7 +19,7 @@ optional dnsmasq). Between them only the HTTPS API — no SSH, no Docker socket.
 Hosting host (fresh Debian 13 / Ubuntu 24.04 machine):
 
 ```bash
-REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.1.2
+REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.2.0
 curl -fsSL "$REL/install-host.sh" | bash -s -- --domain example.com --dns external --release "$REL"
 ```
 
@@ -33,7 +33,7 @@ puts the beta volume backups on a remote restic repository (credentials in
 Agent machine:
 
 ```bash
-REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.1.2
+REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.2.0
 curl -fsSL "$REL/install-agent.sh" | bash -s -- \
   --api https://api.example.com \
   --ca-fingerprint sha256:<fingerprint-from-host-installation> \
