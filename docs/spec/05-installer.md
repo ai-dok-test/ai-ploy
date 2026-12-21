@@ -65,10 +65,12 @@ clears the leaf cache `/var/lib/caddy/.local/share/caddy/certificates/local`
 (Caddy keeps cached leaves across a reload, spike S-C1-d), removes the stale
 managed CA directory `/var/lib/caddy/.local/share/caddy/pki/authorities/local`
 (on a switch; it holds the old root key) and starts Caddy again. The served
-chain is then verified against the installed root
-(`openssl s_client -connect 127.0.0.1:443 -servername api.<domain>
+chain is then verified against the installed root on `ca.<domain>` — the API
+host requires a client certificate when mTLS is enabled and rejects the probe
+(`openssl s_client -connect 127.0.0.1:443 -servername ca.<domain>
 -CAfile /var/lib/aiploy/pki/root.crt -verify_return_error` must report
-`Verification: OK`); the CA fingerprint is printed only after this check
+`Verification: OK`, and the issuer of the served leaf must be the installed
+intermediate); the CA fingerprint is printed only after this check
 passed. Switching an existing managed installation to offline is allowed and
 prints a warning that all clients must fetch the new root.
 

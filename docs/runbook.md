@@ -481,10 +481,14 @@ bash install-host.sh --domain example.com \
   clients reject. The installer then verifies the served chain against the
   installed root and aborts with hand-fix instructions if it does not verify:
   ```bash
-  openssl s_client -connect 127.0.0.1:443 -servername api.example.com \
+  openssl s_client -connect 127.0.0.1:443 -servername ca.example.com \
     -CAfile /var/lib/aiploy/pki/root.crt -verify_return_error </dev/null
   # must contain: Verification: OK
   ```
+  The probe uses `ca.<domain>`: the API host requires a client certificate
+  when mTLS is enabled and rejects the probe handshake. After a rotation the
+  installer additionally checks that the served leaves are issued by the
+  installed intermediate (the old one chains to the same root).
 - Switching a managed installation to offline is allowed; every client must
   fetch the new root from `http://ca.<domain>/root.crt` afterwards.
 

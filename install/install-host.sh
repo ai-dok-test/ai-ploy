@@ -1023,20 +1023,34 @@ EOF
       info "removed the stale managed CA directory (it holds the old root key): /var/lib/caddy/.local/share/caddy/pki/authorities/local"
     fi
     systemctl start caddy
-    # Chain self-test: what Caddy serves for api.<domain> must verify against
-    # the installed offline root — this is exactly what failed on test-03
-    # when old-CA leaves survived the handover.
-    CHAIN_OK=""
-    for _ in $(seq 1 10); do
-      if openssl s_client -connect 127.0.0.1:443 -servername "api.${DOMAIN}" \
-           -CAfile "$PKI_DIR/root.crt" -verify_return_error </dev/null 2>/dev/null \
-         | grep -qE 'Verification: OK|Verify return code: 0 \(ok\)'; then
-        CHAIN_OK=1
+    # Chain self-test: what Caddy serves must verify against the installed
+    # offline root AND be issued by the installed intermediate (after a
+    # rotation the old intermediate chains to the same root, so "verifies"
+    # alone would not prove the rotation took effect). The check uses
+    # ca.<domain>: the API host requires a client certificate when mTLS is
+    # enabled and would reject the probe handshake. Caddy issues a leaf
+    # asynchronously on the first handshake (phase 0, pitfall 3), so the
+    # probe is retried.
+    CHAIN_OK=""; STALE=""; LEAF_ISSUER=""; INT_SUBJECT=$(openssl x509 -in "$PKI_DIR/intermediate.crt" -noout -subject | sed 's/^subject=//')
+    for _ in $(seq 1 30); do
+      OUT=$(openssl s_client -connect 127.0.0.1:443 -servername "ca.${DOMAIN}" -CAfile "$PKI_DIR/root.crt" -verify_return_error </dev/null 2>/dev/null)
+      if printf '%s\n' "$OUT" | grep -qE 'Verification: OK|Verify return code: 0 \(ok\)'; then
+        LEAF_ISSUER=$(printf '%s\n' "$OUT" | openssl x509 -noout -issuer 2>/dev/null | sed 's/^issuer=//')
+        if [ "$LEAF_ISSUER" = "$INT_SUBJECT" ]; then CHAIN_OK=1; else STALE=1; fi
         break
       fi
       sleep 1
     done
     if [ "$CHAIN_OK" != 1 ]; then
+      if [ "$STALE" = 1 ]; then
+        die "the served leaves are still issued by '$LEAF_ISSUER' instead of the installed intermediate '$INT_SUBJECT' — the leaf cache survived the handover. Installation aborted.
+  Hand fix:
+    systemctl stop caddy
+    rm -rf /var/lib/caddy/.local/share/caddy/certificates/local
+    systemctl start caddy
+  then re-check:
+    openssl s_client -connect 127.0.0.1:443 -servername ca.${DOMAIN} -CAfile $PKI_DIR/root.crt -verify_return_error </dev/null"
+      fi
       die "the served certificate chain does not verify against the installed offline root ($PKI_DIR/root.crt) — installation aborted.
   Hand fix:
     systemctl stop caddy
@@ -1044,10 +1058,10 @@ EOF
     rm -rf /var/lib/caddy/.local/share/caddy/pki/authorities/local
     systemctl start caddy
   then re-check:
-    openssl s_client -connect 127.0.0.1:443 -servername api.${DOMAIN} -CAfile $PKI_DIR/root.crt -verify_return_error </dev/null
+    openssl s_client -connect 127.0.0.1:443 -servername ca.${DOMAIN} -CAfile $PKI_DIR/root.crt -verify_return_error </dev/null
   (see journalctl -u caddy -u aiployd when it still fails)"
     fi
-    info "served chain verifies against the installed offline root (openssl s_client: Verification: OK)"
+    info "served chain verifies against the installed offline root and is issued by the installed intermediate (openssl s_client on ca.${DOMAIN}: Verification: OK)"
   fi
   # mTLS self-test: with required, a request without a client certificate
   # must fail at the TLS layer. It runs with --cacert <installed root>, so a
