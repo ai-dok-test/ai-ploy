@@ -235,6 +235,13 @@ log()  { printf '\n== %s\n' "$*"; }
 info() { printf '   %s\n' "$*"; }
 die()  { printf 'FEHLER: %s\n' "$*" >&2; exit 1; }
 
+# aiploy_cfg_get KEY FILE — scalar value of KEY in the flat `key: value`
+# server configuration (empty when the key is absent). Used for the
+# re-run carry-over (never drop operator keys the installer does not set).
+aiploy_cfg_get() {
+  sed -n "s/^$1:[[:space:]]*//p" "$2" 2>/dev/null | head -n 1
+}
+
 # Private per-run work directory (0700): no predictable root-owned paths in
 # /tmp that a local user could pre-create or swap between checksum check and
 # install. Everything downloaded lands here and is consumed in the same run;
@@ -568,18 +575,43 @@ CA_OFFLINE=0
 INTER_CHANGED=0
 CA_SWITCHED=0
 CA_CHANGED=0
+# Previous CA mode (read-only): a managed->offline switch must warn (clients
+# have to fetch the new root), and a re-run without the trio on an offline
+# host must keep the offline mode.
+PREV_CA_MODE=""
+if [ -f /etc/aiploy/config.yaml ]; then
+  PREV_CA_MODE=$(awk -F': ' '/^ca_mode:/{print $2; exit}' /etc/aiploy/config.yaml 2>/dev/null | tr -d '[:space:]')
+  if [ "$PREV_CA_MODE" != offline ]; then CA_SWITCHED=1; fi
+fi
+# (a) Effective CA mode/dir of the resulting configuration. With the trio the
+# host goes offline; without it an already-offline host STAYS offline —
+# silently falling back to managed would put a root key back on the host and
+# break every client that trusts only the offline root. Abort instead when
+# the PKI files are missing from that directory.
+CA_MODE_CFG="managed"
+CA_DIR_CFG="/var/lib/caddy/.local/share/caddy/pki/authorities/local"
+CA_OFFLINE_EFF=0
+if [ "$PREV_CA_MODE" = offline ] && [ -z "$CA_ROOT_CERT" ]; then
+  PREV_CA_DIR=$(aiploy_cfg_get ca_dir /etc/aiploy/config.yaml)
+  if [ -z "$PREV_CA_DIR" ]; then PREV_CA_DIR="$PKI_DIR"; fi
+  for pki_file in root.crt intermediate.crt intermediate.key; do
+    if [ ! -f "$PREV_CA_DIR/$pki_file" ]; then
+      die "the existing configuration is ca_mode: offline ($PREV_CA_DIR) but $pki_file is missing — pass --ca-root-cert/--ca-intermediate-cert/--ca-intermediate-key or restore the files; refusing to fall back to the managed CA"
+    fi
+  done
+  CA_MODE_CFG="offline"
+  CA_DIR_CFG="$PREV_CA_DIR"
+  CA_OFFLINE_EFF=1
+  info "existing offline CA kept ($PREV_CA_DIR) — this run does not change the CA (no handover needed)"
+fi
 if [ -n "$CA_ROOT_CERT" ]; then
   log "Offline root CA preflight"
   aiploy_ca_preflight "$CA_ROOT_CERT" "$CA_INTER_CERT" "$CA_INTER_KEY"
   info "chain, key match and validity OK (the root key is not part of the installation)"
-  # Previous CA mode: a switch to offline must warn (clients have to fetch
-  # the new root) and the stale managed CA is removed in the handover.
-  PREV_CA_MODE=""
-  if [ -f /etc/aiploy/config.yaml ]; then
-    PREV_CA_MODE=$(awk -F': ' '/^ca_mode:/{print $2; exit}' /etc/aiploy/config.yaml 2>/dev/null | tr -d '[:space:]')
-    if [ "$PREV_CA_MODE" != offline ]; then CA_SWITCHED=1; fi
-  fi
   CA_OFFLINE=1
+  CA_MODE_CFG="offline"
+  CA_DIR_CFG="$PKI_DIR"
+  CA_OFFLINE_EFF=1
   OLD_INTER_FP=""
   [ -f "$PKI_DIR/intermediate.crt" ] && OLD_INTER_FP=$(openssl x509 -in "$PKI_DIR/intermediate.crt" -noout -fingerprint -sha256 2>/dev/null || true)
   NEW_INTER_FP=$(openssl x509 -in "$CA_INTER_CERT" -noout -fingerprint -sha256)
@@ -634,36 +666,52 @@ info "$(docker --version), $(docker compose version)"
 
 # --- Docker daemon configuration (phase C3) --------------------------------
 # The installer manages /etc/docker/daemon.json on EVERY run (not only on a
-# fresh install): it pins the Docker default address pools to
-# 172.16.0.0/12 (size 20), so new bridge networks stay inside the documented
-# range — Docker 29 otherwise moves to 192.168.0.0/16 (/20) once the
-# 172.17-172.31 pools are exhausted (measured on test-03; docs/plan/
-# phaseC.md §2.4) — and keeps live-restore on. Existing keys are merged
-# (jq), never dropped. A change needs `systemctl restart docker` to take
-# effect; the installer does not restart the daemon on its own (containers
-# restart unless live-restore was already active).
+# fresh install), with this policy:
+#   - default-address-pools: the platform pins 172.16.0.0/12 (size 20) ONLY
+#     when the key is absent — an operator-defined pool list is kept, with a
+#     notice that the firewall matches bridge interfaces (docker0/br-+)
+#     regardless of the pool range (phase C3). Docker 29 otherwise moves to
+#     192.168.0.0/16 (/20) once the 172.17-172.31 pools are exhausted
+#     (measured on test-03; docs/plan/phaseC.md §2.4).
+#   - live-restore: true is always enforced (operator values for it are not
+#     kept — containers must survive daemon upgrades).
+#   - log-driver/log-opts: platform values are defaults; an operator's
+#     existing values win, log-opts are merged key by key (never dropped or
+#     replaced wholesale).
+#   - every other key of an existing daemon.json is kept as-is.
+# A change needs `systemctl restart docker` to take effect; the installer
+# does not restart the daemon on its own (containers restart unless
+# live-restore was already active).
 log "Docker daemon configuration"
 DAEMON_JSON=/etc/docker/daemon.json
-DAEMON_BASE='{"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"},"live-restore":true,"ipv6":false}'
-DAEMON_MERGE='{"default-address-pools":[{"base":"172.16.0.0/12","size":20}],"live-restore":true}'
+DAEMON_BASE='{"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"},"ipv6":false}'
+DAEMON_POOLS='{"default-address-pools":[{"base":"172.16.0.0/12","size":20}]}'
 if plan "docker daemon.json (default address pools, live-restore)"; then
   mkdir -p /etc/docker
   DAEMON_TMP=$(mktemp "${TMPDIR:-/tmp}/aiploy-daemon.XXXXXX")
   DAEMON_NEW=$(mktemp "${TMPDIR:-/tmp}/aiploy-daemon.XXXXXX")
-  printf '%s' "$DAEMON_MERGE" > "$DAEMON_TMP"
   if [ -s "$DAEMON_JSON" ]; then
     jq -e . "$DAEMON_JSON" >/dev/null 2>&1 \
       || die "/etc/docker/daemon.json is not valid JSON — fix or remove it first (the installer does not overwrite it)"
-    jq -s '.[0] * .[1]' "$DAEMON_JSON" "$DAEMON_TMP" > "$DAEMON_NEW" \
+    # Platform defaults as base, operator values win per key (log-opts merge
+    # key by key), live-restore always re-enforced, pools only when absent.
+    jq --argjson pools "$DAEMON_POOLS" \
+      '({"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"},"ipv6":false} * .)
+       * {"live-restore":true}
+       | . * (if .["default-address-pools"] == null then $pools else {} end)' \
+      "$DAEMON_JSON" > "$DAEMON_NEW" \
       || die "could not merge the Docker daemon configuration into $DAEMON_JSON"
+    if jq -e 'has("default-address-pools")' "$DAEMON_JSON" >/dev/null 2>&1; then
+      echo "NOTICE: keeping the operator-defined default-address-pools in /etc/docker/daemon.json —"
+      echo "        the aiploy firewall matches bridge interfaces (docker0/br-+) regardless of the pool range."
+    fi
   else
-    printf '%s' "$DAEMON_BASE" > "$DAEMON_TMP"
-    jq -s '.[0] * .[1]' "$DAEMON_TMP" <(printf '%s' "$DAEMON_MERGE") > "$DAEMON_NEW" \
+    printf '%s' "$DAEMON_BASE" | jq --argjson pools "$DAEMON_POOLS" '. * $pools' > "$DAEMON_NEW" \
       || die "could not build the Docker daemon configuration"
   fi
   if [ ! -f "$DAEMON_JSON" ] || ! jq -sS -e '.[0] == .[1]' "$DAEMON_JSON" "$DAEMON_NEW" >/dev/null 2>&1; then
     install -m 0644 "$DAEMON_NEW" "$DAEMON_JSON"
-    echo "NOTICE: /etc/docker/daemon.json changed (default-address-pools pinned to 172.16.0.0/12/20, live-restore on)."
+    echo "NOTICE: /etc/docker/daemon.json changed (live-restore enforced; default-address-pools pinned to 172.16.0.0/12/20 unless the operator defined own pools; log-opts merged key by key)."
     echo "        Run 'systemctl restart docker' for the pools to take effect — containers restart unless live-restore was already active."
   else
     info "daemon.json already up to date"
@@ -742,9 +790,13 @@ if plan "binary + config"; then
   # DNS exception (AIPLOY_DNS_ADDR in firewall.env reads it from the config):
   # without it a re-run would recompute the value from /etc/resolv.conf.
   if [ -n "$DNS_ADDR_OPT" ]; then DNS_ADDR="$DNS_ADDR_OPT"; fi
-  CA_DIR_CFG="/var/lib/caddy/.local/share/caddy/pki/authorities/local"
-  CA_MODE_CFG="managed"
-  if [ "$CA_OFFLINE" = 1 ]; then CA_DIR_CFG="$PKI_DIR"; CA_MODE_CFG="offline"; fi
+  # aiploy-config-block-begin (extracted verbatim by the hermetic tests)
+  # (b) capture the previous configuration BEFORE it is overwritten.
+  OLD_CFG_FILE="$AIPLOY_WORK_DIR/previous-config.yaml"
+  if [ -f /etc/aiploy/config.yaml ]; then
+    aiploy_workdir
+    cp /etc/aiploy/config.yaml "$OLD_CFG_FILE"
+  fi
   cat > /etc/aiploy/config.yaml <<EOF
 domain: ${DOMAIN}
 listen: 127.0.0.1:8080
@@ -766,15 +818,52 @@ EOF
   # configured mode keeps its previous (token-only) behavior unchanged.
   if [ -n "$RESOLVED_MTLS_MODE" ]; then
     printf 'mtls_mode: %s\n' "$RESOLVED_MTLS_MODE" >> /etc/aiploy/config.yaml
-    if [ -n "$MTLS_ENROLL_CIDRS" ]; then
-      printf 'mtls_enroll_cidrs: %s\n' "$MTLS_ENROLL_CIDRS" >> /etc/aiploy/config.yaml
+  fi
+  # (b) Carry over configuration keys this run does not set, from the file as
+  # it existed before the rewrite (captured above); explicit options win.
+  # Keys the installer does not know are NOT preserved (documented in spec 05).
+  if [ -n "$MTLS_ENROLL_CIDRS" ]; then
+    printf 'mtls_enroll_cidrs: %s\n' "$MTLS_ENROLL_CIDRS" >> /etc/aiploy/config.yaml
+  elif [ -f "$OLD_CFG_FILE" ]; then
+    v=$(aiploy_cfg_get mtls_enroll_cidrs "$OLD_CFG_FILE")
+    if [ -n "$v" ]; then
+      printf 'mtls_enroll_cidrs: %s\n' "$v" >> /etc/aiploy/config.yaml
+      MTLS_ENROLL_CIDRS="$v"
+      echo "preserved from the existing configuration: mtls_enroll_cidrs = $v"
     fi
-    printf 'mtls_cert_ttl_hours: %s\n' "${MTLS_CERT_TTL_HOURS:-168}" >> /etc/aiploy/config.yaml
+  fi
+  cfg_ttl="$MTLS_CERT_TTL_HOURS"
+  if [ -z "$cfg_ttl" ] && [ -f "$OLD_CFG_FILE" ]; then
+    cfg_ttl=$(aiploy_cfg_get mtls_cert_ttl_hours "$OLD_CFG_FILE")
+    if [ -n "$cfg_ttl" ]; then echo "preserved from the existing configuration: mtls_cert_ttl_hours = $cfg_ttl"; fi
+  fi
+  if [ -n "$cfg_ttl" ] || [ -n "$RESOLVED_MTLS_MODE" ]; then
+    printf 'mtls_cert_ttl_hours: %s\n' "${cfg_ttl:-168}" >> /etc/aiploy/config.yaml
+  fi
+  if [ -f "$OLD_CFG_FILE" ]; then
+    for cfg_key in volume_default_quota volume_quota_action volume_check_interval_sec github_api_url monitor_interval_sec monitor_fail_threshold monitor_auto_rollback monitor_webhook_url backup_restic_env_file; do
+      if [ "$cfg_key" = backup_restic_env_file ] && [ -n "$RESTIC_ENV_FILE" ]; then continue; fi
+      v=$(aiploy_cfg_get "$cfg_key" "$OLD_CFG_FILE")
+      if [ -n "$v" ]; then
+        printf '%s: %s\n' "$cfg_key" "$v" >> /etc/aiploy/config.yaml
+        echo "preserved from the existing configuration: $cfg_key = $v"
+      fi
+    done
   fi
   if [ -n "$RESTIC_ENV_FILE" ]; then
     printf 'backup_restic_env_file: /etc/aiploy/restic.env\n' >> /etc/aiploy/config.yaml
   fi
   printf 'allow_local_repos: %s\n' "${AIPLOY_ALLOW_LOCAL_REPOS:-false}" >> /etc/aiploy/config.yaml
+  # (c) Consistency self-check on the RESULTING file: aiployd refuses to
+  # start when mtls_mode is required with exposure public and no enrollment
+  # CIDRs — abort here, before any service is restarted.
+  eff_mode=$(aiploy_cfg_get mtls_mode /etc/aiploy/config.yaml)
+  eff_exposure=$(aiploy_cfg_get exposure /etc/aiploy/config.yaml)
+  eff_cidrs=$(aiploy_cfg_get mtls_enroll_cidrs /etc/aiploy/config.yaml)
+  if [ "$eff_mode" = required ] && [ "$eff_exposure" = public ] && [ -z "$eff_cidrs" ]; then
+    die "the resulting configuration is invalid: mtls_mode required + exposure public without mtls_enroll_cidrs (aiployd would refuse to start) — pass --mtls-enroll-cidrs CIDRS (nothing was restarted)"
+  fi
+  # aiploy-config-block-end
   # Credentials of a remote restic repository: root-only, never sourced.
   if [ -n "$RESTIC_ENV_FILE" ]; then
     if [ "$RESTIC_ENV_FILE" != "/etc/aiploy/restic.env" ]; then
@@ -1026,14 +1115,14 @@ if plan "systemd: caddy + aiployd"; then
   if [ -n "$RESOLVED_MTLS_MODE" ] && [ "$RESOLVED_MTLS_MODE" != off ]; then
     aiploy_check_traversable /var/lib/aiploy
     aiploy_check_traversable "$PKI_DIR"
-    if [ "$CA_OFFLINE" = 1 ]; then
-      aiploy_check_readable "$PKI_DIR/intermediate.key"
+    if [ "$CA_OFFLINE_EFF" = 1 ]; then
+      aiploy_check_readable "$CA_DIR_CFG/intermediate.key"
     fi
   fi
-  if [ "$CA_OFFLINE" = 1 ]; then
-    aiploy_check_readable "$PKI_DIR/root.crt"
-    aiploy_check_readable "$PKI_DIR/intermediate.crt"
-    aiploy_check_readable "$PKI_DIR/intermediate.key"
+  if [ "$CA_OFFLINE_EFF" = 1 ]; then
+    aiploy_check_readable "$CA_DIR_CFG/root.crt"
+    aiploy_check_readable "$CA_DIR_CFG/intermediate.crt"
+    aiploy_check_readable "$CA_DIR_CFG/intermediate.key"
   fi
   if [ ! -f /var/lib/aiploy/caddy/Caddyfile ]; then
     cat > /var/lib/aiploy/caddy/Caddyfile <<EOF
@@ -1153,11 +1242,12 @@ if [ -f "$BOOTSTRAP" ]; then
   cat "$BOOTSTRAP"
 fi
 CA_DIR=/var/lib/caddy/.local/share/caddy/pki/authorities/local
-if [ "$CA_OFFLINE" = 1 ] && [ -f "$PKI_DIR/root.crt" ]; then
-  # The installed offline root, not whatever a previous managed CA left.
-  FP=$(openssl x509 -in "$PKI_DIR/root.crt" -noout -fingerprint -sha256 | sed 's/.*=//')
+if [ "$CA_OFFLINE_EFF" = 1 ] && [ -f "$CA_DIR_CFG/root.crt" ]; then
+  # The effective offline root (installed this run or kept from the existing
+  # configuration) — printed only after the chain self-test has passed.
+  FP=$(openssl x509 -in "$CA_DIR_CFG/root.crt" -noout -fingerprint -sha256 | sed 's/.*=//')
   echo "CA fingerprint (SHA-256): $FP"
-  echo "Root-CA: http://ca.${DOMAIN}/root.crt (offline root: $PKI_DIR/root.crt, intermediate $PKI_DIR/intermediate.crt)"
+  echo "Root-CA: http://ca.${DOMAIN}/root.crt (offline root: $CA_DIR_CFG/root.crt, intermediate $CA_DIR_CFG/intermediate.crt)"
 elif [ -f "$CA_DIR/root.crt" ]; then
   FP=$(openssl x509 -in "$CA_DIR/root.crt" -noout -fingerprint -sha256 | sed 's/.*=//')
   echo "CA fingerprint (SHA-256): $FP"
