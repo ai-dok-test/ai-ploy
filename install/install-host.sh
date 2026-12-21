@@ -1033,9 +1033,12 @@ EOF
     # probe is retried.
     CHAIN_OK=""; STALE=""; LEAF_ISSUER=""; INT_SUBJECT=$(openssl x509 -in "$PKI_DIR/intermediate.crt" -noout -subject | sed 's/^subject=//')
     for _ in $(seq 1 30); do
-      OUT=$(openssl s_client -connect 127.0.0.1:443 -servername "ca.${DOMAIN}" -CAfile "$PKI_DIR/root.crt" -verify_return_error </dev/null 2>/dev/null)
+      # The first handshakes after the restart fail while Caddy issues the
+      # leaf (TLS internal error); openssl then exits non-zero, which must
+      # not abort the installer (set -e).
+      OUT=$(openssl s_client -connect 127.0.0.1:443 -servername "ca.${DOMAIN}" -CAfile "$PKI_DIR/root.crt" -verify_return_error </dev/null 2>/dev/null) || OUT=""
       if printf '%s\n' "$OUT" | grep -qE 'Verification: OK|Verify return code: 0 \(ok\)'; then
-        LEAF_ISSUER=$(printf '%s\n' "$OUT" | openssl x509 -noout -issuer 2>/dev/null | sed 's/^issuer=//')
+        LEAF_ISSUER=$(printf '%s\n' "$OUT" | openssl x509 -noout -issuer 2>/dev/null | sed 's/^issuer=//') || LEAF_ISSUER=""
         if [ "$LEAF_ISSUER" = "$INT_SUBJECT" ]; then CHAIN_OK=1; else STALE=1; fi
         break
       fi
