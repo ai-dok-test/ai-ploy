@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"aiploy/internal/pki"
@@ -62,7 +63,39 @@ func (c *Client) maybeRenew() error {
 // renewLocked performs the renewal (renewMu must be held): a fresh key, a
 // CSR through the normal client (current certificate + token), atomic
 // replacement of the local files, then a rebuilt transport.
+//
+// In-process concurrency is serialized by renewMu; concurrent PROCESSES
+// (CLI call and long-running MCP process on the same machine) are serialized
+// by an flock on a lock file next to the key: both files are written while
+// the lock is held, so a mismatched key/cert pair is impossible. After
+// taking the lock the freshness is re-checked — another process may have
+// renewed while we waited.
 func (c *Client) renewLocked() error {
+	if c.cfg.ClientKey == "" {
+		return fmt.Errorf("no client key configured")
+	}
+	lockPath := filepath.Join(filepath.Dir(c.cfg.ClientKey), ".client-renew.lock")
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("open renewal lock %s: %w", lockPath, err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("lock renewal (%s): %w", lockPath, err)
+	}
+	defer func() { _ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) }()
+
+	// Re-check under the lock: a concurrent process may have renewed while
+	// we waited, and the new certificate is already on disk.
+	if cert, err := pki.ParseCertificateFile(c.cfg.ClientCert); err == nil {
+		lifetime := cert.NotAfter.Sub(cert.NotBefore)
+		if lifetime > 0 && time.Until(cert.NotAfter)*3 >= lifetime {
+			// Fresh enough again — rebuild the transport with the new pair
+			// and be done.
+			return c.rebuildTransport()
+		}
+	}
+
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return err
@@ -99,7 +132,7 @@ func (c *Client) renewLocked() error {
 	if _, err := tls.X509KeyPair([]byte(out.Certificate), keyPEM); err != nil {
 		return fmt.Errorf("the renewed certificate does not match the new key: %w", err)
 	}
-	// Atomic replacement (temp + rename), key first.
+	// Atomic replacement (temp + rename), both while holding the lock.
 	if err := atomicWriteClientFile(c.cfg.ClientKey, keyPEM, 0o600); err != nil {
 		return err
 	}
@@ -107,6 +140,12 @@ func (c *Client) renewLocked() error {
 		return err
 	}
 	// Rebuild the transport with the fresh pair for every following request.
+	return c.rebuildTransport()
+}
+
+// rebuildTransport rebuilds the HTTP client with the key pair currently on
+// disk (used by the renewal and by the lock-contention shortcut above).
+func (c *Client) rebuildTransport() error {
 	tr, err := transportWithRoots(c.cfg.CAFile)
 	if err != nil {
 		return err

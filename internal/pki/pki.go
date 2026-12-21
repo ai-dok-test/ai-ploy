@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -275,13 +276,28 @@ func Fingerprint(certPEM []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return FingerprintCert(cert), nil
+	return "sha256:" + FingerprintCert(cert), nil
 }
 
-// FingerprintCert returns the fingerprint of a parsed certificate.
+// FingerprintCert returns the bare SHA-256 of the certificate: lowercase hex
+// without prefix or colons. This is exactly the value Caddy stamps into
+// X-Aiploy-Client-Fingerprint ({http.request.tls.client.fingerprint}, S-M-e)
+// and the form stored in client_certs.
 func FingerprintCert(cert *x509.Certificate) string {
 	sum := sha256.Sum256(cert.Raw)
-	return "sha256:" + hex.EncodeToString(sum[:])
+	return hex.EncodeToString(sum[:])
+}
+
+// NormalizeFingerprint strips an optional "sha256:" prefix (any case) and
+// lowercases, so a stored fingerprint always compares equal to the bare-hex
+// Caddy output — and a "sha256:"-prefixed value from a manual check still
+// matches.
+func NormalizeFingerprint(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 7 && strings.EqualFold(s[:7], "sha256:") {
+		s = s[7:]
+	}
+	return strings.ToLower(s)
 }
 
 // --- Verification ---
@@ -350,8 +366,8 @@ func VerifyChain(rootCertPEM, interCertPEM, interKeyPEM []byte) (Report, error) 
 	}); err != nil {
 		return rep, fmt.Errorf("pki: the intermediate does not verify against the root: %w", err)
 	}
-	rep.RootFingerprint = FingerprintCert(root)
-	rep.IntermediateFingerprint = FingerprintCert(inter)
+	rep.RootFingerprint = "sha256:" + FingerprintCert(root)
+	rep.IntermediateFingerprint = "sha256:" + FingerprintCert(inter)
 	rep.IntermediateNotAfter = inter.NotAfter
 	rep.DaysLeft = DaysLeft(inter)
 	if rep.DaysLeft < rotateWarningDays {

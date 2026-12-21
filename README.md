@@ -21,11 +21,11 @@ Hosting host (fresh Debian 13 / Ubuntu 24.04 machine):
 ```bash
 REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.2.0
 
-# Recommended: verify the installer itself before running it (Minisign,
-# public key from the release notes):
-curl -fsSL "$REL/install-host.sh" -o install-host.sh
-curl -fsSL "$REL/install-host.sh.minisig" -o install-host.sh.minisig
-minisign -Vm install-host.sh -x install-host.sh.minisig -P <release-public-key-line>
+# Verify the installer itself before running it — in `curl | bash` mode a
+# self-check is impossible, so fetch, verify, then run (public key from the
+# release notes):
+curl -fsSLO "$REL/install-host.sh" && curl -fsSLO "$REL/install-host.sh.minisig"
+minisign -Vm install-host.sh -x install-host.sh.minisig -P <release-public-key>
 bash install-host.sh --domain example.com --dns external --release "$REL"
 ```
 
@@ -39,10 +39,12 @@ match its checksum. Rehearse a machine without installing anything:
 bash install-host.sh --verify-only --release "$REL"        # exit 0/1, changes nothing
 ```
 
-Old releases without a signed manifest run only with both `--allow-unsigned` and
-`--release-version <tag>` (warning: the per-file `.sha256` sums then come from
-the same untrusted channel as the files). Details: `docs/runbook.md`,
-"Signed Releases".
+`--binary PATH` installs the local binary unverified (it never passes through
+the release channel); side assets fetched from `--release` are still verified
+against the signed manifest. Old releases without a signed manifest run only
+with both `--allow-unsigned` and `--release-version <tag>` (warning: the
+per-file `.sha256` sums then come from the same untrusted channel as the
+files). Details: `docs/runbook.md`, "Signed Releases".
 
 Off-host backups (optional, host installer): with `--offhost-target storage:/srv/aiploy/state`
 the platform state (database, master key, deploy keys, CA) is mirrored daily to
@@ -56,10 +58,9 @@ Agent machine:
 ```bash
 REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.2.0
 
-# Recommended: verify first, then run:
-curl -fsSL "$REL/install-agent.sh" -o install-agent.sh
-curl -fsSL "$REL/install-agent.sh.minisig" -o install-agent.sh.minisig
-minisign -Vm install-agent.sh -x install-agent.sh.minisig -P <release-public-key-line>
+# Verify first (curl | bash cannot self-check), then run:
+curl -fsSLO "$REL/install-agent.sh" && curl -fsSLO "$REL/install-agent.sh.minisig"
+minisign -Vm install-agent.sh -x install-agent.sh.minisig -P <release-public-key>
 bash install-agent.sh \
   --api https://api.example.com \
   --ca-fingerprint sha256:<fingerprint-from-host-installation> \

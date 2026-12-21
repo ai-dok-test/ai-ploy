@@ -68,6 +68,26 @@ die()  { printf 'FEHLER: %s\n' "$*" >&2; exit 1; }
 SUDO=""
 [ "$(id -u)" -ne 0 ] && SUDO="sudo"
 
+# Private per-run work directory (0700): no predictable root-owned paths in
+# /tmp that a local user could pre-create or swap between checksum check and
+# install. Everything downloaded lands here and is consumed in the same run;
+# nothing the installer needs later lives in it after its last use.
+AIPLOY_WORK_DIR=""
+aiploy_workdir() {
+  if [ -z "$AIPLOY_WORK_DIR" ]; then
+    AIPLOY_WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/aiploy-work.XXXXXX") \
+      || die "cannot create a private work directory"
+    chmod 700 "$AIPLOY_WORK_DIR" || die "cannot secure the private work directory"
+  fi
+}
+aiploy_cleanup() {
+  if [ -n "${AIPLOY_WORK_DIR:-}" ]; then rm -rf "$AIPLOY_WORK_DIR"; fi
+  if [ -n "${AIPLOY_VERIFY_DIR:-}" ]; then rm -rf "$AIPLOY_VERIFY_DIR"; fi
+}
+trap aiploy_cleanup EXIT
+trap 'aiploy_cleanup; exit 130' INT
+trap 'aiploy_cleanup; exit 143' TERM
+
 # --- Signed release verification (C2) -------------------------------------
 #
 # A release is only used when
@@ -111,7 +131,6 @@ aiploy_verify_manifest() {
     || die "minisign is required to verify signed releases (apt-get install minisign)"
   local man sig want key ok got
   AIPLOY_VERIFY_DIR=$(mktemp -d "${TMPDIR:-/tmp}/aiploy-verify.XXXXXX")
-  trap 'rm -rf "$AIPLOY_VERIFY_DIR"' EXIT
   man="$AIPLOY_VERIFY_DIR/SHA256SUMS" sig="$AIPLOY_VERIFY_DIR/SHA256SUMS.minisig"
   if ! curl -fsSL --max-time 60 "$RELEASE_URL/SHA256SUMS" -o "$man" 2>/dev/null; then
     # No manifest at all: an unsigned legacy release (per-binary .sha256 only).
@@ -158,6 +177,11 @@ aiploy_verify_manifest() {
 
 aiploy_fetch() { # aiploy_fetch ASSET DEST — only download what the signed manifest vouches for
   local asset="$1" dest="$2" want got
+  # Manifest entries are flat, safe file names; anything else (path separators,
+  # "..", spaces, leading '-' or '.') is refused before any download or write.
+  case "$asset" in
+    ''|-*|.*|*..*|*[!A-Za-z0-9._-]*) die "manifest entry '$asset' has an unsafe file name — refusing" ;;
+  esac
   [ -n "$AIPLOY_MANIFEST" ] || die "internal: no verified release manifest"
   want=$(awk -v f="$asset" '$2 == f && length($1) == 64 && $1 ~ /^[0-9a-f]+$/ { print $1; ok = 1 } END { exit ok ? 0 : 1 }' "$AIPLOY_MANIFEST") \
     || die "asset '$asset' is not listed in the signed manifest — refusing (unlisted asset)"
@@ -170,8 +194,15 @@ aiploy_fetch() { # aiploy_fetch ASSET DEST — only download what the signed man
 
 aiploy_verify_only() {
   aiploy_verify_manifest
-  local hash asset n=0 arch
+  local hash asset n=0 arch req
+  arch=$(dpkg --print-architecture 2>/dev/null) || arch=$(uname -m | sed 's/^x86_64$/amd64/;s/^aarch64$/arm64/')
   if [ "$AIPLOY_SIGNED" = 1 ]; then
+    # Everything an installation would fetch must be listed in the manifest —
+    # an unlisted asset is a hard failure, checked before any download.
+    for req in "aiploy-$arch" agents-snippet.md aiploy-skill.md orchestrator-append.md; do
+      awk -v f="$req" '$2 == f { found = 1 } END { exit found ? 0 : 1 }' "$AIPLOY_MANIFEST" \
+        || die "required asset '$req' is not listed in the signed manifest — refusing (unlisted asset)"
+    done
     # Signed path: check every asset the manifest vouches for (superset of
     # what an installation would download).
     while read -r hash asset; do
@@ -185,7 +216,6 @@ aiploy_verify_only() {
     info "verified $n release assets against the signed manifest"
   else
     # Legacy path: same files and the same (weaker) checks as an installation.
-    arch=$(dpkg --print-architecture 2>/dev/null) || arch=$(uname -m | sed 's/^x86_64$/amd64/;s/^aarch64$/arm64/')
     info "legacy check: aiploy-$arch against its per-file .sha256 (unsigned release)"
     curl -fsSL --max-time 300 "$RELEASE_URL/aiploy-$arch" -o "$AIPLOY_VERIFY_DIR/aiploy-$arch" \
       || die "could not download aiploy-$arch"
@@ -317,16 +347,17 @@ if [ -n "$BINARY" ]; then
   install -m 0755 "$BINARY" "$BIN_DIR/aiploy"
 elif [ -n "$RELEASE_URL" ]; then
   ARCH=$(dpkg --print-architecture)
+  aiploy_workdir
   if [ "$AIPLOY_SIGNED" = 1 ]; then
     # Signed path: the manifest vouches for the asset (listed + checksum).
-    aiploy_fetch "aiploy-$ARCH" "/tmp/aiploy-$ARCH"
+    aiploy_fetch "aiploy-$ARCH" "$AIPLOY_WORK_DIR/aiploy-$ARCH"
   else
     # Legacy path: per-file checksum from the same untrusted channel.
-    curl -fsSL "$RELEASE_URL/aiploy-$ARCH" -o "/tmp/aiploy-$ARCH"
-    curl -fsSL "$RELEASE_URL/aiploy-$ARCH.sha256" -o "/tmp/aiploy-$ARCH.sha256" || die "checksum missing (aiploy-$ARCH.sha256) — installation aborted"
-    (cd /tmp && sha256sum -c "aiploy-$ARCH.sha256") || die "checksum mismatch — installation aborted"
+    curl -fsSL "$RELEASE_URL/aiploy-$ARCH" -o "$AIPLOY_WORK_DIR/aiploy-$ARCH"
+    curl -fsSL "$RELEASE_URL/aiploy-$ARCH.sha256" -o "$AIPLOY_WORK_DIR/aiploy-$ARCH.sha256" || die "checksum missing (aiploy-$ARCH.sha256) — installation aborted"
+    (cd "$AIPLOY_WORK_DIR" && sha256sum -c "aiploy-$ARCH.sha256") || die "checksum mismatch — installation aborted"
   fi
-  install -m 0755 "/tmp/aiploy-$ARCH" "$BIN_DIR/aiploy"; rm -f "/tmp/aiploy-$ARCH"
+  install -m 0755 "$AIPLOY_WORK_DIR/aiploy-$ARCH" "$BIN_DIR/aiploy"; rm -f "$AIPLOY_WORK_DIR/aiploy-$ARCH"
 else
   die "--binary or --release is required"
 fi
@@ -375,18 +406,20 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo
 if [ -f "$SCRIPT_DIR/agents-snippet.md" ]; then
   AGENT_SNIPPET="$SCRIPT_DIR/agents-snippet.md"
 elif [ -n "$RELEASE_URL" ] && [ "$AIPLOY_SIGNED" = 1 ]; then
-  aiploy_fetch agents-snippet.md /tmp/aiploy-agents-snippet.md
-  AGENT_SNIPPET=/tmp/aiploy-agents-snippet.md
-elif [ -n "$RELEASE_URL" ] && curl -fsSL --max-time 20 "$RELEASE_URL/agents-snippet.md" -o /tmp/aiploy-agents-snippet.md 2>/dev/null; then
-  AGENT_SNIPPET=/tmp/aiploy-agents-snippet.md
+  aiploy_workdir
+  aiploy_fetch agents-snippet.md "$AIPLOY_WORK_DIR/agents-snippet.md"
+  AGENT_SNIPPET="$AIPLOY_WORK_DIR/agents-snippet.md"
+elif [ -n "$RELEASE_URL" ] && { aiploy_workdir; curl -fsSL --max-time 20 "$RELEASE_URL/agents-snippet.md" -o "$AIPLOY_WORK_DIR/agents-snippet.md" 2>/dev/null; }; then
+  AGENT_SNIPPET="$AIPLOY_WORK_DIR/agents-snippet.md"
 fi
 if [ -f "$SCRIPT_DIR/skills/aiploy/SKILL.md" ]; then
   AGENT_SKILL="$SCRIPT_DIR/skills/aiploy/SKILL.md"
 elif [ -n "$RELEASE_URL" ] && [ "$AIPLOY_SIGNED" = 1 ]; then
-  aiploy_fetch aiploy-skill.md /tmp/aiploy-skill.md
-  AGENT_SKILL=/tmp/aiploy-skill.md
-elif [ -n "$RELEASE_URL" ] && curl -fsSL --max-time 20 "$RELEASE_URL/aiploy-skill.md" -o /tmp/aiploy-skill.md 2>/dev/null; then
-  AGENT_SKILL=/tmp/aiploy-skill.md
+  aiploy_workdir
+  aiploy_fetch aiploy-skill.md "$AIPLOY_WORK_DIR/aiploy-skill.md"
+  AGENT_SKILL="$AIPLOY_WORK_DIR/aiploy-skill.md"
+elif [ -n "$RELEASE_URL" ] && { aiploy_workdir; curl -fsSL --max-time 20 "$RELEASE_URL/aiploy-skill.md" -o "$AIPLOY_WORK_DIR/aiploy-skill.md" 2>/dev/null; }; then
+  AGENT_SKILL="$AIPLOY_WORK_DIR/aiploy-skill.md"
 fi
 if [ -n "$AGENT_SNIPPET" ]; then
   python3 - "$AGENT_SNIPPET" "$HOME/.config/opencode/AGENTS.md" <<'PY'
@@ -425,10 +458,11 @@ ORCH_APPEND=""
 if [ -f "$SCRIPT_DIR/orchestrator-append.md" ]; then
   ORCH_APPEND="$SCRIPT_DIR/orchestrator-append.md"
 elif [ -n "$RELEASE_URL" ] && [ "$AIPLOY_SIGNED" = 1 ]; then
-  aiploy_fetch orchestrator-append.md /tmp/aiploy-orchestrator-append.md
-  ORCH_APPEND=/tmp/aiploy-orchestrator-append.md
-elif [ -n "$RELEASE_URL" ] && curl -fsSL --max-time 20 "$RELEASE_URL/orchestrator-append.md" -o /tmp/aiploy-orchestrator-append.md 2>/dev/null; then
-  ORCH_APPEND=/tmp/aiploy-orchestrator-append.md
+  aiploy_workdir
+  aiploy_fetch orchestrator-append.md "$AIPLOY_WORK_DIR/orchestrator-append.md"
+  ORCH_APPEND="$AIPLOY_WORK_DIR/orchestrator-append.md"
+elif [ -n "$RELEASE_URL" ] && { aiploy_workdir; curl -fsSL --max-time 20 "$RELEASE_URL/orchestrator-append.md" -o "$AIPLOY_WORK_DIR/orchestrator-append.md" 2>/dev/null; }; then
+  ORCH_APPEND="$AIPLOY_WORK_DIR/orchestrator-append.md"
 fi
 if [ -n "$ORCH_APPEND" ]; then
   mkdir -p "$HOME/.config/opencode/oh-my-opencode-slim"

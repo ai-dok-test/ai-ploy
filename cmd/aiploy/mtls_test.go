@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -433,5 +434,66 @@ func TestMTLSEnrollEndToEnd(t *testing.T) {
 	t.Setenv("AIPLOY_CONFIG", filepath.Join(dir, "missing.json"))
 	if code := mtlsEnroll([]string{"--enroll-token-file", tokenFile}); code != 2 {
 		t.Fatalf("enroll without URL exit = %d, want 2", code)
+	}
+}
+
+// TestConcurrentRenewalLeavesConsistentPair: two clients (like a CLI call
+// and the long-running MCP process) share the key pair; forced renewals are
+// serialized by the lock file so the final pair on disk is always
+// consistent.
+func TestConcurrentRenewalLeavesConsistentPair(t *testing.T) {
+	f := newMTLSAPIFixture(t)
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "client.crt")
+	keyPath := filepath.Join(dir, "client.key")
+	issueTestClientCert(t, f.pkiDir, certPath, keyPath, 10*time.Minute) // below the threshold
+
+	cfg := ClientConfig{API: f.server.URL, Token: "tok", ClientCert: certPath, ClientKey: keyPath}
+	clientA, err := newClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientB, err := newClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i, c := range []*Client{clientA, clientB} {
+		wg.Add(1)
+		go func(i int, c *Client) {
+			defer wg.Done()
+			errs[i] = c.maybeRenew()
+		}(i, c)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("renewal %d: %v", i, err)
+		}
+	}
+	// The pair on disk is consistent and fresh (well above the threshold).
+	certPEM, _ := os.ReadFile(certPath)
+	keyPEM, _ := os.ReadFile(keyPath)
+	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
+		t.Fatalf("the pair after concurrent renewals does not load: %v", err)
+	}
+	cert, err := pki.ParseCertificateFile(certPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lifetime := cert.NotAfter.Sub(cert.NotBefore)
+	if time.Until(cert.NotAfter)*3 < lifetime {
+		t.Fatal("the certificate on disk is still close to expiry (the second process should have skipped its renewal)")
+	}
+	// The lock file exists next to the key and no temp files remain.
+	if _, err := os.Stat(filepath.Join(dir, ".client-renew.lock")); err != nil {
+		t.Fatalf("the renewal lock file is missing: %v", err)
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp") {
+			t.Fatalf("temp file left behind: %s", e.Name())
+		}
 	}
 }

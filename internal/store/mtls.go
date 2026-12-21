@@ -177,6 +177,13 @@ func (s *Store) RedeemEnrollToken(rec EnrollToken, cert ClientCert) (evicted []s
 	if n, _ := res.RowsAffected(); n != 1 {
 		return nil, ErrEnrollTokenUsed
 	}
+	// Token liveness: the bound API token must still exist, be unrevoked and
+	// unexpired at redemption time — a token revoked moments ago must not
+	// mint one last certificate through its (not yet pruned) enrollment
+	// token.
+	if err := checkAPITokenAlive(ctx, conn, cert.TokenID); err != nil {
+		return nil, err
+	}
 	evicted, err = enforceCertCap(ctx, conn, cert.TokenID)
 	if err != nil {
 		return nil, err
@@ -222,6 +229,27 @@ func (s *Store) EnrollClientCert(cert ClientCert) (evicted []string, err error) 
 	}
 	committed = true
 	return evicted, nil
+}
+
+// checkAPITokenAlive verifies that the API token bound to an enrollment (or
+// certificate) still exists, is not revoked and is not expired. Any problem
+// maps to ErrEnrollTokenUsed so the caller answers 401 invalid_enroll_token.
+func checkAPITokenAlive(ctx context.Context, conn *sql.Conn, tokenID string) error {
+	var revokedAt, expiresAt sql.NullString
+	err := conn.QueryRowContext(ctx, `SELECT revoked_at, expires_at FROM tokens WHERE id=?`, tokenID).Scan(&revokedAt, &expiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrEnrollTokenUsed
+	}
+	if err != nil {
+		return err
+	}
+	if revokedAt.Valid && revokedAt.String != "" {
+		return ErrEnrollTokenUsed
+	}
+	if expiresAt.Valid && expiresAt.String != "" && expiresAt.String < now() {
+		return ErrEnrollTokenUsed
+	}
+	return nil
 }
 
 // enforceCertCap revokes the oldest active certificates of a token until
@@ -319,6 +347,15 @@ func scanClientCerts(rows *sql.Rows, err error) ([]ClientCert, error) {
 func (s *Store) CountActiveClientCerts(tokenID string) (int, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM client_certs WHERE token_id=? AND revoked_at=''`, tokenID).Scan(&n)
+	return n, err
+}
+
+// CountClientCerts counts all client certificate rows (for the startup
+// check: certificates without their issuing client CA are invalid after a
+// restore).
+func (s *Store) CountClientCerts() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM client_certs`).Scan(&n)
 	return n, err
 }
 

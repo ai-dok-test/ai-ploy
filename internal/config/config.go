@@ -22,10 +22,6 @@ type Config struct {
 	// CA, the default) or "offline" (an operator root with a host-only
 	// intermediate in ca_dir). An unknown value is a start-up error.
 	CAMode string `yaml:"ca_mode"`
-	// CAPublicDir is the directory that the ca.<domain> site serves. It
-	// contains only the root certificate; ca_dir may hold private keys and
-	// is never served.
-	CAPublicDir string `yaml:"ca_public_dir"`
 	// EnrollListen is the loopback listener of the mTLS enrollment API
 	// (phase C2). It is a separate listener behind enroll.<domain>.
 	EnrollListen string `yaml:"enroll_listen"`
@@ -103,7 +99,6 @@ func Defaults() Config {
 		CaddyConfigPath:  "/var/lib/aiploy/caddy/Caddyfile",
 		CADir:            managedCADir,
 		CAMode:           CAModeManaged,
-		CAPublicDir:      "/var/lib/aiploy/ca-public",
 		EnrollListen:     "127.0.0.1:8081",
 		PKIDir:           "/var/lib/aiploy/pki",
 		MTLSMode:         MTLSOff,
@@ -178,8 +173,6 @@ func Load(path string) (Config, error) {
 				cfg.CADir = v
 			case "ca_mode":
 				cfg.CAMode = v
-			case "ca_public_dir":
-				cfg.CAPublicDir = v
 			case "enroll_listen":
 				cfg.EnrollListen = v
 			case "pki_dir":
@@ -233,9 +226,6 @@ func Load(path string) (Config, error) {
 	if v := os.Getenv("AIPLOY_CA_MODE"); v != "" {
 		cfg.CAMode = v
 	}
-	if v := os.Getenv("AIPLOY_CA_PUBLIC_DIR"); v != "" {
-		cfg.CAPublicDir = v
-	}
 	if v := os.Getenv("AIPLOY_ENROLL_LISTEN"); v != "" {
 		cfg.EnrollListen = v
 	}
@@ -281,12 +271,13 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
-// Validate checks the CA configuration. An unknown ca_mode is an error (not
-// a silent default), and the offline mode requires a ca_dir of its own that
-// contains readable root.crt, intermediate.crt and intermediate.key — this
-// checks readability, aiployd additionally checks the cryptographic
-// consistency (pki.VerifyChain) before the first proxy reload.
+// Validate checks the whole configuration fail-closed. Both CA modes run the
+// mTLS checks (an offline installation is exactly the configuration that
+// enables mTLS), and every value that is interpolated into the Caddyfile is
+// checked for the hostname/path charset: an unusable value is a start-up
+// error, not a broken reload.
 func (c Config) Validate() error {
+	// --- ca_mode ---
 	switch c.CAMode {
 	case CAModeManaged:
 		// nothing to check
@@ -305,12 +296,11 @@ func (c Config) Validate() error {
 			}
 			f.Close()
 		}
-		return nil
 	default:
 		return fmt.Errorf("ca_mode must be %s or %s, got %q (config or AIPLOY_CA_MODE)", CAModeManaged, CAModeOffline, c.CAMode)
 	}
-	// The mTLS settings fail closed: an unknown mode, an out-of-range TTL or
-	// an unparsable CIDR is a start-up error, never a silent default.
+
+	// --- mTLS: checked in both CA modes ---
 	switch c.MTLSMode {
 	case MTLSOff, MTLSOptional, MTLSRequired:
 	default:
@@ -327,6 +317,89 @@ func (c Config) Validate() error {
 	}
 	if c.MTLSMode == MTLSRequired && c.Exposure == "public" && len(cidrs) == 0 {
 		return fmt.Errorf("mtls_enroll_cidrs is mandatory when mtls_mode is %s and exposure is public (otherwise the enrollment host is reachable from anywhere)", MTLSRequired)
+	}
+	// The binding and the CIDR filter rely on loopback-only listeners: a
+	// remote client could not set the identity headers on a loopback
+	// listener, so they are only trusted there.
+	if c.MTLSEnabled() && !isLoopbackListen(c.Listen) {
+		return fmt.Errorf("listen must be a loopback address (%s, ::1 or localhost) when mtls_mode is %s, got %q", "127.0.0.1", c.MTLSMode, c.Listen)
+	}
+	if !isLoopbackListen(c.EnrollListen) {
+		return fmt.Errorf("enroll_listen must always be a loopback address (127.0.0.1, ::1 or localhost), got %q", c.EnrollListen)
+	}
+
+	// --- Values interpolated into the Caddyfile (no whitespace/newlines) ---
+	if c.Domain != "" && !validHostname(c.Domain) {
+		return fmt.Errorf("domain %q is not a valid hostname (labels of letters, digits and hyphens)", c.Domain)
+	}
+	for name, addr := range map[string]string{"listen": c.Listen, "enroll_listen": c.EnrollListen} {
+		if strings.ContainsAny(addr, " \t\r\n") {
+			return fmt.Errorf("%s must not contain whitespace: %q", name, addr)
+		}
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			return fmt.Errorf("%s must be host:port: %q (%v)", name, addr, err)
+		}
+	}
+	for name, p := range map[string]string{
+		"ca_dir":             c.CADir,
+		"pki_dir":            c.PKIDir,
+		"caddy_config_path":  c.CaddyConfigPath,
+		"caddy_admin_socket": c.CaddyAdminSock,
+	} {
+		if err := validCaddyPath(name, p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// isLoopbackListen reports whether "host:port" is a loopback listener
+// (127.0.0.1, ::1 or the localhost name). An unparsable value is not
+// loopback.
+func isLoopbackListen(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// validHostname checks the hostname charset of the domain: labels of
+// letters, digits and hyphens (no underscores, spaces, wildcards or empty
+// labels).
+func validHostname(domain string) bool {
+	domain = strings.TrimSuffix(domain, ".")
+	if domain == "" {
+		return false
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+		if strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
+		}
+	}
+	return true
+}
+
+// validCaddyPath rejects values that would break the Caddyfile interpolation
+// (whitespace of any kind forces quoting games) or that are empty.
+func validCaddyPath(name, value string) error {
+	if value == "" {
+		return fmt.Errorf("%s must not be empty", name)
+	}
+	if strings.ContainsAny(value, " \t\r\n") {
+		return fmt.Errorf("%s must not contain whitespace (it is interpolated into the Caddyfile): %q", name, value)
 	}
 	return nil
 }
@@ -353,10 +426,6 @@ func (c Config) MTLSEnabled() bool {
 func (c Config) CertTTL() time.Duration {
 	return time.Duration(c.MTLSCertTTLHours) * time.Hour
 }
-
-// CAPublicRootPath is the published root certificate that the ca.<domain>
-// site serves.
-func (c Config) CAPublicRootPath() string { return filepath.Join(c.CAPublicDir, "root.crt") }
 
 // parseIntOrZero parses an integer. An invalid value becomes 0, which the
 // normalizers of the monitoring settings turn into the default.

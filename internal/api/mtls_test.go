@@ -5,6 +5,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -127,7 +128,8 @@ func (e *mtlsEnv) doEnroll(t *testing.T, method, path string, body any) (int, ma
 }
 
 // seedCert inserts a client certificate row and returns its decimal serial
-// (what Caddy would stamp).
+// (what Caddy would stamp). The fingerprint is bare hex — what the issuer
+// (pki.FingerprintCert) and Caddy produce.
 func seedCert(t *testing.T, st *store.Store, tokenID string, notAfter time.Time, revoked bool) (serialHex, decimal string) {
 	t.Helper()
 	n, err := rand.Int(rand.Reader, big.NewInt(1<<62))
@@ -140,7 +142,7 @@ func seedCert(t *testing.T, st *store.Store, tokenID string, notAfter time.Time,
 		Serial:      serial,
 		TokenID:     tokenID,
 		Label:       "test",
-		Fingerprint: "sha256:" + strings.Repeat("f", 64),
+		Fingerprint: strings.Repeat("f", 64),
 		IssuedAt:    time.Now().UTC().Format(time.RFC3339),
 		NotAfter:    notAfter.UTC().Format(time.RFC3339),
 	}
@@ -694,5 +696,223 @@ func TestMTLSTokenRevocationCascades(t *testing.T) {
 	code, _ = e.doH(t, "GET", "/v1/whoami", e.agent, map[string]string{"X-Aiploy-Client-Serial": decimal}, nil)
 	if code != 401 {
 		t.Fatalf("whoami after cascade code=%d, want 401", code)
+	}
+}
+
+// The fingerprint of Caddy is bare lowercase hex (S-M-e); the binding must
+// accept exactly that, and a "sha256:"-prefixed variant from a manual check
+// must match as well.
+func TestMTLSFingerprintFormats(t *testing.T) {
+	e := setupMTLS(t, config.MTLSRequired)
+	serial, decimal := seedCert(t, e.st, e.tokenID, time.Now().Add(time.Hour), false)
+	stored, _ := e.st.ClientCertBySerial(serial)
+	// The stored value is bare hex (what the issuer computed).
+	if strings.HasPrefix(stored.Fingerprint, "sha256:") {
+		t.Fatalf("the stored fingerprint must be bare hex, got %q", stored.Fingerprint)
+	}
+	cases := map[string]string{
+		"bare hex (literal Caddy output)": stored.Fingerprint,
+		"sha256:-prefixed (manual check)": "sha256:" + stored.Fingerprint,
+		"uppercase with prefix":           "SHA256:" + strings.ToUpper(stored.Fingerprint),
+	}
+	for name, fp := range cases {
+		code, m := e.doH(t, "GET", "/v1/whoami", e.agent, map[string]string{
+			"X-Aiploy-Client-Serial":      decimal,
+			"X-Aiploy-Client-Fingerprint": fp,
+		}, nil)
+		if code != 200 {
+			t.Errorf("%s: code = %d (m=%v), want 200", name, code, m)
+		}
+	}
+	// A mismatching bare hex is still rejected.
+	code, _ := e.doH(t, "GET", "/v1/whoami", e.agent, map[string]string{
+		"X-Aiploy-Client-Serial":      decimal,
+		"X-Aiploy-Client-Fingerprint": strings.Repeat("0", 64),
+	}, nil)
+	if code != 401 {
+		t.Fatalf("wrong bare-hex fingerprint code = %d, want 401", code)
+	}
+}
+
+// The enrollment endpoint caps request bodies at 16 KiB: a bigger body is
+// rejected before any credential check.
+func TestMTLSEnrollBodyLimit(t *testing.T) {
+	e := setupMTLS(t, config.MTLSRequired)
+	big := strings.Repeat("a", 17<<10) // 17 KiB
+	code, m := e.doEnroll(t, "POST", "/v1/mtls/enroll", map[string]any{
+		"enroll_token": "enr_x_y", "csr": big,
+	})
+	if code != 400 && code != 413 {
+		t.Fatalf("oversized body code = %d (m=%v), want 400/413", code, m)
+	}
+	// A body within the limit passes the body check (and fails later on the
+	// credential, which is the expected order).
+	code, _ = e.doEnroll(t, "POST", "/v1/mtls/enroll", map[string]any{
+		"enroll_token": "enr_x_y", "csr": "small",
+	})
+	if code != 401 {
+		t.Fatalf("small body code = %d, want 401 (invalid token)", code)
+	}
+}
+
+// The enroll listener rate-limits per source IP: the 11th request within a
+// minute is a 429.
+func TestMTLSEnrollRateLimit(t *testing.T) {
+	e := setupMTLS(t, config.MTLSRequired)
+	var lastCode int
+	for i := 0; i < 11; i++ {
+		code, _ := e.doEnroll(t, "POST", "/v1/mtls/enroll", map[string]any{
+			"enroll_token": "enr_ratelimit_" + serialOf(i), "csr": "x",
+		})
+		lastCode = code
+	}
+	if lastCode != 429 {
+		t.Fatalf("the 11th enroll attempt code = %d, want 429", lastCode)
+	}
+	// The error names the rate limit.
+	code, m := e.doEnroll(t, "POST", "/v1/mtls/enroll", map[string]any{"enroll_token": "enr_x_y", "csr": "x"})
+	if code != 429 {
+		t.Fatalf("code = %d, want 429", code)
+	}
+	if errObj, _ := m["error"].(map[string]any); errObj == nil || errObj["code"] != "rate_limited" {
+		t.Fatalf("error code = %v, want rate_limited", m["error"])
+	}
+}
+
+// serialOf builds a short unique suffix for rate-limit requests.
+func serialOf(i int) string {
+	return fmt.Sprintf("%02d", i)
+}
+
+// With mtls_mode off no mTLS endpoint is live: all answer 409 mtls_disabled.
+func TestMTLSEndpointsDisabledWhenOff(t *testing.T) {
+	e := setupMTLS(t, config.MTLSOff)
+	// The enroll listener.
+	if code, m := e.doEnroll(t, "POST", "/v1/mtls/enroll", map[string]any{"enroll_token": "x", "csr": "y"}); code != 409 {
+		t.Fatalf("enroll while off code = %d (m=%v), want 409", code, m)
+	}
+	// The main listener endpoints (auth first, then 409).
+	if code, m := e.do(t, "POST", "/v1/mtls/enroll-tokens", e.oper, map[string]any{"token_id": e.tokenID}); code != 409 {
+		t.Fatalf("enroll-tokens while off code = %d (m=%v), want 409", code, m)
+	}
+	if code, m := e.do(t, "POST", "/v1/mtls/renew", e.agent, map[string]any{"csr": "x"}); code != 409 {
+		t.Fatalf("renew while off code = %d (m=%v), want 409", code, m)
+	}
+	if code, m := e.do(t, "GET", "/v1/mtls/certs", e.oper, nil); code != 409 {
+		t.Fatalf("certs while off code = %d (m=%v), want 409", code, m)
+	}
+	if code, m := e.do(t, "DELETE", "/v1/mtls/certs/ab01", e.oper, nil); code != 409 {
+		t.Fatalf("revoke while off code = %d (m=%v), want 409", code, m)
+	}
+	// The error code is mtls_disabled everywhere.
+	for _, m := range []map[string]any{nil} {
+		_ = m
+	}
+	code, m := e.doEnroll(t, "POST", "/v1/mtls/enroll", map[string]any{"enroll_token": "x", "csr": "y"})
+	if errObj, _ := m["error"].(map[string]any); code != 409 || errObj == nil || errObj["code"] != "mtls_disabled" {
+		t.Fatalf("enroll while off = %d %v, want 409 mtls_disabled", code, m)
+	}
+}
+
+// The cap eviction is audited as mtls.evict with the evicted serials (enroll
+// path). Renew shares the store path.
+func TestMTLSCapEvictionAudited(t *testing.T) {
+	e := setupMTLS(t, config.MTLSRequired)
+	base := time.Now().Add(-2 * time.Hour)
+	for i := 1; i <= store.MaxActiveClientCerts; i++ {
+		c := store.ClientCert{
+			Serial:      big.NewInt(int64(i)).Text(16),
+			TokenID:     e.tokenID,
+			Fingerprint: "sha256:" + strings.Repeat("f", 64),
+			IssuedAt:    base.Add(time.Duration(i) * time.Second).UTC().Format(time.RFC3339),
+			NotAfter:    time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
+		}
+		if _, err := e.st.EnrollClientCert(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Mint an enrollment token and enroll the 11th certificate.
+	code, m := e.do(t, "POST", "/v1/mtls/enroll-tokens", e.oper, map[string]any{"token_id": e.tokenID})
+	if code != 201 {
+		t.Fatalf("enroll-tokens code=%d m=%v", code, m)
+	}
+	secret, _ := m["enroll_token"].(string)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrPEM, err := pki.NewCSRPEM(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _ = e.doEnroll(t, "POST", "/v1/mtls/enroll", map[string]any{"enroll_token": secret, "csr": string(csrPEM)})
+	if code != 201 {
+		t.Fatalf("the 11th enrollment code = %d, want 201 (the cap evicts)", code)
+	}
+	entries, _ := e.st.ListAudit(100)
+	found := false
+	for _, entry := range entries {
+		if entry["action"] == "mtls.evict" {
+			if resource, _ := entry["resource"].(string); strings.Contains(resource, big.NewInt(1).Text(16)) {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatal("mtls.evict with the evicted oldest serial is missing")
+	}
+	// The renewal path shares the store logic; verify the second eviction:
+	// the 12th certificate evicts serial "2".
+	code, m = e.do(t, "POST", "/v1/mtls/enroll-tokens", e.oper, map[string]any{"token_id": e.tokenID})
+	if code != 201 {
+		t.Fatal("enroll-tokens failed")
+	}
+	secret3, _ := m["enroll_token"].(string)
+	key2, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	csr2, _ := pki.NewCSRPEM(key2)
+	code, _ = e.doEnroll(t, "POST", "/v1/mtls/enroll", map[string]any{"enroll_token": secret3, "csr": string(csr2)})
+	if code != 201 {
+		t.Fatalf("the 12th enrollment code = %d, want 201", code)
+	}
+	entries, _ = e.st.ListAudit(100)
+	found2 := false
+	for _, entry := range entries {
+		if entry["action"] == "mtls.evict" {
+			if resource, _ := entry["resource"].(string); strings.Contains(resource, big.NewInt(2).Text(16)) {
+				found2 = true
+			}
+		}
+	}
+	if !found2 {
+		t.Fatal("the second eviction (serial 2) was not audited")
+	}
+}
+
+// An enrollment whose API token is revoked between minting and redemption is
+// refused at the API layer (401 invalid_enroll_token), not silently issued.
+func TestMTLSEnrollAfterTokenRevocation(t *testing.T) {
+	e := setupMTLS(t, config.MTLSRequired)
+	code, m := e.do(t, "POST", "/v1/mtls/enroll-tokens", e.oper, map[string]any{"token_id": e.tokenID})
+	if code != 201 {
+		t.Fatalf("enroll-tokens code=%d", code)
+	}
+	secret, _ := m["enroll_token"].(string)
+	// The operator revokes the bound API token.
+	if code, _ := e.do(t, "DELETE", "/v1/tokens/"+e.tokenID, e.oper, nil); code != 200 {
+		t.Fatal("token revoke failed")
+	}
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	csrPEM, _ := pki.NewCSRPEM(key)
+	code, m = e.doEnroll(t, "POST", "/v1/mtls/enroll", map[string]any{"enroll_token": secret, "csr": string(csrPEM)})
+	if code != 401 {
+		t.Fatalf("enroll after token revocation code = %d (m=%v), want 401", code, m)
+	}
+	if errObj, _ := m["error"].(map[string]any); errObj == nil || errObj["code"] != "invalid_enroll_token" {
+		t.Fatalf("error code = %v, want invalid_enroll_token", m["error"])
+	}
+	// No certificate was issued.
+	certs, _ := e.st.ListClientCerts(10)
+	if len(certs) != 0 {
+		t.Fatalf("certificates were issued for a revoked token: %d", len(certs))
 	}
 }

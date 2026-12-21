@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"aiploy/internal/config"
@@ -86,6 +87,28 @@ func (e testEnv) do(t *testing.T, method, path, token string, body any) (int, ma
 	var m map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&m)
 	return resp.StatusCode, m
+}
+
+// TestSecretBodyLimit: authenticated endpoints accept large values (a secret
+// can be a key or a configuration blob) up to maxJSONBytes; beyond that the
+// body is refused. The enrollment endpoint has its own, much smaller limit
+// (TestMTLSEnrollBodyLimit).
+func TestSecretBodyLimit(t *testing.T) {
+	e := setup(t)
+	if code, _ := e.do(t, "POST", "/v1/projects", e.agent, map[string]any{"name": "shop", "repo_url": "/tmp/shop"}); code != 201 {
+		t.Fatalf("create project code=%d", code)
+	}
+	if code, _ := e.do(t, "POST", "/v1/projects/shop/environments/dev", e.agent, map[string]any{}); code != 201 {
+		t.Fatalf("env dev code=%d", code)
+	}
+	big := strings.Repeat("x", 64<<10)
+	if code, m := e.do(t, "PUT", "/v1/projects/shop/environments/dev/secrets", e.agent, map[string]any{"secrets": map[string]any{"BIG": big}}); code != 200 {
+		t.Fatalf("64 KiB secret code=%d m=%v", code, m)
+	}
+	huge := strings.Repeat("x", 2<<20)
+	if code, _ := e.do(t, "PUT", "/v1/projects/shop/environments/dev/secrets", e.agent, map[string]any{"secrets": map[string]any{"HUGE": huge}}); code != 413 && code != 400 {
+		t.Fatalf("2 MiB secret code=%d, expected 413 or 400", code)
+	}
 }
 
 func TestPingAndAuth(t *testing.T) {

@@ -48,21 +48,23 @@ func TestRenderBasicAuth(t *testing.T) {
 
 // TestRenderOfflineCA: in offline mode the pki block references the
 // operator files in ca_dir (root without key, intermediate with key), keeps
-// the CA id "local" and never serves ca_dir itself.
+// the CA id "local" and serves ca_dir only through the exact /root.crt
+// matcher.
 func TestRenderOfflineCA(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Domain = "example.com"
 	cfg.CAMode = config.CAModeOffline
 	cfg.CADir = "/var/lib/aiploy/pki"
-	cfg.CAPublicDir = "/var/lib/aiploy/ca-public"
 	out := Render(cfg, []Route{{Host: "shop.dev.example.com", Upstream: "127.0.0.1:32768"}})
 	t.Log("\n" + out)
 	for _, want := range []string{
 		"local_certs",
 		"ca local {",
 		"ai-ploy Local Authority",
-		"\t\t\troot {\n\t\t\t\tcert /var/lib/aiploy/pki/root.crt\n\t\t\t}\n",
-		"\t\t\tintermediate {\n\t\t\t\tcert /var/lib/aiploy/pki/intermediate.crt\n\t\t\t\tkey /var/lib/aiploy/pki/intermediate.key\n\t\t\t}\n",
+		"\t\t\troot {\n\t\t\t\tcert \"/var/lib/aiploy/pki/root.crt\"\n\t\t\t}\n",
+		"\t\t\tintermediate {\n\t\t\t\tcert \"/var/lib/aiploy/pki/intermediate.crt\"\n\t\t\t\tkey \"/var/lib/aiploy/pki/intermediate.key\"\n\t\t\t}\n",
+		"\troot * \"/var/lib/aiploy/pki\"\n",
+		"@root path /root.crt",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("offline render fehlt %q\n%s", want, out)
@@ -73,22 +75,14 @@ func TestRenderOfflineCA(t *testing.T) {
 	if strings.Contains(out, "ca aiploy") || strings.Contains(out, "ca offline") {
 		t.Fatalf("offline render changed the CA id\n%s", out)
 	}
-	// ca_dir holds the intermediate key and is never served.
-	if strings.Contains(out, "root * /var/lib/aiploy/pki") {
-		t.Fatalf("offline render serves ca_dir\n%s", out)
-	}
-	if !strings.Contains(out, "root * /var/lib/aiploy/ca-public") {
-		t.Fatalf("offline render does not serve ca_public_dir\n%s", out)
-	}
 }
 
-// TestRenderManagedServesPublicDir: in managed mode the pki block is
-// unchanged and the ca.<domain> site serves ca_public_dir (with the exact
-// /root.crt matcher), not ca_dir.
-func TestRenderManagedServesPublicDir(t *testing.T) {
+// TestRenderManagedCA: in managed mode the pki block is unchanged and the
+// ca.<domain> site serves ca_dir with the exact /root.crt matcher and the
+// 404 fallback for everything else (the intermediate key is unreachable).
+func TestRenderManagedCA(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Domain = "example.com"
-	cfg.CAPublicDir = "/var/lib/aiploy/ca-public"
 	out := Render(cfg, []Route{})
 	t.Log("\n" + out)
 	if !strings.Contains(out, "\tpki {\n\t\tca local {\n\t\t\tname \"ai-ploy Local Authority\"\n\t\t}\n\t}\n") {
@@ -97,92 +91,68 @@ func TestRenderManagedServesPublicDir(t *testing.T) {
 	if strings.Contains(out, "\t\t\troot {") || strings.Contains(out, "\t\t\tintermediate {") {
 		t.Fatalf("managed render has offline blocks\n%s", out)
 	}
-	if !strings.Contains(out, "\troot * /var/lib/aiploy/ca-public\n") {
-		t.Fatalf("managed render does not serve ca_public_dir\n%s", out)
+	if !strings.Contains(out, "\troot * \"/var/lib/caddy/.local/share/caddy/pki/authorities/local\"\n") {
+		t.Fatalf("managed render does not serve ca_dir\n%s", out)
 	}
 	if !strings.Contains(out, "@root path /root.crt\n") {
 		t.Fatalf("the /root.crt matcher is gone\n%s", out)
 	}
-	if strings.Contains(out, "root * /var/lib/caddy") {
-		t.Fatalf("managed render serves ca_dir\n%s", out)
+	if !strings.Contains(out, "\thandle {\n\t\trespond \"Not found\" 404\n\t}\n") {
+		t.Fatalf("the 404 fallback is gone\n%s", out)
 	}
 }
 
-// TestEnsurePublicRoot: the root certificate is published atomically with
-// 0644 into a created directory; in managed mode a missing root.crt is not
-// an error, in offline mode it is.
-func TestEnsurePublicRoot(t *testing.T) {
-	caDir := filepath.Join(t.TempDir(), "pki")
-	pubDir := filepath.Join(t.TempDir(), "ca-public")
-	if err := os.MkdirAll(caDir, 0o755); err != nil {
-		t.Fatal(err)
+// TestVerifyMTLSRendered: the startup verification demands the client_auth
+// mode, the trust pool and the serial stamping when mTLS is enabled.
+func TestVerifyMTLSRendered(t *testing.T) {
+	cfg := mtlsTestCfg(config.MTLSRequired, "")
+	cfg.Domain = "example.com"
+	good := Render(cfg, []Route{{Host: "api.example.com", Upstream: "127.0.0.1:8080", APIRoute: true}})
+	if err := VerifyMTLSRendered(good, cfg); err != nil {
+		t.Fatalf("a complete render must verify: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(caDir, "root.crt"), []byte("ROOT-V1\n"), 0o644); err != nil {
-		t.Fatal(err)
+	// A stale Caddyfile without the client_auth block must fail.
+	stale := strings.ReplaceAll(good, "client_auth {\n\t\t\tmode require_and_verify\n\t\t\ttrust_pool file \"/var/lib/aiploy/pki/client-ca.crt\"\n\t\t}", "")
+	if err := VerifyMTLSRendered(stale, cfg); err == nil {
+		t.Fatal("a Caddyfile without client_auth must not verify")
 	}
-	cfg := config.Defaults()
-	cfg.CADir = caDir
-	cfg.CAPublicDir = pubDir
+	// A missing serial stamping must fail.
+	noStamp := strings.ReplaceAll(good, "\t\theader_up X-Aiploy-Client-Serial {http.request.tls.client.serial}\n", "")
+	if err := VerifyMTLSRendered(noStamp, cfg); err == nil {
+		t.Fatal("a Caddyfile without the serial stamping must not verify")
+	}
+	// A wrong mode must fail.
+	wrongMode := strings.ReplaceAll(good, "require_and_verify", "verify_if_given")
+	if err := VerifyMTLSRendered(wrongMode, cfg); err == nil {
+		t.Fatal("a wrong client_auth mode must not verify")
+	}
+	// With mTLS off nothing is required.
+	if err := VerifyMTLSRendered("{}", mtlsTestCfg(config.MTLSOff, "")); err != nil {
+		t.Fatalf("mTLS off must always verify: %v", err)
+	}
+}
 
-	if err := EnsurePublicRoot(cfg); err != nil {
-		t.Fatalf("EnsurePublicRoot: %v", err)
+// TestReloadPersistsWhenCaddyIsDown: when the admin socket is unreachable
+// (connection error) the rendered configuration is persisted anyway and the
+// error returned — otherwise a host with Caddy down could never get a
+// Caddyfile. An HTTP error still leaves the file untouched.
+func TestReloadPersistsWhenCaddyIsDown(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.CaddyAdminSock = filepath.Join(dir, "missing.sock")
+	cfg.CaddyConfigPath = filepath.Join(dir, "caddy", "Caddyfile")
+
+	if err := Reload(cfg, "rendered while caddy is down"); err == nil {
+		t.Fatal("expected the dial error to be returned")
+	} else if !strings.Contains(err.Error(), "caddy admin") {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	data, err := os.ReadFile(filepath.Join(pubDir, "root.crt"))
+	data, err := os.ReadFile(cfg.CaddyConfigPath)
 	if err != nil {
-		t.Fatalf("published root missing: %v", err)
+		t.Fatalf("the Caddyfile was not persisted while Caddy is down: %v", err)
 	}
-	if string(data) != "ROOT-V1\n" {
-		t.Fatalf("published root = %q", data)
-	}
-	info, err := os.Stat(filepath.Join(pubDir, "root.crt"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o644 {
-		t.Fatalf("published root mode = %o, want 644", info.Mode().Perm())
-	}
-	dirInfo, err := os.Stat(pubDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if dirInfo.Mode().Perm() != 0o755 {
-		t.Fatalf("public dir mode = %o, want 755", dirInfo.Mode().Perm())
-	}
-	// A second run replaces the content and leaves no temp files behind.
-	if err := os.WriteFile(filepath.Join(caDir, "root.crt"), []byte("ROOT-V2\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnsurePublicRoot(cfg); err != nil {
-		t.Fatalf("second EnsurePublicRoot: %v", err)
-	}
-	data, _ = os.ReadFile(filepath.Join(pubDir, "root.crt"))
-	if string(data) != "ROOT-V2\n" {
-		t.Fatalf("published root not updated: %q", data)
-	}
-	entries, _ := os.ReadDir(pubDir)
-	for _, e := range entries {
-		if strings.Contains(e.Name(), ".tmp") {
-			t.Fatalf("temp file left behind: %s", e.Name())
-		}
-	}
-	// Managed mode: a missing root.crt is skipped (Caddy provisions lazily).
-	emptyDir := filepath.Join(t.TempDir(), "empty-ca")
-	cfgManaged := cfg
-	cfgManaged.CAMode = config.CAModeManaged
-	cfgManaged.CADir = emptyDir
-	cfgManaged.CAPublicDir = filepath.Join(t.TempDir(), "pub2")
-	if err := EnsurePublicRoot(cfgManaged); err != nil {
-		t.Fatalf("managed mode must skip a missing root.crt: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(cfgManaged.CAPublicDir, "root.crt")); !os.IsNotExist(err) {
-		t.Fatal("managed mode published a root anyway")
-	}
-	// Offline mode: a missing root.crt is an error.
-	cfgOffline := cfg
-	cfgOffline.CAMode = config.CAModeOffline
-	cfgOffline.CADir = emptyDir
-	if err := EnsurePublicRoot(cfgOffline); err == nil {
-		t.Fatal("offline mode must fail without root.crt")
+	if string(data) != "rendered while caddy is down" {
+		t.Fatalf("persisted content = %q", data)
 	}
 }
 
@@ -380,7 +350,7 @@ func TestRenderMTLSRequired(t *testing.T) {
 	})
 	t.Log("\n" + out)
 	for _, want := range []string{
-		"\t\tclient_auth {\n\t\t\tmode require_and_verify\n\t\t\ttrust_pool file /var/lib/aiploy/pki/client-ca.crt\n\t\t}\n",
+		"\t\tclient_auth {\n\t\t\tmode require_and_verify\n\t\t\ttrust_pool file \"/var/lib/aiploy/pki/client-ca.crt\"\n\t\t}\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("required render fehlt %q\n%s", want, out)

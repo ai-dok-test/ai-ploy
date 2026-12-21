@@ -1,7 +1,10 @@
 package store
 
 import (
+	"database/sql"
+	"encoding/base64"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -393,4 +396,117 @@ func TestMigrationV4CreatesMTLSTables(t *testing.T) {
 	}
 	// The recorded versions are 1..N with the test migration last.
 	expectVersionRows(t, dbPath, len(extendedMigrations()))
+}
+
+// TestRedeemChecksTokenLiveness: a redemption whose API token was revoked
+// (or deleted) in the meantime is refused — even though the enrollment
+// token itself is still fresh.
+func TestRedeemChecksTokenLiveness(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "db.sqlite"), filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	full, apiTok, err := st.NewToken("agent", "agent", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = full
+	secret, rec, err := st.NewEnrollToken(apiTok.ID, "", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.CheckEnrollToken(secret); !ok {
+		t.Fatal("the fresh token must validate")
+	}
+	// The API token is revoked after the enrollment token was minted.
+	if err := st.RevokeToken(apiTok.ID); err != nil {
+		t.Fatal(err)
+	}
+	cert := certFixture("beef", apiTok.ID, time.Now().Add(time.Hour), "")
+	if _, err := st.RedeemEnrollToken(rec, cert); !errors.Is(err, ErrEnrollTokenUsed) {
+		t.Fatalf("redemption with a revoked API token = %v, want ErrEnrollTokenUsed", err)
+	}
+	// The enrollment token was not consumed by the failed redemption (it is
+	// deleted by the cascade anyway — the point is: no certificate exists).
+	if _, ok := st.ClientCertBySerial("beef"); ok {
+		t.Fatal("a certificate was issued for a revoked token")
+	}
+	// The same for an expired API token.
+	_, expTok, err := st.NewToken("expiring", "agent", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`UPDATE tokens SET expires_at=? WHERE id=?`, time.Now().Add(-time.Minute).UTC().Format(time.RFC3339), expTok.ID); err != nil {
+		t.Fatal(err)
+	}
+	secret2, rec2, err := st.NewEnrollToken(expTok.ID, "", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert2 := certFixture("cafe", expTok.ID, time.Now().Add(time.Hour), "")
+	if _, err := st.RedeemEnrollToken(rec2, cert2); !errors.Is(err, ErrEnrollTokenUsed) {
+		t.Fatalf("redemption with an expired API token = %v, want ErrEnrollTokenUsed", err)
+	}
+	_ = secret2
+}
+
+// TestOpenNoMigrateDoesNotWrite: a missing master key is an error (nothing
+// is created) and the journal mode of the database is left untouched.
+func TestOpenNoMigrateDoesNotWrite(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "aiploy.db")
+	keyPath := filepath.Join(dir, "master.key")
+	// A database in the default journal mode (delete) at schema v3 — built
+	// directly (no WAL pragma in the DSN).
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range migrations[0].Stmts {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("fixture ddl: %v", err)
+		}
+	}
+	if _, err := db.Exec(`ALTER TABLE environments ADD COLUMN branch TEXT DEFAULT ''`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(schemaMigrationsDDL); err != nil {
+		t.Fatal(err)
+	}
+	for v := 1; v <= len(migrations); v++ {
+		if _, err := db.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)`, v, "2026-01-01T00:00:00Z"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+
+	// Missing master key: error and no file created.
+	os.Remove(keyPath)
+	if st, err := OpenNoMigrate(dbPath, keyPath); err == nil {
+		st.Close()
+		t.Fatal("OpenNoMigrate without a master key must fail")
+	} else if !strings.Contains(err.Error(), "must not create") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, err := os.Stat(keyPath); !os.IsNotExist(err) {
+		t.Fatal("OpenNoMigrate created a master key")
+	}
+	// With the key restored, the journal mode must be unchanged.
+	if err := os.WriteFile(keyPath, []byte(base64.StdEncoding.EncodeToString(make([]byte, 32))+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := OpenNoMigrate(dbPath, keyPath)
+	if err != nil {
+		t.Fatalf("OpenNoMigrate: %v", err)
+	}
+	defer st.Close()
+	var mode string
+	if err := st.db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if mode != "delete" {
+		t.Fatalf("journal mode = %q, want delete (OpenNoMigrate must not change it)", mode)
+	}
 }

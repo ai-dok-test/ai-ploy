@@ -60,8 +60,25 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func readJSON(r *http.Request, v any) error {
+// Body limits: authenticated endpoints may carry large values (a secret can
+// be a key or a configuration blob), the unauthenticated enrollment endpoint
+// must stay small — an unbounded body there would be a memory-exhaustion
+// vector from any host that can reach it.
+const (
+	maxJSONBytes       = 1 << 20
+	maxEnrollJSONBytes = 16 << 10
+)
+
+// readJSON decodes a JSON body of at most maxJSONBytes. Larger bodies fail
+// (http.MaxBytesReader answers 413 on overflow).
+func readJSON(w http.ResponseWriter, r *http.Request, v any) error {
+	return readJSONLimit(w, r, v, maxJSONBytes)
+}
+
+// readJSONLimit is readJSON with an explicit limit.
+func readJSONLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) error {
 	defer r.Body.Close()
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	return json.NewDecoder(r.Body).Decode(v)
 }
 
@@ -199,7 +216,7 @@ func (s *Server) mtlsBindingOK(w http.ResponseWriter, r *http.Request, tok store
 			"Client certificate is not bound to this token", "", nil)
 		return false
 	}
-	if fp := strings.TrimSpace(r.Header.Get("X-Aiploy-Client-Fingerprint")); fp != "" && !strings.EqualFold(fp, cert.Fingerprint) {
+	if fp := strings.TrimSpace(r.Header.Get("X-Aiploy-Client-Fingerprint")); fp != "" && pki.NormalizeFingerprint(fp) != pki.NormalizeFingerprint(cert.Fingerprint) {
 		writeErr(w, 401, "client_certificate_invalid",
 			"Client certificate fingerprint does not match", "", nil)
 		return false
@@ -478,7 +495,9 @@ func (s *Server) mtlsHealth() map[string]any {
 		out["error"] = "client CA unreadable"
 		return out
 	}
-	out["client_ca_fingerprint"] = pki.FingerprintCert(cert)
+	// Display format of the installers; the binding itself compares bare
+	// hex (that is what Caddy stamps).
+	out["client_ca_fingerprint"] = "sha256:" + pki.FingerprintCert(cert)
 	return out
 }
 
@@ -528,7 +547,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		DefaultBranch string `json:"default_branch"`
 		ComposePath   string `json:"compose_path"`
 	}
-	if err := readJSON(r, &body); err != nil || body.Name == "" || body.RepoURL == "" {
+	if err := readJSON(w, r, &body); err != nil || body.Name == "" || body.RepoURL == "" {
 		writeErr(w, 400, "invalid_request", "name and repo_url are required", "", nil)
 		return
 	}
@@ -690,7 +709,7 @@ func (s *Server) createEnv(w http.ResponseWriter, r *http.Request) {
 		AccessPassword string `json:"access_password"`
 		Branch         string `json:"branch"`
 	}
-	_ = readJSON(r, &body)
+	_ = readJSON(w, r, &body)
 	branch := strings.TrimSpace(body.Branch)
 	if branch != "" {
 		if kind != "dev" {
@@ -835,7 +854,7 @@ func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Ref string `json:"ref"`
 	}
-	_ = readJSON(r, &body)
+	_ = readJSON(w, r, &body)
 	if env.Kind != "dev" {
 		// preview/beta: the agent only triggers; the ref comes from the reconciler.
 		if body.Ref != "" {
@@ -1062,7 +1081,7 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		To string `json:"to"`
 	}
-	_ = readJSON(r, &body)
+	_ = readJSON(w, r, &body)
 	target := body.To
 	var prev store.Deployment
 	var found bool
@@ -1163,7 +1182,7 @@ func (s *Server) putSecrets(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Secrets map[string]*string `json:"secrets"`
 	}
-	if err := readJSON(r, &body); err != nil {
+	if err := readJSON(w, r, &body); err != nil {
 		writeErr(w, 400, "invalid_request", "Invalid JSON", "", nil)
 		return
 	}
@@ -1218,7 +1237,7 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request) {
 		Role         string `json:"role"`
 		ScopeProject string `json:"scope_project"`
 	}
-	if err := readJSON(r, &body); err != nil || body.Name == "" {
+	if err := readJSON(w, r, &body); err != nil || body.Name == "" {
 		writeErr(w, 400, "invalid_request", "name ist Pflicht", "", nil)
 		return
 	}

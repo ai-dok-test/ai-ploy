@@ -28,6 +28,25 @@ const (
 	csrPEMType = "CERTIFICATE REQUEST"
 )
 
+// VerifyClientCA checks that a complete, matching client CA pair exists in
+// pkiDir. Unlike EnsureClientCA it never creates anything — aiployd uses it
+// when the database already holds client certificates (creating a new CA
+// there would silently invalidate them).
+func VerifyClientCA(pkiDir string) error {
+	if pkiDir == "" {
+		return fmt.Errorf("pki: pki_dir is not set")
+	}
+	certPath := filepath.Join(pkiDir, ClientCACertFile)
+	keyPath := filepath.Join(pkiDir, ClientCAKeyFile)
+	if _, err := os.Stat(certPath); err != nil {
+		return fmt.Errorf("%s is missing: %w", certPath, err)
+	}
+	if _, err := os.Stat(keyPath); err != nil {
+		return fmt.Errorf("%s is missing: %w", keyPath, err)
+	}
+	return verifyClientCAPair(pkiDir)
+}
+
 // EnsureClientCA creates the client CA in pkiDir if it does not exist:
 // client-ca.crt 0644, client-ca.key 0600, directory 0755.
 //

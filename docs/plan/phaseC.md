@@ -58,9 +58,10 @@ Throwaway Caddy instances on ports 9443–9445, run as the `caddy` user with a p
   read the three files before Caddy is touched. `ca_mode: offline`, `ca_dir: /var/lib/aiploy/pki`.
 - `proxy.Render` emits `pki { ca local { name …; root { cert … }; intermediate { cert …; key … } } }`
   in offline mode and the current block in `managed` mode (default, unchanged).
-- `ca_dir` also holds key material, so the `ca.<domain>` site no longer serves it from a
-  `file_server` rooted there: aiployd copies `root.crt` into `ca_public_dir`
-  (default `/var/lib/aiploy/ca-public`, 0644) and only that directory is served.
+- `ca_dir` also holds key material (offline mode: the intermediate key). The `ca.<domain>`
+  site keeps the exact matcher `path /root.crt` and answers 404 for everything else, so it
+  serves `ca_dir` directly; a separate public copy was dropped because it left a 404 window
+  on a fresh host before the first reload.
 - `proxy.Reload` loads first and persists the Caddyfile **only after** HTTP 2xx, so a
   rejected configuration can never become the file Caddy starts from after a restart.
 - Rotation: re-run the installer with a new intermediate of the same root → files replaced →
@@ -68,9 +69,13 @@ Throwaway Caddy instances on ports 9443–9445, run as the `caddy` user with a p
   Clients that trust the root need no change. The remaining lifetime of the intermediate is
   part of `GET /v1/health`.
 - `backup-state` opens the store **without** migrating, so a backup is a rollback point for
-  the previous binary; it copies `ca_dir` flat (root cert, intermediate cert+key, client CA).
-  The runbook names the consequence: the backup carries CA keys, and a restore must restore
-  ownership and modes before Caddy starts.
+  the previous binary; it copies `ca_dir` and `pki_dir` with the modes and ownership Caddy
+  needs (certificates 0644, `intermediate.key` 0640 root:caddy, `client-ca.key` 0600 root)
+  and includes the Caddyfile. The runbook names the consequence: the backup carries CA keys,
+  and a restore must restore ownership and modes before Caddy starts. aiployd refuses to
+  start when certificates exist in the database but the client CA files are missing (instead
+  of silently creating a new CA), and persists the rendered Caddyfile when Caddy is not
+  running at all, so a restored host can come up.
 - `--purge` removes the state directory; the message states that the offline root is
   unaffected, the intermediate is re-issuable and every agent must enroll again.
 - Acceptance: host issues certificates without the root key; after an intermediate change a
@@ -120,18 +125,29 @@ credential, a certificate bound to exactly one token, and renewal that needs bot
 - **State**: migration v4 with `client_certs(serial PK, token_id, label, fingerprint,
   issued_at, not_after, revoked_at)` (index on `token_id`) and
   `mtls_enroll_tokens(id PK, token_id, label, hash, created_at, expires_at, used_at)`.
-  At most five active certificates per token; expired rows are pruned daily.
+  At most ten active certificates per token; when the cap evicts the oldest one, the
+  eviction is audited (`mtls.evict` with the serials). Expired rows are pruned daily.
+- **Hardening of the enrollment path**: request bodies are limited to 16 KiB, the enroll
+  listener has a per-IP rate limit, `listen` must be a loopback address when mTLS is not
+  `off`, `enroll_listen` must always be loopback, and all mTLS endpoints answer
+  `409 mtls_disabled` while the mode is `off`.
+- **Start-up verification**: with mTLS enabled, aiployd fails to start when the first proxy
+  reload fails or the persisted Caddyfile lacks the `client_auth` mode and the serial
+  stamping — a rejected configuration must never leave the API open on a bearer token.
 - **Revocation**: `DELETE /v1/mtls/certs/{serial}` (operator) takes effect immediately at
   the application layer through the binding check; the TLS handshake itself still succeeds
   until the certificate expires or Caddy is restarted. Revoking a token revokes its
-  certificates. Every issue, renewal, revocation and enrollment-token creation is audited,
-  failures included.
+  certificates and invalidates its unused enrollment tokens in one transaction, and an
+  enrollment token is only redeemed while its API token is still active. Every issue,
+  renewal, revocation, eviction and enrollment-token creation is audited, failures included.
 - **Client**: `~/.config/aiploy/config.json` gains `client_cert`, `client_key`, `enroll_url`;
   the key is generated locally and never leaves the machine; renewal runs before a request
   when less than a third of the lifetime remains (also inside the long-running MCP
-  process); key and certificate are written atomically at 0600; a rejected or unknown
+  process), serialized with a lock file so two processes cannot leave a mismatched pair;
+  key and certificate are written atomically at 0600/0644; a rejected or unknown
   certificate, an unreachable enrollment host and a missing `enroll_url` produce clear
-  errors instead of a silent fallback to token-only.
+  errors instead of a silent fallback to token-only. The fingerprint that Caddy stamps is
+  bare lowercase hex; the API normalizes both sides.
 - **Agent installer**: `--enroll-token-file` for the one-time secret; the system trust store
   is **not** modified by default any more (`--trust-system` opts in, otherwise a previously
   installed `aiploy.crt` is removed) — with a long-lived operator root a host compromise

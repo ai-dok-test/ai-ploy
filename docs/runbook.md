@@ -131,6 +131,22 @@ The installers pin a **list** of public keys; any one match is enough.
    constants in the same commit (installers that only know the old key keep
    working against already-installed releases; new installs need the new installer).
 
+### Fetch and verify the installer
+
+In pipe mode (`curl … | bash`) the installer cannot verify itself — the recipe
+is fetch, verify, then run:
+
+```bash
+REL=https://github.com/<org>/ai-ploy/releases/download/vX.Y.Z
+curl -fsSLO "$REL/install-host.sh" && curl -fsSLO "$REL/install-host.sh.minisig"
+minisign -Vm install-host.sh -x install-host.sh.minisig -P <release-public-key>
+bash install-host.sh --domain … --release "$REL"
+```
+
+`--binary PATH` installs the local binary unverified (it never passes through
+the release channel); side assets fetched from `--release` are still verified
+against the signed manifest.
+
 ### What the signature protects — and what it does not
 
 - Protects against: tampering in transport (CDN/proxy/MITM), tampered or swapped

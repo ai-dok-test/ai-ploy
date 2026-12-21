@@ -113,6 +113,26 @@ log()  { printf '\n== %s\n' "$*"; }
 info() { printf '   %s\n' "$*"; }
 die()  { printf 'FEHLER: %s\n' "$*" >&2; exit 1; }
 
+# Private per-run work directory (0700): no predictable root-owned paths in
+# /tmp that a local user could pre-create or swap between checksum check and
+# install. Everything downloaded lands here and is consumed in the same run;
+# nothing the installer needs later lives in it after its last use.
+AIPLOY_WORK_DIR=""
+aiploy_workdir() {
+  if [ -z "$AIPLOY_WORK_DIR" ]; then
+    AIPLOY_WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/aiploy-work.XXXXXX") \
+      || die "cannot create a private work directory"
+    chmod 700 "$AIPLOY_WORK_DIR" || die "cannot secure the private work directory"
+  fi
+}
+aiploy_cleanup() {
+  if [ -n "${AIPLOY_WORK_DIR:-}" ]; then rm -rf "$AIPLOY_WORK_DIR"; fi
+  if [ -n "${AIPLOY_VERIFY_DIR:-}" ]; then rm -rf "$AIPLOY_VERIFY_DIR"; fi
+}
+trap aiploy_cleanup EXIT
+trap 'aiploy_cleanup; exit 130' INT
+trap 'aiploy_cleanup; exit 143' TERM
+
 # --- Signed release verification (C2) -------------------------------------
 #
 # A release is only used when
@@ -156,7 +176,6 @@ aiploy_verify_manifest() {
     || die "minisign is required to verify signed releases (apt-get install minisign)"
   local man sig want key ok got
   AIPLOY_VERIFY_DIR=$(mktemp -d "${TMPDIR:-/tmp}/aiploy-verify.XXXXXX")
-  trap 'rm -rf "$AIPLOY_VERIFY_DIR"' EXIT
   man="$AIPLOY_VERIFY_DIR/SHA256SUMS" sig="$AIPLOY_VERIFY_DIR/SHA256SUMS.minisig"
   if ! curl -fsSL --max-time 60 "$RELEASE_URL/SHA256SUMS" -o "$man" 2>/dev/null; then
     # No manifest at all: an unsigned legacy release (per-binary .sha256 only).
@@ -203,6 +222,11 @@ aiploy_verify_manifest() {
 
 aiploy_fetch() { # aiploy_fetch ASSET DEST — only download what the signed manifest vouches for
   local asset="$1" dest="$2" want got
+  # Manifest entries are flat, safe file names; anything else (path separators,
+  # "..", spaces, leading '-' or '.') is refused before any download or write.
+  case "$asset" in
+    ''|-*|.*|*..*|*[!A-Za-z0-9._-]*) die "manifest entry '$asset' has an unsafe file name — refusing" ;;
+  esac
   [ -n "$AIPLOY_MANIFEST" ] || die "internal: no verified release manifest"
   want=$(awk -v f="$asset" '$2 == f && length($1) == 64 && $1 ~ /^[0-9a-f]+$/ { print $1; ok = 1 } END { exit ok ? 0 : 1 }' "$AIPLOY_MANIFEST") \
     || die "asset '$asset' is not listed in the signed manifest — refusing (unlisted asset)"
@@ -215,8 +239,21 @@ aiploy_fetch() { # aiploy_fetch ASSET DEST — only download what the signed man
 
 aiploy_verify_only() {
   aiploy_verify_manifest
-  local hash asset n=0 arch
+  local hash asset n=0 arch req
+  arch=$(dpkg --print-architecture 2>/dev/null) || arch=$(uname -m | sed 's/^x86_64$/amd64/;s/^aarch64$/arm64/')
   if [ "$AIPLOY_SIGNED" = 1 ]; then
+    # Everything an installation would fetch must be listed in the manifest —
+    # an unlisted asset is a hard failure, checked before any download.
+    for req in "aiployd-$arch" firewall.sh aiploy-firewall.service aiploy-firewall.timer; do
+      awk -v f="$req" '$2 == f { found = 1 } END { exit found ? 0 : 1 }' "$AIPLOY_MANIFEST" \
+        || die "required asset '$req' is not listed in the signed manifest — refusing (unlisted asset)"
+    done
+    if [ -n "$OFFHOST_TARGET" ]; then
+      for req in aiploy-state-backup.sh aiploy-state-backup.service aiploy-state-backup.timer; do
+        awk -v f="$req" '$2 == f { found = 1 } END { exit found ? 0 : 1 }' "$AIPLOY_MANIFEST" \
+          || die "required asset '$req' is not listed in the signed manifest — refusing (unlisted asset)"
+      done
+    fi
     # Signed path: check every asset the manifest vouches for (superset of
     # what an installation would download).
     while read -r hash asset; do
@@ -230,7 +267,6 @@ aiploy_verify_only() {
     info "verified $n release assets against the signed manifest"
   else
     # Legacy path: same files and the same (weaker) checks as an installation.
-    arch=$(dpkg --print-architecture 2>/dev/null) || arch=$(uname -m | sed 's/^x86_64$/amd64/;s/^aarch64$/arm64/')
     info "legacy check: aiployd-$arch against its per-file .sha256 (unsigned release)"
     curl -fsSL --max-time 300 "$RELEASE_URL/aiployd-$arch" -o "$AIPLOY_VERIFY_DIR/aiployd-$arch" \
       || die "could not download aiployd-$arch"
@@ -390,18 +426,19 @@ if plan "binary + config"; then
     install -m 0755 "$BINARY" /usr/local/bin/aiployd
   elif [ -n "$RELEASE_URL" ]; then
     ARCH=$(dpkg --print-architecture)
+    aiploy_workdir
     if [ "$AIPLOY_SIGNED" = 1 ]; then
       # Signed path: the manifest vouches for the asset (listed + checksum).
-      aiploy_fetch "aiployd-$ARCH" "/tmp/aiployd-$ARCH"
+      aiploy_fetch "aiployd-$ARCH" "$AIPLOY_WORK_DIR/aiployd-$ARCH"
     else
       # Legacy path: per-file checksum from the same untrusted channel.
-      curl -fsSL "$RELEASE_URL/aiployd-$ARCH" -o "/tmp/aiployd-$ARCH"
+      curl -fsSL "$RELEASE_URL/aiployd-$ARCH" -o "$AIPLOY_WORK_DIR/aiployd-$ARCH"
       # Checksum is mandatory: nothing is installed without it.
-      curl -fsSL "$RELEASE_URL/aiployd-$ARCH.sha256" -o "/tmp/aiployd-$ARCH.sha256" || die "checksum missing (aiployd-$ARCH.sha256) — installation aborted"
-      (cd /tmp && sha256sum -c "aiployd-$ARCH.sha256") || die "checksum mismatch — installation aborted"
+      curl -fsSL "$RELEASE_URL/aiployd-$ARCH.sha256" -o "$AIPLOY_WORK_DIR/aiployd-$ARCH.sha256" || die "checksum missing (aiployd-$ARCH.sha256) — installation aborted"
+      (cd "$AIPLOY_WORK_DIR" && sha256sum -c "aiployd-$ARCH.sha256") || die "checksum mismatch — installation aborted"
     fi
-    install -m 0755 "/tmp/aiployd-$ARCH" /usr/local/bin/aiployd
-    rm -f "/tmp/aiployd-$ARCH"
+    install -m 0755 "$AIPLOY_WORK_DIR/aiployd-$ARCH" /usr/local/bin/aiployd
+    rm -f "$AIPLOY_WORK_DIR/aiployd-$ARCH"
   else
     die "--binary or --release is required (phase 1: test mode with a local binary)"
   fi
@@ -547,19 +584,21 @@ FW_SH=""; FW_SERVICE=""; FW_TIMER=""
 if [ -f "$SCRIPT_DIR/firewall.sh" ]; then
   FW_SH="$SCRIPT_DIR/firewall.sh"; FW_SERVICE="$SCRIPT_DIR/aiploy-firewall.service"; FW_TIMER="$SCRIPT_DIR/aiploy-firewall.timer"
 elif [ -n "$RELEASE_URL" ] && [ "$AIPLOY_SIGNED" = 1 ]; then
-  mkdir -p /tmp/aiploy-fw
-  aiploy_fetch firewall.sh /tmp/aiploy-fw/firewall.sh
-  aiploy_fetch aiploy-firewall.service /tmp/aiploy-fw/aiploy-firewall.service
-  aiploy_fetch aiploy-firewall.timer /tmp/aiploy-fw/aiploy-firewall.timer
-  FW_SH=/tmp/aiploy-fw/firewall.sh
-  FW_SERVICE=/tmp/aiploy-fw/aiploy-firewall.service
-  FW_TIMER=/tmp/aiploy-fw/aiploy-firewall.timer
+  aiploy_workdir
+  mkdir -p "$AIPLOY_WORK_DIR/fw"
+  aiploy_fetch firewall.sh "$AIPLOY_WORK_DIR/fw/firewall.sh"
+  aiploy_fetch aiploy-firewall.service "$AIPLOY_WORK_DIR/fw/aiploy-firewall.service"
+  aiploy_fetch aiploy-firewall.timer "$AIPLOY_WORK_DIR/fw/aiploy-firewall.timer"
+  FW_SH="$AIPLOY_WORK_DIR/fw/firewall.sh"
+  FW_SERVICE="$AIPLOY_WORK_DIR/fw/aiploy-firewall.service"
+  FW_TIMER="$AIPLOY_WORK_DIR/fw/aiploy-firewall.timer"
 elif [ -n "$RELEASE_URL" ]; then
-  mkdir -p /tmp/aiploy-fw
-  curl -fsSL "$RELEASE_URL/firewall.sh" -o /tmp/aiploy-fw/firewall.sh \
-    && curl -fsSL "$RELEASE_URL/aiploy-firewall.service" -o /tmp/aiploy-fw/aiploy-firewall.service \
-    && curl -fsSL "$RELEASE_URL/aiploy-firewall.timer" -o /tmp/aiploy-fw/aiploy-firewall.timer \
-    && { FW_SH=/tmp/aiploy-fw/firewall.sh; FW_SERVICE=/tmp/aiploy-fw/aiploy-firewall.service; FW_TIMER=/tmp/aiploy-fw/aiploy-firewall.timer; }
+  aiploy_workdir
+  mkdir -p "$AIPLOY_WORK_DIR/fw"
+  curl -fsSL "$RELEASE_URL/firewall.sh" -o "$AIPLOY_WORK_DIR/fw/firewall.sh" \
+    && curl -fsSL "$RELEASE_URL/aiploy-firewall.service" -o "$AIPLOY_WORK_DIR/fw/aiploy-firewall.service" \
+    && curl -fsSL "$RELEASE_URL/aiploy-firewall.timer" -o "$AIPLOY_WORK_DIR/fw/aiploy-firewall.timer" \
+    && { FW_SH="$AIPLOY_WORK_DIR/fw/firewall.sh"; FW_SERVICE="$AIPLOY_WORK_DIR/fw/aiploy-firewall.service"; FW_TIMER="$AIPLOY_WORK_DIR/fw/aiploy-firewall.timer"; }
 fi
 if [ -n "$FW_SH" ]; then
   if plan "firewall units"; then
@@ -585,19 +624,21 @@ if [ -n "$OFFHOST_TARGET" ]; then
   if [ -f "$SCRIPT_DIR/aiploy-state-backup.sh" ]; then
     BK_SH="$SCRIPT_DIR/aiploy-state-backup.sh"; BK_SERVICE="$SCRIPT_DIR/aiploy-state-backup.service"; BK_TIMER="$SCRIPT_DIR/aiploy-state-backup.timer"
   elif [ -n "$RELEASE_URL" ] && [ "$AIPLOY_SIGNED" = 1 ]; then
-    mkdir -p /tmp/aiploy-backup
-    aiploy_fetch aiploy-state-backup.sh /tmp/aiploy-backup/aiploy-state-backup.sh
-    aiploy_fetch aiploy-state-backup.service /tmp/aiploy-backup/aiploy-state-backup.service
-    aiploy_fetch aiploy-state-backup.timer /tmp/aiploy-backup/aiploy-state-backup.timer
-    BK_SH=/tmp/aiploy-backup/aiploy-state-backup.sh
-    BK_SERVICE=/tmp/aiploy-backup/aiploy-state-backup.service
-    BK_TIMER=/tmp/aiploy-backup/aiploy-state-backup.timer
+    aiploy_workdir
+    mkdir -p "$AIPLOY_WORK_DIR/bk"
+    aiploy_fetch aiploy-state-backup.sh "$AIPLOY_WORK_DIR/bk/aiploy-state-backup.sh"
+    aiploy_fetch aiploy-state-backup.service "$AIPLOY_WORK_DIR/bk/aiploy-state-backup.service"
+    aiploy_fetch aiploy-state-backup.timer "$AIPLOY_WORK_DIR/bk/aiploy-state-backup.timer"
+    BK_SH="$AIPLOY_WORK_DIR/bk/aiploy-state-backup.sh"
+    BK_SERVICE="$AIPLOY_WORK_DIR/bk/aiploy-state-backup.service"
+    BK_TIMER="$AIPLOY_WORK_DIR/bk/aiploy-state-backup.timer"
   elif [ -n "$RELEASE_URL" ]; then
-    mkdir -p /tmp/aiploy-backup
-    curl -fsSL "$RELEASE_URL/aiploy-state-backup.sh" -o /tmp/aiploy-backup/aiploy-state-backup.sh \
-      && curl -fsSL "$RELEASE_URL/aiploy-state-backup.service" -o /tmp/aiploy-backup/aiploy-state-backup.service \
-      && curl -fsSL "$RELEASE_URL/aiploy-state-backup.timer" -o /tmp/aiploy-backup/aiploy-state-backup.timer \
-      && { BK_SH=/tmp/aiploy-backup/aiploy-state-backup.sh; BK_SERVICE=/tmp/aiploy-backup/aiploy-state-backup.service; BK_TIMER=/tmp/aiploy-backup/aiploy-state-backup.timer; }
+    aiploy_workdir
+    mkdir -p "$AIPLOY_WORK_DIR/bk"
+    curl -fsSL "$RELEASE_URL/aiploy-state-backup.sh" -o "$AIPLOY_WORK_DIR/bk/aiploy-state-backup.sh" \
+      && curl -fsSL "$RELEASE_URL/aiploy-state-backup.service" -o "$AIPLOY_WORK_DIR/bk/aiploy-state-backup.service" \
+      && curl -fsSL "$RELEASE_URL/aiploy-state-backup.timer" -o "$AIPLOY_WORK_DIR/bk/aiploy-state-backup.timer" \
+      && { BK_SH="$AIPLOY_WORK_DIR/bk/aiploy-state-backup.sh"; BK_SERVICE="$AIPLOY_WORK_DIR/bk/aiploy-state-backup.service"; BK_TIMER="$AIPLOY_WORK_DIR/bk/aiploy-state-backup.timer"; }
   fi
   # The operator asked for off-host backups — missing files are an error.
   [ -n "$BK_SH" ] || die "aiploy-state-backup.sh found neither next to the script nor in the release — installation aborted"

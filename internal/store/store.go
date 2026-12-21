@@ -106,25 +106,34 @@ func Open(dbPath, masterKeyPath string) (*Store, error) {
 	return openWith(dbPath, masterKeyPath, migrations)
 }
 
-// OpenNoMigrate opens the store without applying pending migrations. It
-// still refuses a database whose schema version is newer than this binary
-// knows (nothing is written, no backup is taken).
+// OpenNoMigrate opens the store without applying pending migrations and
+// without writing to the database or the key material:
 //
-// It never writes to the database at all: no schema_migrations table is
-// created and a legacy database (pre-migration-framework, version 1) is not
-// stamped. backup-state uses it, because a backup has to be a rollback
-// point for the previous binary — an opened backup must carry exactly the
-// schema version the running system has.
+//   - A missing master key is an error — it is never created (a backup must
+//     not grow key files).
+//   - The DSN carries no pragmas: the journal mode of the database stays
+//     exactly as it is (a journal_mode pragma is persistent for SQLite, so
+//     opening with _pragma=journal_mode(WAL) would convert a DELETE-mode
+//     database). The backup command works on any journal mode; without
+//     busy_timeout a concurrently writing aiployd can produce SQLITE_BUSY,
+//     which is the correct behavior for a maintenance run against a live
+//     database.
+//
+// It still refuses a database whose schema version is newer than this
+// binary knows (nothing is written, no backup is taken), and it never
+// stamps a legacy database. backup-state uses it, because a backup has to
+// be a rollback point for the previous binary — an opened backup must carry
+// exactly the schema version the running system has.
 func OpenNoMigrate(dbPath, masterKeyPath string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o750); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		return nil, err
 	}
 	s := &Store{db: db, dbPath: dbPath}
-	if err := s.loadKey(masterKeyPath); err != nil {
+	if err := s.loadKeyExisting(masterKeyPath); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -133,6 +142,22 @@ func OpenNoMigrate(dbPath, masterKeyPath string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// loadKeyExisting reads an existing master key. Unlike loadKey it never
+// creates key material: a no-migrate open (backup-state) must not leave a
+// new master.key behind.
+func (s *Store) loadKeyExisting(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("master key %s is missing: a no-migrate open must not create key material (%w)", path, err)
+	}
+	key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(data)))
+	if err != nil || len(key) != 32 {
+		return fmt.Errorf("master key %s is invalid (want 32 base64 bytes)", path)
+	}
+	s.key = key
+	return nil
 }
 
 // refuseNewerSchema refuses a database whose schema version is newer than
@@ -261,17 +286,40 @@ func (s *Store) TokenByFull(full string) (Token, bool) {
 }
 
 func (s *Store) RevokeToken(id string) error {
-	if _, err := s.db.Exec(`UPDATE tokens SET revoked_at=? WHERE id=?`, now(), id); err != nil {
+	// The cascade runs in one transaction: a token is revoked together with
+	// its certificates and its unused enrollment tokens, never half-way.
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
 		return err
 	}
-	// Cascade (phase C2): the certificates of a revoked token lose their
-	// binding target, and its unused enrollment tokens must not survive a
-	// revocation (a stolen enrollment token must not outlive its token).
-	if _, err := s.db.Exec(`UPDATE client_certs SET revoked_at=? WHERE token_id=? AND revoked_at=''`, now(), id); err != nil {
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`DELETE FROM mtls_enroll_tokens WHERE token_id=? AND used_at=''`, id)
-	return err
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		}
+	}()
+	if _, err := conn.ExecContext(ctx, `UPDATE tokens SET revoked_at=? WHERE id=?`, now(), id); err != nil {
+		return err
+	}
+	// The certificates of a revoked token lose their binding target, and its
+	// unused enrollment tokens must not survive a revocation (a stolen
+	// enrollment token must not outlive its token).
+	if _, err := conn.ExecContext(ctx, `UPDATE client_certs SET revoked_at=? WHERE token_id=? AND revoked_at=''`, now(), id); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `DELETE FROM mtls_enroll_tokens WHERE token_id=? AND used_at=''`, id); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 func (s *Store) ListTokens() ([]Token, error) {

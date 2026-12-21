@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"aiploy/internal/api"
@@ -68,17 +69,34 @@ func main() {
 		verifyOfflineCA(cfg)
 	}
 
-	// Client CA for mTLS: created before the first proxy reload, atomically
-	// and idempotently (concurrent starts serialize on a flock).
-	if err := pki.EnsureClientCA(cfg.PKIDir); err != nil {
-		log.Fatalf("client CA: %v", err)
-	}
-
 	st, err := store.Open(cfg.DBPath(), cfg.MasterKeyPath())
 	if err != nil {
 		log.Fatalf("store: %v", err)
 	}
 	defer st.Close()
+
+	// Client CA for mTLS: created before the first proxy reload, atomically
+	// and idempotently (concurrent starts serialize on a flock).
+	//
+	// When the database already holds client certificates, a missing or
+	// incomplete client CA pair is fatal: creating a new CA would silently
+	// invalidate every enrolled certificate (the binding checks the
+	// stored serials against certificates signed by the original CA). The
+	// operator must restore client-ca.crt/client-ca.key from the state
+	// backup instead.
+	certCount, cerr := st.CountClientCerts()
+	if cerr != nil {
+		log.Fatalf("client certificates: %v", cerr)
+	}
+	if certCount > 0 {
+		if err := pki.VerifyClientCA(cfg.PKIDir); err != nil {
+			log.Fatalf("mTLS client CA: %v — the database holds %d client certificate(s); creating a new client CA would invalidate them all. Restore %s and %s from the state backup instead.",
+				err, certCount,
+				filepath.Join(cfg.PKIDir, pki.ClientCACertFile), filepath.Join(cfg.PKIDir, pki.ClientCAKeyFile))
+		}
+	} else if err := pki.EnsureClientCA(cfg.PKIDir); err != nil {
+		log.Fatalf("client CA: %v", err)
+	}
 
 	if st.CountTokens() == 0 {
 		opTok, _, _ := st.NewToken("operator", "operator", "")
@@ -147,16 +165,29 @@ func main() {
 		log.Printf("warn: port refresh on startup failed: %v", refreshErr)
 	}
 
-	// Publish the root certificate before the first reload: the ca.<domain>
-	// site serves ca_public_dir, never ca_dir (which holds key material in
-	// offline mode). ReloadFromStore repeats this before every reload.
-	if err := proxy.EnsurePublicRoot(cfg); err != nil {
-		log.Printf("warn: publishing the CA root failed: %v", err)
-	}
-
-	// Load the Caddy configuration from the actual state (if Caddy is running).
-	if err := proxy.ReloadFromStore(cfg, st); err != nil {
-		log.Printf("warn: caddy reload on startup failed: %v", err)
+	// Load the Caddy configuration from the actual state (if Caddy is
+	// running). With mTLS enabled a failed first reload is fatal: the API
+	// would be reachable with a bearer token only (no client_auth, no
+	// stamping) — a rejected configuration must never silently downgrade the
+	// second factor.
+	reloadErr := proxy.ReloadFromStore(cfg, st)
+	if reloadErr != nil {
+		if cfg.MTLSEnabled() {
+			log.Fatalf("mTLS is enabled (%s) but the initial Caddy configuration could not be loaded: %v — the API would be reachable without client certificates. Fix Caddy/config and start again.", cfg.MTLSMode, reloadErr)
+		}
+		log.Printf("warn: caddy reload on startup failed: %v", reloadErr)
+	} else if cfg.MTLSEnabled() {
+		// The load succeeded, so Caddy accepted the rendered configuration
+		// and the file was persisted. Verify the persisted file against the
+		// mTLS expectations anyway: a stale or hand-edited file must not
+		// pass.
+		data, rerr := os.ReadFile(cfg.CaddyConfigPath)
+		if rerr != nil {
+			log.Fatalf("mTLS is enabled but the persisted Caddyfile is not readable: %v", rerr)
+		}
+		if err := proxy.VerifyMTLSRendered(string(data), cfg); err != nil {
+			log.Fatalf("mTLS is enabled (%s) but the persisted Caddyfile does not enforce it: %v — refusing to start with an API that is reachable without client certificates.", cfg.MTLSMode, err)
+		}
 	}
 
 	// The enrollment listener (phase C2): a second loopback HTTP server
@@ -257,6 +288,36 @@ func runBackupState(args []string) {
 	if err := st.BackupTo(dbDest); err != nil {
 		log.Fatalf("db backup: %v", err)
 	}
+	// copyPreserving copies a file with the mode and ownership it needs on
+	// the host: certificates 0644, intermediate.key 0640 root:caddy,
+	// client-ca.key 0600 root. The backup must be restorable — a restore
+	// that leaves every file 0600 root:root would leave Caddy unable to read
+	// intermediate.key and client-ca.crt. The ownership of the source is
+	// preserved (root:caddy in the field); on machines without the caddy
+	// group the copy stays root:root.
+	copyPreserving := func(src, dst string) {
+		info, err := os.Stat(src)
+		if err != nil {
+			log.Printf("warn: skipping %s (%v)", src, err)
+			return
+		}
+		data, err := os.ReadFile(src)
+		if err != nil {
+			log.Printf("warn: skipping %s (%v)", src, err)
+			return
+		}
+		if err := os.WriteFile(dst, data, info.Mode().Perm()); err != nil {
+			log.Fatalf("copy %s: %v", dst, err)
+		}
+		if err := os.Chmod(dst, info.Mode().Perm()); err != nil {
+			log.Printf("warn: chmod %s: %v", dst, err)
+		}
+		if err := os.Chown(dst, int(info.Sys().(*syscall.Stat_t).Uid), int(info.Sys().(*syscall.Stat_t).Gid)); err != nil {
+			// No permission (or no matching user/group): keep root ownership,
+			// the runbook documents the manual chown after a restore.
+			log.Printf("warn: chown %s: %v (the copy stays with the current owner)", dst, err)
+		}
+	}
 	copyFile := func(src, dst string) {
 		data, err := os.ReadFile(src)
 		if err != nil {
@@ -273,6 +334,9 @@ func runBackupState(args []string) {
 	if data, err := os.ReadFile(configPath); err == nil {
 		_ = os.WriteFile(filepath.Join(target, "config.yaml"), data, 0o640)
 	}
+	// The Caddyfile belongs to the backup: after a restore Caddy must start
+	// with the configuration the platform rendered last.
+	copyPreserving(cfg.CaddyConfigPath, filepath.Join(target, "Caddyfile"))
 	// Deploy-Keys rekursiv kopieren
 	_ = filepath.Walk(cfg.KeysDir(), func(p string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() {
@@ -284,13 +348,15 @@ func runBackupState(args []string) {
 		copyFile(p, dst)
 		return nil
 	})
-	// CA files (root/intermediate incl. keys) — treat confidentially.
+	// CA files (root/intermediate incl. keys) — treat confidentially. The
+	// modes and ownership are preserved so the copy is directly restorable
+	// (intermediate.key must stay 0640 root:caddy for the caddy user).
 	if entries, err := os.ReadDir(cfg.CADir); err == nil {
 		caDir := filepath.Join(target, "ca")
 		_ = os.MkdirAll(caDir, 0o750)
 		for _, en := range entries {
 			if !en.IsDir() {
-				copyFile(filepath.Join(cfg.CADir, en.Name()), filepath.Join(caDir, en.Name()))
+				copyPreserving(filepath.Join(cfg.CADir, en.Name()), filepath.Join(caDir, en.Name()))
 			}
 		}
 	}
@@ -302,7 +368,7 @@ func runBackupState(args []string) {
 			_ = os.MkdirAll(pkiDir, 0o750)
 			for _, en := range entries {
 				if !en.IsDir() {
-					copyFile(filepath.Join(cfg.PKIDir, en.Name()), filepath.Join(pkiDir, en.Name()))
+					copyPreserving(filepath.Join(cfg.PKIDir, en.Name()), filepath.Join(pkiDir, en.Name()))
 				}
 			}
 		}

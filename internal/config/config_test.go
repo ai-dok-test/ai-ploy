@@ -28,7 +28,6 @@ func clearCAEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
 		"AIPLOY_CA_MODE",
-		"AIPLOY_CA_PUBLIC_DIR",
 		"AIPLOY_ENROLL_LISTEN",
 	} {
 		t.Setenv(k, "")
@@ -264,17 +263,15 @@ func TestConfigMonitorInvalidEnvBoolKeepsFileValue(t *testing.T) {
 	}
 }
 
-// The CA settings have defaults: managed mode, a dedicated public directory
-// and the loopback enrollment listener of the mTLS phase.
+// The CA settings have defaults: managed mode and the loopback enrollment
+// listener of the mTLS phase.
 func TestConfigCADefaults(t *testing.T) {
 	clearMonitorEnv(t)
 	clearCAEnv(t)
 	cfg := Defaults()
+	cfg.Domain = "test.local"
 	if cfg.CAMode != CAModeManaged {
 		t.Errorf("ca_mode = %q, want %q", cfg.CAMode, CAModeManaged)
-	}
-	if cfg.CAPublicDir != "/var/lib/aiploy/ca-public" {
-		t.Errorf("ca_public_dir = %q", cfg.CAPublicDir)
 	}
 	if cfg.EnrollListen != "127.0.0.1:8081" {
 		t.Errorf("enroll_listen = %q", cfg.EnrollListen)
@@ -293,7 +290,6 @@ func TestConfigCAFromFile(t *testing.T) {
 	path := writeConfig(t, "domain: test.local\n"+
 		"ca_mode: offline\n"+
 		"ca_dir: "+caDir+"\n"+
-		"ca_public_dir: /tmp/aiploy-ca-public-test\n"+
 		"enroll_listen: 127.0.0.1:9081\n")
 	cfg, err := Load(path)
 	if err != nil {
@@ -304,9 +300,6 @@ func TestConfigCAFromFile(t *testing.T) {
 	}
 	if cfg.CADir != caDir {
 		t.Errorf("ca_dir = %q, want %q", cfg.CADir, caDir)
-	}
-	if cfg.CAPublicDir != "/tmp/aiploy-ca-public-test" {
-		t.Errorf("ca_public_dir = %q", cfg.CAPublicDir)
 	}
 	if cfg.EnrollListen != "127.0.0.1:9081" {
 		t.Errorf("enroll_listen = %q", cfg.EnrollListen)
@@ -320,7 +313,6 @@ func TestConfigCAEnvOverridesFile(t *testing.T) {
 	caDir := writeOfflineCAFiles(t, filepath.Join(t.TempDir(), "pki"))
 	path := writeConfig(t, "domain: test.local\nca_mode: managed\nca_dir: "+caDir+"\n")
 	t.Setenv("AIPLOY_CA_MODE", "offline")
-	t.Setenv("AIPLOY_CA_PUBLIC_DIR", "/tmp/aiploy-ca-public-env")
 	t.Setenv("AIPLOY_ENROLL_LISTEN", "127.0.0.1:9082")
 
 	cfg, err := Load(path)
@@ -329,9 +321,6 @@ func TestConfigCAEnvOverridesFile(t *testing.T) {
 	}
 	if cfg.CAMode != CAModeOffline {
 		t.Errorf("ca_mode = %q, want offline", cfg.CAMode)
-	}
-	if cfg.CAPublicDir != "/tmp/aiploy-ca-public-env" {
-		t.Errorf("ca_public_dir = %q", cfg.CAPublicDir)
 	}
 	if cfg.EnrollListen != "127.0.0.1:9082" {
 		t.Errorf("enroll_listen = %q", cfg.EnrollListen)
@@ -407,6 +396,7 @@ func TestConfigMTLSDefaults(t *testing.T) {
 	clearMonitorEnv(t)
 	clearCAEnv(t)
 	cfg := Defaults()
+	cfg.Domain = "test.local"
 	if cfg.MTLSMode != MTLSOff {
 		t.Errorf("mtls_mode = %q, want off", cfg.MTLSMode)
 	}
@@ -536,5 +526,102 @@ func TestConfigMTLSCIDRsMandatoryForPublicRequired(t *testing.T) {
 	path = writeConfig(t, "domain: test.local\nexposure: lan\nmtls_mode: required\n")
 	if _, err := Load(path); err != nil {
 		t.Fatalf("required+lan must validate without CIDRs: %v", err)
+	}
+}
+
+// The mTLS validation also runs in offline mode — exactly the Pass 2
+// configuration. A typo in mtls_mode must not silently disable mTLS there.
+func TestConfigOfflineRunsMTLSValidation(t *testing.T) {
+	clearMonitorEnv(t)
+	clearCAEnv(t)
+	caDir := writeOfflineCAFiles(t, filepath.Join(t.TempDir(), "pki"))
+	base := "ca_mode: offline\nca_dir: " + caDir + "\n"
+
+	// Offline + unknown mtls_mode -> error.
+	if _, err := Load(writeConfig(t, "domain: test.local\n"+base+"mtls_mode: ofline\n")); err == nil {
+		t.Error("offline + unknown mtls_mode must be an error")
+	} else if !strings.Contains(err.Error(), "mtls_mode") {
+		t.Errorf("error does not name mtls_mode: %v", err)
+	}
+	// Offline + TTL out of range -> error.
+	if _, err := Load(writeConfig(t, "domain: test.local\n"+base+"mtls_cert_ttl_hours: 0\n")); err == nil {
+		t.Error("offline + ttl 0 must be an error")
+	}
+	// Offline + unparsable CIDR -> error.
+	if _, err := Load(writeConfig(t, "domain: test.local\n"+base+"mtls_enroll_cidrs: bad/cidr\n")); err == nil {
+		t.Error("offline + invalid cidr must be an error")
+	}
+	// Offline + required + public without CIDRs -> error.
+	if _, err := Load(writeConfig(t, "domain: test.local\nexposure: public\n"+base+"mtls_mode: required\n")); err == nil {
+		t.Error("offline + required + public without cidrs must be an error")
+	}
+	// Offline + valid mTLS settings -> no error.
+	if _, err := Load(writeConfig(t, "domain: test.local\n"+base+"mtls_mode: required\nmtls_enroll_cidrs: 10.0.0.0/8\n")); err != nil {
+		t.Errorf("offline + valid mTLS settings must load: %v", err)
+	}
+}
+
+// The listeners must be loopback: the binding and the CIDR filter depend on
+// it. enroll_listen is always loopback, listen whenever mTLS is not off.
+func TestConfigLoopbackListeners(t *testing.T) {
+	clearMonitorEnv(t)
+	clearCAEnv(t)
+	// enroll_listen non-loopback is always an error.
+	if _, err := Load(writeConfig(t, "domain: test.local\nenroll_listen: 0.0.0.0:8081\n")); err == nil {
+		t.Error("a non-loopback enroll_listen must be an error")
+	} else if !strings.Contains(err.Error(), "enroll_listen") {
+		t.Errorf("error does not name enroll_listen: %v", err)
+	}
+	// listen non-loopback is an error with mTLS on.
+	if _, err := Load(writeConfig(t, "domain: test.local\nmtls_mode: required\nlisten: 0.0.0.0:8080\n")); err == nil {
+		t.Error("a non-loopback listen with mTLS must be an error")
+	} else if !strings.Contains(err.Error(), "listen") {
+		t.Errorf("error does not name listen: %v", err)
+	}
+	// listen non-loopback is fine with mTLS off.
+	if _, err := Load(writeConfig(t, "domain: test.local\nmtls_mode: off\nlisten: 0.0.0.0:8080\n")); err != nil {
+		t.Errorf("a non-loopback listen with mTLS off must load: %v", err)
+	}
+	// Loopback variants are accepted.
+	if _, err := Load(writeConfig(t, "domain: test.local\nmtls_mode: required\nlisten: [::1]:8080\nenroll_listen: localhost:8081\n")); err != nil {
+		t.Errorf("loopback listeners must load: %v", err)
+	}
+}
+
+// The domain and the interpolated paths/listens are validated: an unusable
+// value is a start-up error, not a broken reload.
+func TestConfigCaddyfileInterpolationSafety(t *testing.T) {
+	clearMonitorEnv(t)
+	clearCAEnv(t)
+	// Domain charset.
+	if _, err := Load(writeConfig(t, "domain: smoke .invalid\n")); err == nil {
+		t.Error("a domain with a space must be an error")
+	}
+	if _, err := Load(writeConfig(t, "domain: smoke_in.valid\n")); err == nil {
+		t.Error("an underscore domain must be an error")
+	}
+	if _, err := Load(writeConfig(t, "domain: \n")); err == nil {
+		t.Error("an empty domain must be an error")
+	}
+	if _, err := Load(writeConfig(t, "domain: smoke.invalid\n")); err != nil {
+		t.Errorf("a valid domain must load: %v", err)
+	}
+	// Path charset (no whitespace/newlines).
+	caDir := writeOfflineCAFiles(t, filepath.Join(t.TempDir(), "pki"))
+	if _, err := Load(writeConfig(t, "domain: test.local\nca_mode: offline\nca_dir: "+caDir+"\npki_dir: /tmp/a ploy\n")); err == nil {
+		t.Error("a pki_dir with whitespace must be an error")
+	}
+	if _, err := Load(writeConfig(t, "domain: test.local\ncaddy_admin_socket: /run/sock\n")); err != nil {
+		t.Errorf("a clean caddy_admin_socket must load: %v", err)
+	}
+	if _, err := Load(writeConfig(t, "domain: test.local\ncaddy_admin_socket: /run/ca ddy.sock\n")); err == nil {
+		t.Error("a caddy_admin_socket with whitespace must be an error")
+	}
+	// Listen values must parse as host:port.
+	if _, err := Load(writeConfig(t, "domain: test.local\nenroll_listen: no-port\n")); err == nil {
+		t.Error("an enroll_listen without port must be an error")
+	}
+	if _, err := Load(writeConfig(t, "domain: test.local\nlisten: 127.0.0.1 8080\n")); err == nil {
+		t.Error("a listen with whitespace must be an error")
 	}
 }

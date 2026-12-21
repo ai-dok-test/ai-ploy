@@ -31,6 +31,45 @@ func (s *Server) EnrollHandler() http.Handler {
 	return mux
 }
 
+// maxEnrollRequestsPerMinute is the per-IP rate limit of the unauthenticated
+// enrollment endpoint.
+const maxEnrollRequestsPerMinute = 10
+
+// enrollRateOK limits enrollment attempts to maxEnrollRequestsPerMinute per
+// source IP and minute (429 rate_limited). The listener is loopback-only and
+// Caddy stamps X-Real-IP, so the key is the real source.
+func (s *Server) enrollRateOK(w http.ResponseWriter, r *http.Request) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	min := time.Now().UTC().Format("2006-01-02T15:04")
+	if s.lastMin != min {
+		s.rate = map[string]map[string]int{}
+		s.lastMin = min
+	}
+	ip := clientIP(r)
+	m := s.rate["enroll:"+ip]
+	if m == nil {
+		m = map[string]int{}
+		s.rate["enroll:"+ip] = m
+	}
+	m[min]++
+	if m[min] > maxEnrollRequestsPerMinute {
+		writeErr(w, 429, "rate_limited", "Too many enrollment attempts from this source", "wait a minute", nil)
+		return false
+	}
+	return true
+}
+
+// requireMTLS answers 409 mtls_disabled while mtls_mode is off: no mTLS
+// endpoint is live then, not even read-only ones.
+func requireMTLS(w http.ResponseWriter, s *Server) bool {
+	if !s.cfg.MTLSEnabled() {
+		writeErr(w, 409, "mtls_disabled", "mTLS is disabled on this platform (mtls_mode: off)", "", nil)
+		return false
+	}
+	return true
+}
+
 // issueClientCert ensures the client CA exists and issues a certificate for
 // the token. The certificate is not yet stored — the caller decides how
 // (enrollment consumes the enrollment token, renewal does not).
@@ -64,12 +103,15 @@ func (s *Server) issueClientCert(tokenID string, csr *x509.CertificateRequest, l
 // createEnrollToken mints a one-time enrollment credential (operator only).
 // The secret is shown exactly once; only its SHA-256 is stored.
 func (s *Server) createEnrollToken(w http.ResponseWriter, r *http.Request) {
+	if !requireMTLS(w, s) {
+		return
+	}
 	tok, _ := tokenFrom(r)
 	if tok.Role != "operator" {
 		var probe struct {
 			TokenID string `json:"token_id"`
 		}
-		_ = readJSON(r, &probe)
+		_ = readJSONLimit(w, r, &probe, maxEnrollJSONBytes)
 		s.audit(r, tok, "mtls.enroll_token.create", probe.TokenID, 403)
 		writeErr(w, 403, "forbidden", "Only the operator may mint enrollment tokens", "", nil)
 		return
@@ -79,7 +121,7 @@ func (s *Server) createEnrollToken(w http.ResponseWriter, r *http.Request) {
 		Label      string `json:"label"`
 		TTLMinutes int    `json:"ttl_minutes"`
 	}
-	if err := readJSON(r, &body); err != nil || body.TokenID == "" {
+	if err := readJSONLimit(w, r, &body, maxEnrollJSONBytes); err != nil || body.TokenID == "" {
 		writeErr(w, 400, "invalid_request", "token_id is required", "", nil)
 		return
 	}
@@ -115,8 +157,10 @@ func (s *Server) createEnrollToken(w http.ResponseWriter, r *http.Request) {
 // valid, certificate cap. The token is consumed atomically together with the
 // insert; a concurrent second use loses.
 func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
-	if !s.cfg.MTLSEnabled() {
-		writeErr(w, 409, "mtls_disabled", "mTLS is disabled on this platform", "", nil)
+	if !requireMTLS(w, s) {
+		return
+	}
+	if !s.enrollRateOK(w, r) {
 		return
 	}
 	var body struct {
@@ -124,8 +168,8 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 		CSR         string `json:"csr"`
 		Label       string `json:"label"`
 	}
-	if err := readJSON(r, &body); err != nil || body.EnrollToken == "" || body.CSR == "" {
-		writeErr(w, 400, "invalid_request", "enroll_token and csr are required", "", nil)
+	if err := readJSONLimit(w, r, &body, maxEnrollJSONBytes); err != nil || body.EnrollToken == "" || body.CSR == "" {
+		writeErr(w, 400, "invalid_request", "enroll_token and csr are required (body limited to 16 KiB)", "", nil)
 		return
 	}
 	rec, ok := s.st.CheckEnrollToken(body.EnrollToken)
@@ -170,7 +214,11 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	_ = evicted
+	// The cap may have revoked the oldest certificates of the token — that
+	// is an audited event, not a silent side effect.
+	if len(evicted) > 0 {
+		s.st.Audit(rec.TokenID, "mtls.evict", strings.Join(evicted, ","), 200, clientIP(r))
+	}
 	s.st.Audit(rec.TokenID, "mtls.enroll", certRec.Serial, 201, clientIP(r))
 	writeJSON(w, 201, map[string]any{
 		"certificate":    string(certPEM),
@@ -189,6 +237,9 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 // here. The old certificate stays valid — a long-running MCP process and a
 // CLI call may hold different certificates.
 func (s *Server) renewClientCert(w http.ResponseWriter, r *http.Request) {
+	if !requireMTLS(w, s) {
+		return
+	}
 	tok, _ := tokenFrom(r)
 	serial := clientSerialHeader(r)
 	if serial == "" {
@@ -208,7 +259,7 @@ func (s *Server) renewClientCert(w http.ResponseWriter, r *http.Request) {
 		CSR   string `json:"csr"`
 		Label string `json:"label"`
 	}
-	if err := readJSON(r, &body); err != nil || body.CSR == "" {
+	if err := readJSONLimit(w, r, &body, maxEnrollJSONBytes); err != nil || body.CSR == "" {
 		writeErr(w, 400, "invalid_request", "csr is required", "", nil)
 		return
 	}
@@ -230,13 +281,19 @@ func (s *Server) renewClientCert(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal", "The certificate could not be issued", err.Error(), nil)
 		return
 	}
-	if _, err := s.st.EnrollClientCert(newCert); err != nil {
+	evicted, err := s.st.EnrollClientCert(newCert)
+	if err != nil {
 		if errors.Is(err, store.ErrClientCertLimit) {
 			writeErr(w, 429, "mtls_cert_limit", "The certificate limit for this token is exhausted", "", nil)
 			return
 		}
 		writeErr(w, 500, "internal", err.Error(), "", nil)
 		return
+	}
+	// The cap may have revoked the oldest certificates of the token — an
+	// audited event, not a silent side effect.
+	if len(evicted) > 0 {
+		s.st.Audit(tok.ID, "mtls.evict", strings.Join(evicted, ","), 200, clientIP(r))
 	}
 	s.audit(r, tok, "mtls.renew", newCert.Serial, 201)
 	writeJSON(w, 201, map[string]any{
@@ -287,6 +344,9 @@ func canonicalSerial(raw string) string {
 // listClientCerts returns the newest certificates (operator only). No key
 // material exists in this table — only serials, labels and fingerprints.
 func (s *Server) listClientCerts(w http.ResponseWriter, r *http.Request) {
+	if !requireMTLS(w, s) {
+		return
+	}
 	if !requireOperator(w, r) {
 		return
 	}
@@ -316,6 +376,9 @@ func (s *Server) listClientCerts(w http.ResponseWriter, r *http.Request) {
 // check); the TLS handshake itself still succeeds until the certificate
 // expires or Caddy restarts.
 func (s *Server) revokeClientCert(w http.ResponseWriter, r *http.Request) {
+	if !requireMTLS(w, s) {
+		return
+	}
 	tok, _ := tokenFrom(r)
 	if !requireOperator(w, r) {
 		return

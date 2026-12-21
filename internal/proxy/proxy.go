@@ -50,17 +50,25 @@ func Render(cfg config.Config, routes []Route) string {
 		if cfg.CAMode == config.CAModeOffline {
 			// Offline root CA: the host holds only a rotatable intermediate,
 			// the root certificate is provided without its key (S-C1-a).
-			b.WriteString("\t\t\troot {\n\t\t\t\tcert " + filepath.Join(cfg.CADir, "root.crt") + "\n\t\t\t}\n")
-			b.WriteString("\t\t\tintermediate {\n\t\t\t\tcert " + filepath.Join(cfg.CADir, "intermediate.crt") + "\n\t\t\t\tkey " + filepath.Join(cfg.CADir, "intermediate.key") + "\n\t\t\t}\n")
+			// The paths are quoted: they are interpolated and must survive
+			// even if a future path ever contained characters Caddy would
+			// tokenize (config.Validate already rejects whitespace).
+			b.WriteString("\t\t\troot {\n\t\t\t\tcert \"" + filepath.Join(cfg.CADir, "root.crt") + "\"\n\t\t\t}\n")
+			b.WriteString("\t\t\tintermediate {\n\t\t\t\tcert \"" + filepath.Join(cfg.CADir, "intermediate.crt") + "\"\n\t\t\t\tkey \"" + filepath.Join(cfg.CADir, "intermediate.key") + "\"\n\t\t\t}\n")
 		}
 		b.WriteString("\t\t}\n\t}\n")
 	}
 	b.WriteString("}\n\n")
-	// The ca.<domain> site serves ca_public_dir, never ca_dir: ca_dir holds
-	// private keys in offline mode (the intermediate key), the public
-	// directory contains only the root certificate (see EnsurePublicRoot).
+	// The ca.<domain> site serves ca_dir directly. That is safe despite the
+	// key material in it (offline mode holds intermediate.key there): the
+	// file_server only ever answers the exact matcher "@root path /root.crt"
+	// — every other request (including /intermediate.key) falls into the
+	// catch-all handle and is answered with 404. A separate public copy of
+	// the root was dropped because it left a 404 window on a fresh host,
+	// where Caddy creates root.crt lazily and EnsurePublicRoot only ran on
+	// reloads.
 	b.WriteString("(ca_files) {\n")
-	b.WriteString("\troot * " + cfg.CAPublicDir + "\n")
+	b.WriteString("\troot * \"" + cfg.CADir + "\"\n")
 	b.WriteString("\theader Content-Type application/x-x509-ca-cert\n")
 	b.WriteString("\theader Content-Disposition \"attachment; filename=aiploy-root.crt\"\n")
 	b.WriteString("\t@root path /root.crt\n")
@@ -84,7 +92,7 @@ func Render(cfg config.Config, routes []Route) string {
 				if cfg.MTLSMode == config.MTLSRequired {
 					mode = "require_and_verify"
 				}
-				b.WriteString("\ttls {\n\t\tclient_auth {\n\t\t\tmode " + mode + "\n\t\t\ttrust_pool file " + filepath.Join(cfg.PKIDir, pki.ClientCACertFile) + "\n\t\t}\n\t}\n")
+				b.WriteString("\ttls {\n\t\tclient_auth {\n\t\t\tmode " + mode + "\n\t\t\ttrust_pool file \"" + filepath.Join(cfg.PKIDir, pki.ClientCACertFile) + "\"\n\t\t}\n\t}\n")
 			}
 			// In all modes the identity headers are stamped (S-M-e):
 			// header_up overwrites client-supplied headers, so a request can
@@ -118,41 +126,6 @@ func Render(cfg config.Config, routes []Route) string {
 	return b.String()
 }
 
-// EnsurePublicRoot publishes the root certificate of the CA in
-// ca_public_dir: the ca.<domain> site serves only this directory, because
-// ca_dir holds private keys in offline mode (the intermediate key). The
-// copy is atomic (temp file + rename) and the file gets 0644.
-//
-// In managed mode a missing root.crt is not an error: Caddy provisions its
-// CA lazily on the first certificate, and a later reload publishes it. In
-// offline mode the file must exist (the config validation and the
-// aiployd start check enforce this) and a failure is an error.
-func EnsurePublicRoot(cfg config.Config) error {
-	src := filepath.Join(cfg.CADir, "root.crt")
-	data, err := os.ReadFile(src)
-	if err != nil {
-		if cfg.CAMode != config.CAModeOffline && os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("ca root certificate %s: %w", src, err)
-	}
-	if err := os.MkdirAll(cfg.CAPublicDir, 0o755); err != nil {
-		return fmt.Errorf("create %s: %w", cfg.CAPublicDir, err)
-	}
-	dst := cfg.CAPublicRootPath()
-	tmp := dst + fmt.Sprintf(".tmp-%d", os.Getpid())
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return fmt.Errorf("write %s: %w", tmp, err)
-	}
-	// In case the temp file already existed with another mode.
-	_ = os.Chmod(tmp, 0o644)
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("publish %s: %w", dst, err)
-	}
-	return nil
-}
-
 // adminLoad posts the configuration to the admin API of the Caddy instance
 // listening on the given Unix socket and returns the HTTP status and the
 // response body. It is a package variable so that the tests can inject a
@@ -184,14 +157,25 @@ var adminLoad = func(sockPath string, content []byte) (int, []byte, error) {
 // Reload loads the configuration via the admin API and persists the
 // Caddyfile afterwards. The order matters: the file on disk is what Caddy
 // starts from after a restart, so a configuration that Caddy rejected must
-// never become that file — a failed load leaves the existing file
-// byte-identical and returns the error. Errors are returned so the caller
-// can record them on the deployment; the platform stays operable even
-// without a reload (Caddy keeps running with the old config and the old
-// file).
+// never become that file — a failed load (HTTP error) leaves the existing
+// file byte-identical and returns the error.
+//
+// The one exception: when the admin socket is unreachable (Caddy is not
+// running at all, e.g. right after a restore), the rendered configuration is
+// persisted anyway and the connection error returned. Otherwise nothing
+// could ever write the Caddyfile on a host whose Caddy is down, and Caddy
+// could never start — a deadlock until the installer bootstrap runs.
+//
+// Errors are returned so the caller can record them on the deployment; the
+// platform stays operable even without a reload (Caddy keeps running with
+// the old config and, on HTTP errors, the old file).
 func Reload(cfg config.Config, content string) error {
 	status, body, err := adminLoad(cfg.CaddyAdminSock, []byte(content))
 	if err != nil {
+		// Caddy unreachable: persist for the next start, then report.
+		if perr := persistCaddyfile(cfg.CaddyConfigPath, content); perr != nil {
+			return fmt.Errorf("caddy admin: %w (persisting the Caddyfile failed as well: %v)", err, perr)
+		}
 		return fmt.Errorf("caddy admin: %w", err)
 	}
 	if status >= 300 {
@@ -256,14 +240,48 @@ func RoutesFromStore(cfg config.Config, st *store.Store) ([]Route, error) {
 }
 
 func ReloadFromStore(cfg config.Config, st *store.Store) error {
-	// Publish the root certificate before the render: the ca.<domain> site
-	// serves ca_public_dir (see EnsurePublicRoot).
-	if err := EnsurePublicRoot(cfg); err != nil {
-		return err
-	}
 	routes, err := RoutesFromStore(cfg, st)
 	if err != nil {
 		return err
 	}
 	return Reload(cfg, Render(cfg, routes))
+}
+
+// RenderedConfig renders the current proxy configuration from the store
+// state (RoutesFromStore + Render) without loading it. The startup
+// verification of aiployd uses it to check the persisted Caddyfile against
+// the expected mTLS blocks.
+func RenderedConfig(cfg config.Config, st *store.Store) (string, error) {
+	routes, err := RoutesFromStore(cfg, st)
+	if err != nil {
+		return "", err
+	}
+	return Render(cfg, routes), nil
+}
+
+// VerifyMTLSRendered checks a rendered (or persisted) Caddyfile against the
+// mTLS expectations of the configuration: with mTLS enabled, the API route
+// must carry the client_auth block with the configured mode, the client CA
+// as trust pool and the serial stamping. A configuration missing any of it
+// would leave the API reachable with a bearer token only — that must never
+// pass the startup verification.
+func VerifyMTLSRendered(caddyfile string, cfg config.Config) error {
+	if !cfg.MTLSEnabled() {
+		return nil
+	}
+	mode := "verify_if_given"
+	if cfg.MTLSMode == config.MTLSRequired {
+		mode = "require_and_verify"
+	}
+	for _, want := range []string{
+		"mode " + mode,
+		"trust_pool file \"" + filepath.Join(cfg.PKIDir, pki.ClientCACertFile) + "\"",
+		"header_up X-Aiploy-Client-Serial {http.request.tls.client.serial}",
+		"header_up X-Aiploy-Client-Fingerprint {http.request.tls.client.fingerprint}",
+	} {
+		if !strings.Contains(caddyfile, want) {
+			return fmt.Errorf("the Caddyfile is missing %q", want)
+		}
+	}
+	return nil
 }

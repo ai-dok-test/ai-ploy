@@ -8,13 +8,21 @@
 #   1. signed release, matching version                          -> 0
 #   2. one byte changed in aiployd-amd64                         -> non-zero
 #   3. signature removed (SHA256SUMS.minisig missing)            -> non-zero
-#   4. side asset (firewall.sh) not covered by the manifest      -> non-zero
+#   4. side asset (firewall.sh) served with content that differs
+#      from the manifest (checksum mismatch)                     -> non-zero
 #   5. manifest version does not match the requested tag         -> non-zero
 #   6. unsigned legacy layout without flags                      -> non-zero
 #   7. unsigned legacy layout with --allow-unsigned
 #      --release-version <tag>                                   -> 0 + warning
 #   8. --release URL without a v… segment and without
 #      --release-version                                         -> non-zero
+#   9. asset listed in the manifest but missing on the server    -> non-zero
+#  10. unsafe manifest entry (../evil): refused, and nothing is
+#      written outside the installer's private temp dir          -> non-zero
+#  11. wrong AIPLOY_TEST_MINISIGN_PUBKEY (other valid key)       -> non-zero
+#  12. install-host.sh itself tampered (manifest covers it)      -> non-zero
+#  13. --verify-only together with --binary                      -> non-zero
+#  14. required asset removed from the manifest (unlisted asset) -> non-zero
 #
 # Usage: test/release-verify-drill.sh
 # Needs: minisign, curl, python3 and Go (for scripts/build-release.sh). Runs
@@ -66,6 +74,21 @@ MINISIGN_SECRET_KEY="$(cat "$TMP/sec")" bash "$ROOT/scripts/sign-release.sh" "$T
 # Unsigned legacy layout: only the per-binary .sha256 files (cases 6/7).
 cp -a "$TMP/pristine" "$TMP/legacy"
 rm -f "$TMP/legacy/SHA256SUMS" "$TMP/legacy/SHA256SUMS.minisig"
+# Manifest lists an asset the server does not serve (case 9).
+cp -a "$TMP/pristine" "$TMP/missing"
+rm "$TMP/missing/agents-snippet.md"
+# Validly signed manifest with an unsafe entry name (case 10): must be
+# refused, and nothing may be written outside the installer's temp dir.
+cp -a "$TMP/pristine" "$TMP/unsafe"
+printf '%s  ../evil\n' "$(sha256sum "$TMP/pristine/SHA256SUMS" | awk '{print $1}')" >> "$TMP/unsafe/SHA256SUMS"
+MINISIGN_SECRET_KEY="$TMP/sec" bash "$ROOT/scripts/sign-release.sh" "$TMP/unsafe" >/dev/null
+# Required assets removed from the manifest (case 14): the host refuses on
+# firewall.sh, the agent on aiploy-skill.md — the unlisted-asset rule.
+cp -a "$TMP/pristine" "$TMP/unlisted"
+sed -i '/ firewall.sh$/d; / aiploy-skill.md$/d' "$TMP/unlisted/SHA256SUMS"
+MINISIGN_SECRET_KEY="$TMP/sec" bash "$ROOT/scripts/sign-release.sh" "$TMP/unlisted" >/dev/null
+# A second, independently valid throwaway key (case 11: wrong trust anchor).
+minisign -G -f -W -p "$TMP/other.pub" -s "$TMP/other.key" -c "aiploy drill other key" >/dev/null
 
 echo "== Serving $TMP on loopback"
 SRV_LOG="$TMP/server.log"
@@ -104,7 +127,9 @@ AGENT=(bash "$ROOT/install/install-agent.sh" --verify-only)
 
 run_case() { # run_case NR INSTALLER EXPECT(0|nonzero) DESC [MUST_MATCH_REGEX] CMD…
   local nr="$1" inst="$2" expect="$3" desc="$4" must=""
-  if [ $# -ge 5 ] && [ "$5" != "bash" ]; then must="$5"; shift; fi
+  # An optional must-match regex may precede the command; the command starts
+  # with one of the known starters (bare `bash` or `env VAR=… bash …`).
+  if [ $# -ge 5 ] && [ "$5" != "bash" ] && [ "$5" != "env" ]; then must="$5"; shift; fi
   shift 4
   local out rc verdict
   out="$("$@" 2>&1)" && rc=0 || rc=$?
@@ -147,11 +172,11 @@ rm -f "$RELDIR/SHA256SUMS.minisig"
 run_case 3 host  nonzero 'SHA256SUMS.minisig removed, no flags'       "${HOST[@]}"  --release "$URL/release" --release-version "$TAG"
 run_case 3 agent nonzero 'SHA256SUMS.minisig removed, no flags'       "${AGENT[@]}" --release "$URL/release" --release-version "$TAG"
 
-# --- Case 4: side asset (firewall.sh) not covered by the manifest -> non-zero
+# --- Case 4: side asset (firewall.sh) served with tampered content -> non-zero
 restore_release
 printf '#!/bin/sh\necho evil\n' > "$RELDIR/firewall.sh"
-run_case 4 host  nonzero 'firewall.sh replaced, not in manifest'      "${HOST[@]}"  --release "$URL/release" --release-version "$TAG"
-run_case 4 agent nonzero 'firewall.sh replaced, not in manifest'      "${AGENT[@]}" --release "$URL/release" --release-version "$TAG"
+run_case 4 host  nonzero 'firewall.sh tampered (checksum mismatch)'   "${HOST[@]}"  --release "$URL/release" --release-version "$TAG"
+run_case 4 agent nonzero 'firewall.sh tampered (checksum mismatch)'   "${AGENT[@]}" --release "$URL/release" --release-version "$TAG"
 
 # --- Case 5: manifest version does not match the requested tag -> non-zero
 run_case 5 host  nonzero 'manifest version v9.9.9 ≠ requested tag'    "${HOST[@]}"  --release "$URL/badversion" --release-version "$TAG"
@@ -170,6 +195,37 @@ run_case 7 agent 0 'legacy layout + --allow-unsigned --release-version' 'WARNING
 # --- Case 8: URL without a v… segment, no --release-version -> non-zero
 run_case 8 host  nonzero 'URL without v… segment, no --release-version' "${HOST[@]}"  --release "$URL/release"
 run_case 8 agent nonzero 'URL without v… segment, no --release-version' "${AGENT[@]}" --release "$URL/release"
+
+# --- Case 9: asset listed in the manifest but missing on the server -> non-zero
+run_case 9 host  nonzero 'listed asset missing on the server'           "${HOST[@]}"  --release "$URL/missing" --release-version "$TAG"
+run_case 9 agent nonzero 'listed asset missing on the server'           "${AGENT[@]}" --release "$URL/missing" --release-version "$TAG"
+
+# --- Case 10: unsafe manifest entry (../evil) -> non-zero, no escape from the temp dir
+run_case 10 host  nonzero 'manifest entry ../evil (unsafe name)'        "${HOST[@]}"  --release "$URL/unsafe" --release-version "$TAG"
+run_case 10 agent nonzero 'manifest entry ../evil (unsafe name)'        "${AGENT[@]}" --release "$URL/unsafe" --release-version "$TAG"
+if [ -e "${TMPDIR:-/tmp}/evil" ]; then
+  echo "FEHLER: unsafe manifest entry escaped the private temp dir (${TMPDIR:-/tmp}/evil)" >&2
+  rm -f "${TMPDIR:-/tmp}/evil"
+  FAILS=$((FAILS + 1))
+fi
+
+# --- Case 11: wrong AIPLOY_TEST_MINISIGN_PUBKEY (valid, different key) -> non-zero
+run_case 11 host  nonzero 'wrong AIPLOY_TEST_MINISIGN_PUBKEY'           env AIPLOY_TEST_MINISIGN_PUBKEY="$TMP/other.pub" "${HOST[@]}"  --release "$URL/release" --release-version "$TAG"
+run_case 11 agent nonzero 'wrong AIPLOY_TEST_MINISIGN_PUBKEY'           env AIPLOY_TEST_MINISIGN_PUBKEY="$TMP/other.pub" "${AGENT[@]}" --release "$URL/release" --release-version "$TAG"
+
+# --- Case 12: install-host.sh itself tampered -> non-zero (manifest covers it)
+restore_release
+printf 'T' | dd of="$RELDIR/install-host.sh" bs=1 seek=0 conv=notrunc status=none
+run_case 12 host  nonzero 'install-host.sh tampered (manifest-covered)' "${HOST[@]}"  --release "$URL/release" --release-version "$TAG"
+run_case 12 agent nonzero 'install-host.sh tampered (manifest-covered)' "${AGENT[@]}" --release "$URL/release" --release-version "$TAG"
+
+# --- Case 13: --verify-only together with --binary -> refusal
+run_case 13 host  nonzero '--verify-only refuses --binary'              "${HOST[@]}"  --verify-only --binary /nonexistent/aiployd --release "$URL/release"
+run_case 13 agent nonzero '--verify-only refuses --binary'              "${AGENT[@]}" --verify-only --binary /nonexistent/aiploy --release "$URL/release"
+
+# --- Case 14: required asset removed from the manifest -> non-zero (unlisted asset)
+run_case 14 host  nonzero 'firewall.sh removed from manifest (unlisted)'    "${HOST[@]}"  --release "$URL/unlisted" --release-version "$TAG"
+run_case 14 agent nonzero 'aiploy-skill.md removed from manifest (unlisted)' "${AGENT[@]}" --release "$URL/unlisted" --release-version "$TAG"
 
 echo
 if [ "$FAILS" -ne 0 ]; then
