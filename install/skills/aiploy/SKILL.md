@@ -24,6 +24,10 @@ The platform is operated entirely via the MCP tools `aiploy_*`
 | `aiploy_env_rollback` | Roll back to `previous` or a SHA (pins in preview/beta) |
 | `aiploy_env_destroy` | Destroy an environment (beta: operator only) |
 | `aiploy_secret_set` | Set/delete secrets (value `null` deletes; values are never read back) |
+| `aiploy_health` | Platform health (Docker, Caddy, disk) |
+| `aiploy_backup_list` | List the volume backups of an environment (beta only) |
+| `aiploy_backup_create` | Create a volume backup (operator only, beta only) |
+| `aiploy_backup_restore` | Restore a volume backup (operator only, beta only); redeploys the environment |
 
 ## URL scheme
 

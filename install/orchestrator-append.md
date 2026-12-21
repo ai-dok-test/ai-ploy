@@ -5,7 +5,8 @@ environments/URLs: delegate execution to an executing agent (fixer) with
 these facts, or use the MCP tools `aiploy_*` directly
 (aiploy_project_create, aiploy_env_create, aiploy_env_deploy,
 aiploy_deployment_status, aiploy_env_logs, aiploy_env_status,
-aiploy_env_rollback, aiploy_secret_set).
+aiploy_env_rollback, aiploy_secret_set, aiploy_health,
+aiploy_backup_list, aiploy_backup_create, aiploy_backup_restore).
 
 - URL scheme: dev = `https://<project>.dev.<domain>`, preview = `.prev.`,
   beta = `.beta.` (domain + CA file are in `~/.config/aiploy/config.json`).

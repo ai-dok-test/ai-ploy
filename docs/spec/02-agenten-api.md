@@ -194,6 +194,10 @@ The MCP server (`aiploy mcp`, stdio) maps the REST endpoints as tools:
 | `aiploy_env_destroy` | `project`, `env` | `DELETE …/environments/{env}` |
 | `aiploy_secret_set` | `project`, `env`, `secrets` | `PUT …/secrets` |
 | `aiploy_whoami` | – | `GET /whoami` |
+| `aiploy_health` | – | `GET /health` |
+| `aiploy_backup_list` | `project`, `env` | `GET …/backups` |
+| `aiploy_backup_create` | `project`, `env` | `POST …/backups` |
+| `aiploy_backup_restore` | `project`, `env`, `backup_id` | `POST …/backups/{id}/restore` |
 
 Errors are returned as `isError` with code, message, hint, and details, so the agent knows what to do without a second call.
 

@@ -66,6 +66,16 @@ func toolsList() []toolDef {
 		{"aiploy_secret_set", "Set secrets (values are never returned).", objSchema(map[string]any{
 			"project": strProp("Project"), "env": strProp("Environment"), "secrets": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
 		}, "project", "env", "secrets")},
+		{"aiploy_health", "Reports the platform health (Docker, Caddy, disk).", objSchema(map[string]any{})},
+		{"aiploy_backup_list", "Lists the restic volume backups of an environment; backups exist only for beta.", objSchema(map[string]any{
+			"project": strProp("Project"), "env": strProp("Environment (beta)"),
+		}, "project", "env")},
+		{"aiploy_backup_create", "Creates a restic volume backup of an environment (operator only, beta only).", objSchema(map[string]any{
+			"project": strProp("Project"), "env": strProp("Environment (beta)"),
+		}, "project", "env")},
+		{"aiploy_backup_restore", "Restores a volume backup of an environment (operator only, beta only) and redeploys the environment afterwards.", objSchema(map[string]any{
+			"project": strProp("Project"), "env": strProp("Environment (beta)"), "backup_id": strProp("Snapshot ID from aiploy_backup_list"),
+		}, "project", "env", "backup_id")},
 	}
 }
 
@@ -140,6 +150,14 @@ func (c *Client) callTool(name string, args map[string]any) (map[string]any, int
 			}
 		}
 		return c.call("PUT", "/v1/projects/"+argString(args, "project")+"/environments/"+argString(args, "env")+"/secrets", map[string]any{"secrets": secrets})
+	case "aiploy_health":
+		return c.call("GET", "/v1/health", nil)
+	case "aiploy_backup_list":
+		return c.call("GET", "/v1/projects/"+argString(args, "project")+"/environments/"+argString(args, "env")+"/backups", nil)
+	case "aiploy_backup_create":
+		return c.call("POST", "/v1/projects/"+argString(args, "project")+"/environments/"+argString(args, "env")+"/backups", map[string]any{})
+	case "aiploy_backup_restore":
+		return c.call("POST", "/v1/projects/"+argString(args, "project")+"/environments/"+argString(args, "env")+"/backups/"+argString(args, "backup_id")+"/restore", map[string]any{})
 	}
 	return nil, 0, fmt.Errorf("unknown tool %s", name)
 }
