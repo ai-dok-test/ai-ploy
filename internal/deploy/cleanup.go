@@ -57,6 +57,12 @@ func (m *Manager) DestroyEnvironment(project, kind, branch string) error {
 	if err := m.st.UpdateEnvironment(env); err != nil {
 		return err
 	}
+	// Volume quotas (phase C4): the measurements of the destroyed environment
+	// go with it — a re-created environment must not inherit an "exceeded"
+	// state (that would suppress the alarm of a real first exceed).
+	if _, err := m.st.PruneVolumeQuotas(); err != nil {
+		log.Printf("volume quotas: pruning after destroy failed: %v", err)
+	}
 	return proxy.ReloadFromStore(m.cfg, m.st)
 }
 
