@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"context"
 	"fmt"
 	"log"
 	mrand "math/rand"
@@ -57,7 +58,7 @@ func (m *Manager) DesiredFor(project, kind string) (string, string, error) {
 		return ref, sha, nil
 	case "beta":
 		pat := globPattern(m.betaPattern(project, kind))
-		out, err := runCmd(env, dir, "git", "for-each-ref",
+		out, err := m.git(context.Background(), env, dir, "for-each-ref",
 			"--format=%(refname:short)%09%(objectname)%09%(*objectname)%09%(creatordate:unix)",
 			"refs/tags/")
 		if err != nil {

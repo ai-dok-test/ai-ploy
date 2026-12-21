@@ -39,6 +39,8 @@ type Manager struct {
 	cancels    *cancelRegistry
 	// monCounters holds the failure counters of the runtime monitor.
 	monCounters *monitorState
+	// gitLocks serializes the git commands per checkout directory (see git).
+	gitLocks map[string]*sync.Mutex
 }
 
 func NewManager(cfg config.Config, st *store.Store) *Manager {
@@ -52,6 +54,38 @@ func NewManager(cfg config.Config, st *store.Store) *Manager {
 	// The quota loop reads the configured interval from the first tick on.
 	m.publishVolumeInterval()
 	return m
+}
+
+// gitLock returns the mutex of a checkout directory. Every git command that
+// runs in a checkout holds it (see git): a fetch that starts while the clone
+// of the same directory is still running fails in the half-initialized
+// repository ("fatal: mismatched algorithms: client sha1; server sha256"),
+// which the reconciler loop and a manual reconcile could trigger on a fresh
+// environment.
+func (m *Manager) gitLock(dir string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.gitLocks == nil {
+		m.gitLocks = map[string]*sync.Mutex{}
+	}
+	l, ok := m.gitLocks[dir]
+	if !ok {
+		l = &sync.Mutex{}
+		m.gitLocks[dir] = l
+	}
+	return l
+}
+
+// git runs a git command in a checkout directory under that directory's lock
+// (git clone is locked on its target directory). Commands outside a checkout
+// (dir empty and no target) run unlocked.
+func (m *Manager) git(ctx context.Context, env []string, dir string, args ...string) (string, error) {
+	if dir != "" {
+		lock := m.gitLock(dir)
+		lock.Lock()
+		defer lock.Unlock()
+	}
+	return runCmdC(ctx, env, dir, "git", args...)
 }
 
 func (m *Manager) envLock(key string) *sync.Mutex {
@@ -185,6 +219,12 @@ func (m *Manager) ensureCheckout(project, kind, branch, repoURL string) error {
 func (m *Manager) ensureCheckoutCtx(ctx context.Context, project, kind, branch, repoURL string) error {
 	dir := m.checkoutDir(project, kind, branch)
 	gitEnv := m.gitEnv(project)
+	// The existence check and clone/fetch belong together under the lock of
+	// the directory: otherwise a second caller sees the half-written .git of
+	// a running clone and fetches in it (see gitLock).
+	lock := m.gitLock(dir)
+	lock.Lock()
+	defer lock.Unlock()
 	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
 		if out, err := runCmdC(ctx, gitEnv, dir, "git", "fetch", "origin", "--tags", "--prune"); err != nil {
 			return fmt.Errorf("git fetch: %v\n%s", err, tailLines(out, 20))
@@ -225,7 +265,7 @@ func (m *Manager) resolveRefCtx(ctx context.Context, project, kind, branch, ref 
 	gitEnv := m.gitEnv(project)
 	// Remote first: the local branch in the checkout is a stale clone state.
 	for _, cand := range []string{"origin/" + ref, ref, "refs/tags/" + ref, "refs/heads/" + ref} {
-		out, err := runCmdC(ctx, gitEnv, dir, "git", "rev-parse", "--verify", cand+"^{commit}")
+		out, err := m.git(ctx, gitEnv, dir, "rev-parse", "--verify", cand+"^{commit}")
 		if err == nil {
 			return strings.TrimSpace(out), nil
 		}
@@ -684,12 +724,12 @@ func (m *Manager) RunDeployment(depID string) {
 		sha = resolved
 	}
 	dep.SHA = sha
-	if out, err := runCmdC(ctx, m.gitEnv(dep.Project), repoDir, "git", "checkout", "-f", sha); err != nil {
+	if out, err := m.git(ctx, m.gitEnv(dep.Project), repoDir, "checkout", "-f", sha); err != nil {
 		fail("ref_not_found", "Checkout failed", tailLines(out, 20))
 		return
 	}
-	_, _ = runCmdC(ctx, m.gitEnv(dep.Project), repoDir, "git", "reset", "--hard", sha)
-	_, _ = runCmdC(ctx, m.gitEnv(dep.Project), repoDir, "git", "clean", "-fdx")
+	_, _ = m.git(ctx, m.gitEnv(dep.Project), repoDir, "reset", "--hard", sha)
+	_, _ = m.git(ctx, m.gitEnv(dep.Project), repoDir, "clean", "-fdx")
 
 	// Manifest
 	mf, err := m.loadManifest(repoDir)

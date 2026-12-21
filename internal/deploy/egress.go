@@ -365,7 +365,7 @@ func (m *Manager) egressRules(env *store.Environment, sha string) ([]egress.Rule
 		return unknown("no commit", target)
 	}
 	repoDir := m.checkoutDir(env.Project, env.Kind, env.Branch)
-	out, err := runCmd(nil, repoDir, "git", "show", target+":aiploy.yaml")
+	out, err := m.git(context.Background(), nil, repoDir, "show", target+":aiploy.yaml")
 	if err != nil {
 		return unknown("git show failed", target)
 	}

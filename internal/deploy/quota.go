@@ -561,7 +561,7 @@ func (m *Manager) manifestQuotasAtCurrentDeployment(e *store.Environment) map[st
 		return quotas
 	}
 	repoDir := m.checkoutDir(e.Project, e.Kind, e.Branch)
-	out, err := runCmd(nil, repoDir, "git", "show", dep.SHA+":aiploy.yaml")
+	out, err := m.git(context.Background(), nil, repoDir, "show", dep.SHA+":aiploy.yaml")
 	if err != nil {
 		return quotas
 	}
