@@ -205,6 +205,9 @@ rollback is enabled **and** a last good deployment exists whose id differs
 from the current deployment of the environment. Otherwise only the alarm is
 raised: `dev` is never rolled back automatically (the agent decides), and a
 rollback to the current deployment would only restart the same broken state.
+The rollback pins the environment to the last good state (as a manual
+rollback does), so the reconciler does not immediately redeploy the desired
+state over it; the pin is lifted when the desired state changes.
 
 Disable the automatic rollback (the alarm stays):
 

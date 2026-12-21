@@ -161,6 +161,15 @@ func TestMonitorBrokenPreviewRollsBack(t *testing.T) {
 		t.Errorf("rollback state = %q, want a known state", rb.State)
 	}
 	f.waitTerminal(rb.ID)
+	// The rollback pins the environment: otherwise the reconciler would
+	// supersede the rollback and redeploy the desired (degraded) state.
+	pinned := f.environment("shop", "preview")
+	if pinned.PinnedSHA != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+		t.Errorf("pinned_sha = %q, want the sha of the last good deployment", pinned.PinnedSHA)
+	}
+	if pinned.DesiredSHA != f.runner.sha {
+		t.Errorf("desired_sha = %q, want the desired sha %q", pinned.DesiredSHA, f.runner.sha)
+	}
 	if n := f.auditCount("monitor.rollback"); n != 1 {
 		t.Errorf("got %d monitor.rollback audit rows, want 1", n)
 	}

@@ -505,8 +505,11 @@ func (s *Store) ListDeployments(project, env, branch string, limit int) ([]Deplo
 
 // LastGoodDeployment returns the last successful deployment of an
 // environment (of its branch).
+//
+// finished_at has second resolution: two deployments can finish within the
+// same second. The rowid breaks the tie in favour of the later row.
 func (s *Store) LastGoodDeployment(project, env, branch string) (Deployment, bool) {
-	return scanDeployment(s.db.QueryRow(`SELECT `+depCols+` FROM deployments WHERE project=? AND env=? AND branch=? AND state='succeeded' ORDER BY finished_at DESC LIMIT 1`, project, env, branch))
+	return scanDeployment(s.db.QueryRow(`SELECT `+depCols+` FROM deployments WHERE project=? AND env=? AND branch=? AND state='succeeded' ORDER BY finished_at DESC, rowid DESC LIMIT 1`, project, env, branch))
 }
 
 func (s *Store) UpdateDeployment(d Deployment) error {

@@ -15,7 +15,16 @@ import (
 
 // DestroyEnvironment stops an environment (volumes are kept) and
 // entfernt ihre Route.
+//
+// It takes the lock of the environment: a deployment that runs for the
+// environment owns it until it finishes. Without the lock the deployment
+// could write its state back over the destruction (or the destroy over the
+// deployment) and resurrect the environment.
 func (m *Manager) DestroyEnvironment(project, kind, branch string) error {
+	lock := m.envLock(project + "/" + kind + "/" + branch)
+	lock.Lock()
+	defer lock.Unlock()
+
 	env, ok := m.st.EnvironmentByBranch(project, kind, branch)
 	if !ok {
 		return fmt.Errorf("environment not found")

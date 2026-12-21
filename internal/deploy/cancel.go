@@ -253,6 +253,30 @@ func (m *Manager) startRollbackToLastGood(project, kind, branch, triggeredBy str
 	if err := m.st.CreateDeployment(rb); err != nil {
 		return "", false
 	}
+	m.pinRollbackTarget(project, kind, branch, good.SHA)
 	go m.RunDeployment(rb.ID)
 	return rb.ID, true
+}
+
+// pinRollbackTarget pins a preview or beta environment to the target of a
+// rollback, like the manual rollback of the API does.
+//
+// Without the pin the reconciler would supersede the rollback (or redeploy
+// the desired state right after it): the desired state is by definition a
+// different commit than the last good one. The pin holds until the desired
+// state changes, exactly as for a manual rollback.
+func (m *Manager) pinRollbackTarget(project, kind, branch, sha string) {
+	if kind != "preview" && kind != "beta" {
+		return
+	}
+	env, ok := m.st.EnvironmentByBranch(project, kind, branch)
+	if !ok {
+		return
+	}
+	env.PinnedSHA = sha
+	if dRef, dSHA, err := m.DesiredFor(project, kind); err == nil {
+		env.DesiredRef = dRef
+		env.DesiredSHA = dSHA
+	}
+	_ = m.st.UpdateEnvironment(env)
 }

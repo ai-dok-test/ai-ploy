@@ -766,7 +766,7 @@ func (m *Manager) RunDeployment(depID string) {
 	var slotArgs []string
 	if bg.enabled {
 		slotPath := slotOverridePath(m.cfg, dep.Project, dep.Env, dep.Branch, bg.slot)
-		slotOverride := m.renderSlotOverride(&proj, &env, mf, resolved.Services[mf.Service], sha, bg.slot, imageRefs, m.cfg.DNSAddr, !bg.ownNetwork)
+		slotOverride := m.renderSlotOverride(&proj, &env, mf, resolved.Services[mf.Service], sha, bg.slot, imageRefs, m.cfg.DNSAddr, resolved.Networks, resolved.Volumes, !bg.ownNetwork)
 		if err := os.WriteFile(slotPath, []byte(slotOverride), 0o640); err != nil {
 			fail("internal", "Writing the override failed", err.Error(), "Internal error")
 			return

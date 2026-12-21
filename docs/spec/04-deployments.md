@@ -94,7 +94,7 @@ The probe is the same as in the flow above: HTTP against the published port with
 
 The number of consecutive failures is counted per environment. When it reaches `monitor_fail_threshold` (default 3), the environment raises an alarm: an audit entry `monitor.degraded` (status 503), `last_error_code` `runtime_unhealthy` with a short message (the state stays `ready`) and a POST to `monitor_webhook_url` (`event: env.degraded`). A healthy probe resets the counter.
 
-In `preview` and `beta` the alarm additionally starts a rollback to the last good deployment (`source=rollback`, `triggered_by=monitor`, audit entry `monitor.rollback`) — only if the automatic rollback is enabled (`monitor_auto_rollback`, default true) and the last good deployment differs from the current one. `dev` is never rolled back automatically.
+In `preview` and `beta` the alarm additionally starts a rollback to the last good deployment (`source=rollback`, `triggered_by=monitor`, audit entry `monitor.rollback`) — only if the automatic rollback is enabled (`monitor_auto_rollback`, default true) and the last good deployment differs from the current one. `dev` is never rolled back automatically. Every rollback to the last good state pins the environment to that state (like a manual rollback), so the reconciler does not immediately redeploy the desired state over it; the pin is lifted when the desired state changes.
 
 ## Policy Validator
 

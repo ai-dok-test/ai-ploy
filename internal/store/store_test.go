@@ -141,3 +141,25 @@ func TestProjectEnvDeploymentCRUD(t *testing.T) {
 		t.Fatalf("last good: %+v ok=%v", good, ok)
 	}
 }
+
+// Two successful deployments that finish within the same second: the later
+// row is the last good one.
+func TestLastGoodDeploymentSameSecondTiebreak(t *testing.T) {
+	st := testStore(t)
+	if err := st.CreateProject(Project{Name: "a", RepoURL: "https://example.invalid/a.git"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateEnvironment("a", "dev", "", "lan"); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"dep_first", "dep_second"} {
+		dep := Deployment{ID: id, Project: "a", Env: "dev", Ref: "main", Source: "agent", State: "succeeded", FinishedAt: "2026-12-19T00:00:00Z"}
+		if err := st.CreateDeployment(dep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	good, ok := st.LastGoodDeployment("a", "dev", "")
+	if !ok || good.ID != "dep_second" {
+		t.Fatalf("last good = %+v ok=%v, want dep_second", good, ok)
+	}
+}

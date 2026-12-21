@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -40,6 +41,7 @@ const (
 type bgConfig struct {
 	Services map[string]map[string]any `json:"services"`
 	Networks map[string]map[string]any `json:"networks"`
+	Volumes  map[string]map[string]any `json:"volumes"`
 }
 
 // bgContext is the state of a blue-green attempt. It travels with the
@@ -207,7 +209,44 @@ func nonWebServices(services map[string]map[string]any, webService string) []str
 // base stack. The slot joins the default network of the base stack as an
 // external network (the base stack is not started at all when the web
 // service is the only service: then the slot has its own network).
-func (m *Manager) renderSlotOverride(project *store.Project, env *store.Environment, mf Manifest, webSvc map[string]any, sha, slot string, imageRefs map[string]string, dnsAddr string, otherServices bool) string {
+// actualResourceName returns the name a top-level network or volume of the
+// base stack really has: its explicit name, or the implicit name of the
+// base project.
+func actualResourceName(base, key string, def map[string]any) string {
+	if def != nil {
+		if name, _ := def["name"].(string); name != "" {
+			return name
+		}
+	}
+	return base + "_" + key
+}
+
+// externalResourceDefs renders the top-level networks or volumes of the
+// base stack as external references of the slot project, in stable order.
+//
+// The definitions must stay in the override of the slot: Compose validates
+// the whole model when the slot loads it, and a service of the base stack
+// that refers to a volume or network whose definition was stripped behind
+// ("!override {}") makes the slot project invalid ("service ... refers to
+// undefined volume ...") although the slot never starts that service.
+// External references never create or remove the resource, so the slot
+// cannot claim (or delete) the volume of a database. The name must be the
+// actual name of the base stack: an external resource without a name would
+// be resolved with the project name of the slot.
+func externalResourceDefs(base string, defs map[string]map[string]any) string {
+	keys := make([]string, 0, len(defs))
+	for key := range defs {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		parts = append(parts, key+": {name: "+actualResourceName(base, key, defs[key])+", external: true}")
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (m *Manager) renderSlotOverride(project *store.Project, env *store.Environment, mf Manifest, webSvc map[string]any, sha, slot string, imageRefs map[string]string, dnsAddr string, networks, volumes map[string]map[string]any, otherServices bool) string {
 	base := baseProjectName(project.Name, env.Kind, env.Branch)
 	projName := slotProjectName(project.Name, env.Kind, env.Branch, slot)
 	short := shortSHA(sha)
@@ -234,14 +273,24 @@ func (m *Manager) renderSlotOverride(project *store.Project, env *store.Environm
 	b.WriteString("      AIPLOY_COMMIT: " + sha + "\n")
 	if otherServices {
 		// The default network of the base stack: the slot reaches the other
-		// services of the stack.
-		b.WriteString("networks: !override {default: {name: " + base + "_default, external: true}}\n")
+		// services of the stack. The other networks of the stack follow as
+		// external references, so that the model of the slot stays valid.
+		defs := externalResourceDefs(base, networks)
+		if defs == "" {
+			defs = "default: {name: " + base + "_default, external: true}"
+		}
+		b.WriteString("networks: !override {" + defs + "}\n")
 	} else {
 		// The base stack is never started: the slot has its own network.
 		b.WriteString("networks: !override {default: {name: " + projName + "_default}}\n")
 	}
-	// The slot never claims the volumes of the stack.
-	b.WriteString("volumes: !override {}\n")
+	// The slot never claims the volumes of the stack. Their definitions stay
+	// as external references (see externalResourceDefs).
+	if defs := externalResourceDefs(base, volumes); defs != "" {
+		b.WriteString("volumes: !override {" + defs + "}\n")
+	} else {
+		b.WriteString("volumes: !override {}\n")
+	}
 	return b.String()
 }
 
@@ -316,6 +365,36 @@ func bgDrainSeconds() int {
 // It is a package-level variable so that the tests can replace it.
 var verifyRoute = defaultVerifyRoute
 
+// The route verification of a switch is retried: right after the reload of
+// the proxy the new configuration (and, for a host that is served for the
+// first time, its certificate) is still being set up by Caddy, and a single
+// request in that window fails inside the TLS handshake although the route
+// is correct. The attempts and the delay are variables so that the tests
+// can shrink them.
+var (
+	verifyRouteAttempts = 25
+	verifyRouteDelay    = 200 * time.Millisecond
+)
+
+// verifyRouteWithRetry probes the route until it answers or the attempts
+// are exhausted. The last error is returned.
+func verifyRouteWithRetry(cfg config.Config, host, path string) error {
+	attempts := verifyRouteAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	var err error
+	for i := 0; i < attempts; i++ {
+		if err = verifyRoute(cfg, host, path); err == nil {
+			return nil
+		}
+		if i+1 < attempts && verifyRouteDelay > 0 {
+			time.Sleep(verifyRouteDelay)
+		}
+	}
+	return err
+}
+
 // defaultVerifyRoute sends a request to the environment URL with a client
 // that trusts the certificate of the platform. A status below 400 counts as
 // reachable.
@@ -388,7 +467,7 @@ func (m *Manager) switchRoute(project, kind, branch string, portNum int, slot st
 	if reloadErr != nil {
 		return reloadDur, time.Since(start), reloadErr
 	}
-	if err := verifyRoute(m.cfg, host, path); err != nil {
+	if err := verifyRouteWithRetry(m.cfg, host, path); err != nil {
 		return reloadDur, time.Since(start), err
 	}
 	return reloadDur, time.Since(start), nil

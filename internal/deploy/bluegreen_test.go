@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"aiploy/internal/config"
 	"aiploy/internal/store"
@@ -85,6 +86,11 @@ type bgFixture struct {
 	resolved string
 	// verifyErr is the error of the route verification.
 	verifyErr error
+	// verifyFails is the number of initial verification attempts that fail
+	// (the switch retries the verification).
+	verifyFails int
+	// verifyCalls counts the verification attempts.
+	verifyCalls int
 	// slotA, slotB and base are the answers of "docker ps" per label.
 	slotA string
 	slotB string
@@ -104,10 +110,20 @@ func setupBlueGreen(t *testing.T) *bgFixture {
 	caddy := startFakeCaddy(t, f.cfg.CaddyAdminSock)
 	bg := &bgFixture{pipelineFixture: f, resolved: bgResolved, caddy: caddy}
 	// The route verification is replaced: the tests have no Caddy and no
-	// DNS for the host of the environment.
+	// DNS for the host of the environment. The retry of the switch is
+	// shrunk, so that no test actually waits.
 	old := verifyRoute
-	verifyRoute = func(cfg config.Config, host, path string) error { return bg.verifyErr }
+	verifyRoute = func(cfg config.Config, host, path string) error {
+		bg.verifyCalls++
+		if bg.verifyCalls <= bg.verifyFails {
+			return errors.New("the route is not reachable yet")
+		}
+		return bg.verifyErr
+	}
 	t.Cleanup(func() { verifyRoute = old })
+	oldAttempts, oldDelay := verifyRouteAttempts, verifyRouteDelay
+	verifyRouteAttempts, verifyRouteDelay = 3, time.Millisecond
+	t.Cleanup(func() { verifyRouteAttempts, verifyRouteDelay = oldAttempts, oldDelay })
 	f.runner.setHook(bg.hook)
 	return bg
 }
@@ -282,6 +298,9 @@ func TestBlueGreenEligibility(t *testing.T) {
 			true},
 		{"the default network of the base stack",
 			`{"services":{"web":{"image":"nginx"}},"networks":{"default":{"name":"%NETWORK%"}}}`,
+			true},
+		{"a volume of another service",
+			`{"services":{"web":{"image":"nginx"},"db":{"image":"alpine","volumes":[{"type":"volume","source":"dbdata","target":"/data"}]}},"networks":{"default":{"name":"%NETWORK%"}},"volumes":{"dbdata":{}}}`,
 			true},
 	}
 	for _, tc := range cases {
@@ -624,6 +643,67 @@ func TestBlueGreenHealthCheckFailureKeepsOldSlot(t *testing.T) {
 
 // A switch that fails: the route goes back to the old slot, both slots keep
 // running and the deployment fails.
+// The verification of the switch is retried: right after the reload the
+// proxy may still be setting up the new configuration (and the certificate
+// of a host that is served for the first time), so the first attempts fail
+// although the route is correct.
+// The override of the slot keeps the top-level volumes and networks of the
+// base stack as external references: without the definitions Compose
+// refuses to load the slot project at all ("service db refers to undefined
+// volume dbdata") although the slot only starts the web service. External
+// references never create or remove the resource.
+func TestBlueGreenSlotOverrideExternalVolumesAndNetworks(t *testing.T) {
+	f := setupBlueGreen(t)
+	proj := &store.Project{Name: "shop"}
+	env := &store.Environment{Project: "shop", Kind: "dev"}
+	mf := Manifest{Service: "web", Port: 80}
+	networks := map[string]map[string]any{
+		"default":   {"name": "aiploy-shop-dev_default"},
+		"frontend":  {},
+		"explicitn": {"name": "my_frontend"},
+	}
+	volumes := map[string]map[string]any{
+		"dbdata": {},
+		"named":  {"name": "my_volume"},
+	}
+	got := f.mgr.renderSlotOverride(proj, env, mf, map[string]any{}, "abc1234abc1234", "a", nil, "", networks, volumes, true)
+	for _, want := range []string{
+		"networks: !override {default: {name: aiploy-shop-dev_default, external: true}, explicitn: {name: my_frontend, external: true}, frontend: {name: aiploy-shop-dev_frontend, external: true}}",
+		"volumes: !override {dbdata: {name: aiploy-shop-dev_dbdata, external: true}, named: {name: my_volume, external: true}}",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the override of the slot does not contain %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "volumes: !override {}") {
+		t.Errorf("the override of the slot strips the volumes:\n%s", got)
+	}
+}
+
+func TestBlueGreenSwitchRetriesRouteVerification(t *testing.T) {
+	f := setupBlueGreen(t)
+	f.verifyFails = 2
+	f.seedSlotReady("shop", "dev", "a")
+	dep := f.newDeployment("shop", "dev", "main", "agent")
+
+	f.mgr.RunDeployment(dep.ID)
+
+	d := f.deployment(dep.ID)
+	if d.State != stateSucceeded {
+		t.Fatalf("state = %q, want succeeded (error: %s / %s)", d.State, d.ErrorCode, d.ErrorMessage)
+	}
+	if f.verifyCalls != 3 {
+		t.Errorf("the route was verified %d times, want 3 (2 failures + 1 success)", f.verifyCalls)
+	}
+	e := f.environment("shop", "dev")
+	if e.State != envStateReady {
+		t.Errorf("environment state = %q, want ready", e.State)
+	}
+	if e.ActiveSlot != "b" {
+		t.Errorf("active slot = %q, want b", e.ActiveSlot)
+	}
+}
+
 func TestBlueGreenSwitchFailureRevertsRoute(t *testing.T) {
 	f := setupBlueGreen(t)
 	f.verifyErr = errors.New("the route is not reachable")

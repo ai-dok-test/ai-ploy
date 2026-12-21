@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"aiploy/internal/store"
 
@@ -370,5 +371,62 @@ func TestAbortKeepsDestroyedEnvironment(t *testing.T) {
 	}
 	if destroyedAt != "2026-12-21T10:00:00Z" {
 		t.Errorf("destroyed_at = %q, want the time of the destroy", destroyedAt)
+	}
+}
+
+// DestroyEnvironment waits for a running deployment of the environment:
+// the deployment owns the environment until it finishes, and neither side
+// may overwrite the other afterwards.
+func TestDestroyWaitsForRunningDeployment(t *testing.T) {
+	f := setupPipeline(t)
+	f.seedReady("shop", "dev")
+	buildStarted := make(chan struct{})
+	var once sync.Once
+	f.runner.setHook(func(ctx context.Context, c fakeCall) (string, error, bool) {
+		if c.sub() != "build" {
+			return "", nil, false
+		}
+		once.Do(func() { close(buildStarted) })
+		<-ctx.Done()
+		return "", ctx.Err(), true
+	})
+	dep := f.newDeployment("shop", "dev", "main", "agent")
+	runDone := make(chan struct{})
+	go func() {
+		f.mgr.RunDeployment(dep.ID)
+		close(runDone)
+	}()
+	<-buildStarted
+
+	destroyDone := make(chan struct{})
+	go func() {
+		// The error is the failing proxy reload of the fixture (no Caddy).
+		_ = f.mgr.DestroyEnvironment("shop", "dev", "")
+		close(destroyDone)
+	}()
+	select {
+	case <-destroyDone:
+		t.Fatal("the destroy returned while the deployment was still running")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	if _, err := f.mgr.CancelDeployment(dep.ID); err != nil {
+		t.Fatalf("cancel deployment: %v", err)
+	}
+	<-runDone
+	<-destroyDone
+
+	if d := f.deployment(dep.ID); d.State != stateCanceled {
+		t.Errorf("state = %q, want canceled", d.State)
+	}
+	state, port, destroyedAt := f.envRow("shop", "dev")
+	if state != "destroyed" {
+		t.Errorf("environment state = %q, want destroyed", state)
+	}
+	if port != 0 {
+		t.Errorf("environment port = %d, want 0", port)
+	}
+	if destroyedAt == "" {
+		t.Error("destroyed_at is empty")
 	}
 }
