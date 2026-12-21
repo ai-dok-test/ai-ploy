@@ -24,8 +24,8 @@ Effort in AI working days (human+AI), rough magnitude: S ≤ 0.5 · M 1–2 · L
 A1–A3 are deferred.
 
 **Status 2026-12-21: B5, B2, B3, B1 and B4 are implemented** (evidence under the items).
-The evidence is hermetic (Go tests without Docker); a live run against a host with the
-new binary is still outstanding for all five. A1–A3 and B6 remain deferred.
+Hermetic tests plus a live smoke run on test-03/test-04 (2026-12-21, evidence under the
+items) — including the full-function regression suite (88/88). A1–A3 and B6 remain deferred.
 
 ---
 
@@ -130,7 +130,7 @@ new binary is still outstanding for all five. A1–A3 and B6 remain deferred.
 
 ## Phase B — Deployment and Operations Improvement (P1)
 
-### B1. Blue-Green Deployments (L) — DONE (hermetic evidence; live run outstanding)
+### B1. Blue-Green Deployments (L) — DONE
 
 - **Goal:** Roll out a new version without downtime: first start new stack on replacement port,
   health check, then switch route in the proxy atomically, shut down old stack.
@@ -154,11 +154,16 @@ new binary is still outstanding for all five. A1–A3 and B6 remain deferred.
   supersede remove only the new slot: old slot and route stay untouched, no rollback job is
   queued; a failed switch (`proxy_switch_failed`) reverts the route and keeps both slots.
   16 tests in `internal/deploy/bluegreen_test.go` plus the migration test; `go vet ./...`
-  and `go test ./...` exit 0. **Open:** nothing of this ran on a Docker host — the Compose
-  semantics (slot on the external default network, `!override` on top-level
-  `networks`/`volumes`, slot start with `--no-deps`), the measured switch time (< 1 s) and
-  the reachability during a deployment still need the live smoke test (commands in the
-  implementation report).
+  and `go test ./...` exit 0.
+- **Live smoke (2026-12-21, test-03):** against a stack with an image-only cache service:
+  the URL answered 200 with the health body in all 50 probes during a deployment, the
+  switch took 16 ms (proxy reload 11 ms, in the journal), the cache container was not
+  recreated, the old slot was torn down after the drain. Three defects found and fixed by
+  the live run: the switch verification raced Caddy's asynchronous certificate issuance
+  (now retried); it resolved the host name through the public DNS instead of dialing
+  Caddy on loopback (now direct loopback dial, TLS ServerName unchanged); and the slot
+  override stripped top-level volumes, which made Compose refuse the slot project when a
+  non-web service mounts a volume (volumes and networks are now declared external).
 
 ### B2. Deployment Cancel + Queue Semantics (M) — DONE
 
@@ -180,7 +185,13 @@ new binary is still outstanding for all five. A1–A3 and B6 remain deferred.
   one injectable runner (`internal/deploy/exec.go`), which made the abort paths
   testable without Docker: 17 tests in `internal/deploy/pipeline_test.go` and
   `internal/deploy/cancel_test.go`, plus `TestCancelDeployment` in the API tests;
-  `go vet ./...` and `go test ./...` exit 0. Not yet run live against a host.
+  `go vet ./...` and `go test ./...` exit 0.
+- **Live smoke (2026-12-21, test-03):** cancel during a running deployment → `canceled`,
+  environment `ready` again, URL 200 throughout; two back-to-back deployments → the older
+  one `superseded`, the newer one `succeeded`; unknown ID → 404, finished deployment → 409.
+  A related defect found live runs in `DestroyEnvironment` is now also fixed: the destroy
+  takes the environment lock, and on startup aiployd marks still-`running` deployments of
+  a previous process as `failed` (`interrupted`) and restarts queued ones.
 
 ### B3. Runtime Monitoring + Auto-Rollback on Degradation (M)
 
@@ -202,7 +213,14 @@ new binary is still outstanding for all five. A1–A3 and B6 remain deferred.
   preview and beta and only when the last good deployment differs from the current one;
   all rollbacks share one code path (`startRollbackToLastGood`). 12 tests in
   `internal/deploy/monitor_test.go`, 9 in `internal/config/config_test.go`;
-  `go test ./...` exit 0. Not yet run live against a host.
+  `go test ./...` exit 0.
+- **Live smoke (2026-12-21, test-03, temporary drop-in with 5 s / threshold 2):** healthy
+  environment untouched; stopped web container → after two failed probes audit
+  `monitor.degraded`, `last_error_code=runtime_unhealthy`, webhook POST received, no
+  rollback in dev; in preview (seeded older last-good deployment) the monitor rollback
+  ran to the old SHA. The live run also showed the rollback must pin the environment —
+  every rollback to the last good state now does, like a manual rollback — otherwise the
+  reconciler supersedes it.
 
 ### B4. Per-Branch Dev Environments with TTL (M) — DONE
 
@@ -229,8 +247,13 @@ new binary is still outstanding for all five. A1–A3 and B6 remain deferred.
   409 for dev). Tests: `internal/store/envname_test.go`, `TestMigrationV2ToV3AddsBranch`,
   `TestBranchEnvironmentCreate`/`TestBranchEnvironmentHandlers`, 7 tests in
   `internal/deploy/branch_test.go`, `TestMCPEnvCreateWithBranch`; `go vet ./...` and
-  `go test ./...` exit 0. Not yet run live: compose project names and labels, the branch hosts
-  in DNS and Caddy, the TTL destruction on a real host.
+  `go test ./...` exit 0.
+- **Live smoke (2026-12-21, test-03):** `feature/x` and `feature/y` created, deployed
+  without a ref, both `ready` at the same time with their own URLs, contents and
+  `aiploy.branch` labels; error codes verified (`invalid_branch`, `branch_not_allowed`,
+  `branch_conflict`, duplicate 409). TTL: with `last_activity_at` set back 8 days and an
+  aiployd restart, only the expired branch environment was destroyed, the others stayed
+  `ready`.
 
 ### B5. MCP Tools for Backups + Health (S) — DONE
 
@@ -243,7 +266,12 @@ new binary is still outstanding for all five. A1–A3 and B6 remain deferred.
   tool errors. 4 tests in `cmd/aiploy/mcp_test.go` (schemas, every listed tool is
   dispatchable, method/path/body, unknown tool); `go vet ./cmd/aiploy` and
   `go test ./cmd/aiploy` exit 0. Skill, orchestrator snippet and the MCP table of
-  spec 02 list the tools. Not yet exercised by a real agent session.
+  spec 02 list the tools.
+- **Live smoke (2026-12-21, test-04):** MCP `tools/list` shows all 17 tools;
+  `aiploy_health` returns the platform checks; `aiploy_backup_list` works on beta;
+  create/restore as agent return the operator-only error; a beta backup cycle against a
+  stack with a named volume (operator create → marker change → restore) brought the
+  marker back and left beta `ready`.
 
 ### B6. Optional: Webhook Acceleration (S)
 
@@ -313,7 +341,7 @@ new binary is still outstanding for all five. A1–A3 and B6 remain deferred.
 ## Recommended Order
 
 **Done (2026-12-20):** A4, A5, A6, A7 (released as v0.1.1). **Deferred:** A1, A2, A3.
-**Done (2026-12-21):** B5, B2, B3, B1, B4 (hermetic evidence; live run outstanding).
+**Done (2026-12-21):** B5, B2, B3, B1, B4 (hermetic tests + live smoke on test-03/test-04, full-function 88/88).
 
 1. **A5 (CI)** + **A6 (migrations)** — foundation, small and immediately doable.
 2. **A1 (Production)** on a separate machine — largest remaining feature block.
