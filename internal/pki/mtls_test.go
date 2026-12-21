@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -369,4 +370,36 @@ func TestIssueClientCertificateRefusals(t *testing.T) {
 // mustPKIXName builds a pkix.Name for CSR templates.
 func mustPKIXName(cn string) pkix.Name {
 	return pkix.Name{CommonName: cn}
+}
+
+// TestEnsureClientCAUmaskIndependent: a restrictive umask must not change
+// the modes — the caddy user reads client-ca.crt from this directory, so
+// the directory is 0755, the certificate 0644 and the key 0600 regardless.
+func TestEnsureClientCAUmaskIndependent(t *testing.T) {
+	old := syscall.Umask(0o077) // group/other have no bits after this
+	defer syscall.Umask(old)
+
+	pkiDir := t.TempDir()
+	if err := EnsureClientCA(pkiDir); err != nil {
+		t.Fatalf("EnsureClientCA: %v", err)
+	}
+	if info, err := os.Stat(pkiDir); err != nil {
+		t.Fatal(err)
+	} else if got := info.Mode().Perm(); got != 0o755 {
+		t.Fatalf("pki dir mode = %o under umask 077, want 755", got)
+	}
+	if info, err := os.Stat(filepath.Join(pkiDir, ClientCACertFile)); err != nil {
+		t.Fatal(err)
+	} else if got := info.Mode().Perm(); got != 0o644 {
+		t.Fatalf("cert mode = %o under umask 077, want 644", got)
+	}
+	if info, err := os.Stat(filepath.Join(pkiDir, ClientCAKeyFile)); err != nil {
+		t.Fatal(err)
+	} else if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("key mode = %o under umask 077, want 600", got)
+	}
+	// The fingerprint normalization also strips openssl-style colons.
+	if got := NormalizeFingerprint("SHA256:AA:BB:0F"); got != "aabb0f" {
+		t.Fatalf("NormalizeFingerprint = %q, want aabb0f", got)
+	}
 }

@@ -320,17 +320,22 @@ func (c Config) Validate() error {
 	}
 	// The binding and the CIDR filter rely on loopback-only listeners: a
 	// remote client could not set the identity headers on a loopback
-	// listener, so they are only trusted there.
+	// listener, so they are only trusted there. Only IP loopback addresses
+	// count (127.0.0.0/8, ::1) — the name "localhost" is not accepted
+	// because Go and Caddy can resolve it differently.
 	if c.MTLSEnabled() && !isLoopbackListen(c.Listen) {
-		return fmt.Errorf("listen must be a loopback address (%s, ::1 or localhost) when mtls_mode is %s, got %q", "127.0.0.1", c.MTLSMode, c.Listen)
+		return fmt.Errorf("listen must be a loopback IP address (127.0.0.0/8 or ::1) when mtls_mode is %s, got %q", c.MTLSMode, c.Listen)
 	}
 	if !isLoopbackListen(c.EnrollListen) {
-		return fmt.Errorf("enroll_listen must always be a loopback address (127.0.0.1, ::1 or localhost), got %q", c.EnrollListen)
+		return fmt.Errorf("enroll_listen must always be a loopback IP address (127.0.0.0/8 or ::1), got %q", c.EnrollListen)
 	}
 
 	// --- Values interpolated into the Caddyfile (no whitespace/newlines) ---
 	if c.Domain != "" && !validHostname(c.Domain) {
 		return fmt.Errorf("domain %q is not a valid hostname (labels of letters, digits and hyphens)", c.Domain)
+	}
+	if strings.ContainsAny(c.ACMEEmail, " \t\r\n") {
+		return fmt.Errorf("acme_email must not contain whitespace (it is interpolated into the Caddyfile): %q", c.ACMEEmail)
 	}
 	for name, addr := range map[string]string{"listen": c.Listen, "enroll_listen": c.EnrollListen} {
 		if strings.ContainsAny(addr, " \t\r\n") {
@@ -353,16 +358,14 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// isLoopbackListen reports whether "host:port" is a loopback listener
-// (127.0.0.1, ::1 or the localhost name). An unparsable value is not
-// loopback.
+// isLoopbackListen reports whether "host:port" listens on an IP loopback
+// address (127.0.0.0/8 or ::1). The name "localhost" is not accepted: Go and
+// Caddy can resolve it differently, and the mTLS trust model depends on the
+// literal loopback. An unparsable value is not loopback.
 func isLoopbackListen(addr string) bool {
 	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
 	if err != nil {
 		return false
-	}
-	if strings.EqualFold(host, "localhost") {
-		return true
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()

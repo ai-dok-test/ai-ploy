@@ -62,6 +62,14 @@ func EnsureClientCA(pkiDir string) error {
 	if err := os.MkdirAll(pkiDir, 0o755); err != nil {
 		return fmt.Errorf("pki: create %s: %w", pkiDir, err)
 	}
+	// MkdirAll applies the umask: a restrictive umask would leave the
+	// directory at 0700 and the caddy user could not read client-ca.crt —
+	// with mTLS enabled that turns into a fatal start ("host without an
+	// API"). The mode of the directory (and of both files below) is forced
+	// explicitly, regardless of the umask.
+	if err := os.Chmod(pkiDir, 0o755); err != nil {
+		return fmt.Errorf("pki: chmod %s: %w", pkiDir, err)
+	}
 	lock, err := os.OpenFile(filepath.Join(pkiDir, ".client-ca.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return fmt.Errorf("pki: open client CA lock: %w", err)

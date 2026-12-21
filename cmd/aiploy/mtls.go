@@ -277,18 +277,11 @@ func mtlsEnroll(args []string) int {
 		return 1
 	}
 	if resp.Status >= 400 {
-		switch resp.Status {
-		case 401:
-			fmt.Fprintln(os.Stderr, "fehler: enrollment refused (HTTP 401): the enrollment token is invalid, already used or expired — ask the operator to mint a new one (aiploy mtls enroll-token)")
-		case 403:
-			fmt.Fprintln(os.Stderr, "fehler: enrollment refused (HTTP 403): this source is not allowed to enroll (mtls_enroll_cidrs)")
-		case 409:
-			fmt.Fprintln(os.Stderr, "fehler: enrollment refused (HTTP 409): mTLS is disabled on the platform (mtls_mode: off)")
-		case 429:
-			fmt.Fprintln(os.Stderr, "fehler: enrollment refused (HTTP 429): the certificate limit of the token is exhausted")
-		default:
-			fmt.Fprintf(os.Stderr, "fehler: enrollment failed: HTTP %d: %s\n", resp.Status, string(resp.Body))
+		msg := enrollmentRefusalMessage(resp.Status, resp.Body)
+		if msg == "" {
+			msg = fmt.Sprintf("enrollment failed: HTTP %d: %s", resp.Status, string(resp.Body))
 		}
+		fmt.Fprintln(os.Stderr, "fehler: "+msg)
 		return 1
 	}
 	var out struct {
@@ -334,6 +327,42 @@ func mtlsEnroll(args []string) int {
 	fmt.Printf("serial:      %s\nexpires_at:  %s\nkey:         %s\ncertificate: %s\n", out.Serial, out.ExpiresAt, keyPath, certPath)
 	fmt.Printf("add to the client config:\n  \"client_cert\": %q,\n  \"client_key\": %q\n", certPath, keyPath)
 	return 0
+}
+
+// enrollmentRefusalMessage maps an enrollment refusal to a precise message.
+// Two different 429s exist: the per-IP rate limit of the enroll listener
+// (rate_limited, transient) and the certificate cap of the token
+// (mtls_cert_limit) — the messages must not mix them up. An empty result
+// means "unknown refusal, print the body".
+func enrollmentRefusalMessage(status int, body []byte) string {
+	switch status {
+	case 401:
+		return "enrollment refused (HTTP 401): the enrollment token is invalid, already used or expired — ask the operator to mint a new one (aiploy mtls enroll-token)"
+	case 403:
+		return "enrollment refused (HTTP 403): this source is not allowed to enroll (mtls_enroll_cidrs)"
+	case 409:
+		return "enrollment refused (HTTP 409): mTLS is disabled on the platform (mtls_mode: off)"
+	case 429:
+		if apiErrCode(body) == "mtls_cert_limit" {
+			return "enrollment refused (HTTP 429): the certificate limit of the token is exhausted — the operator can revoke certificates (aiploy mtls revoke <serial>)"
+		}
+		return "enrollment refused (HTTP 429): rate limited — too many attempts from this source, retry in a minute"
+	}
+	return ""
+}
+
+// apiErrCode extracts the error code ("error.code") from an API response
+// body, or "" when there is none.
+func apiErrCode(body []byte) string {
+	var m struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &m); err != nil {
+		return ""
+	}
+	return m.Error.Code
 }
 
 // mtlsEnrollToken mints a one-time enrollment credential (operator only).

@@ -735,15 +735,19 @@ func TestMTLSFingerprintFormats(t *testing.T) {
 }
 
 // The enrollment endpoint caps request bodies at 16 KiB: a bigger body is
-// rejected before any credential check.
+// rejected with 400 before any credential check (http.MaxBytesReader cuts
+// the stream; the handler answers 400).
 func TestMTLSEnrollBodyLimit(t *testing.T) {
 	e := setupMTLS(t, config.MTLSRequired)
 	big := strings.Repeat("a", 17<<10) // 17 KiB
 	code, m := e.doEnroll(t, "POST", "/v1/mtls/enroll", map[string]any{
 		"enroll_token": "enr_x_y", "csr": big,
 	})
-	if code != 400 && code != 413 {
-		t.Fatalf("oversized body code = %d (m=%v), want 400/413", code, m)
+	if code != 400 {
+		t.Fatalf("oversized body code = %d (m=%v), want 400", code, m)
+	}
+	if errObj, _ := m["error"].(map[string]any); errObj == nil || errObj["code"] != "invalid_request" {
+		t.Fatalf("error code = %v, want invalid_request", m["error"])
 	}
 	// A body within the limit passes the body check (and fails later on the
 	// credential, which is the expected order).

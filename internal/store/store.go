@@ -107,17 +107,17 @@ func Open(dbPath, masterKeyPath string) (*Store, error) {
 }
 
 // OpenNoMigrate opens the store without applying pending migrations and
-// without writing to the database or the key material:
+// without writing schema or key material:
 //
 //   - A missing master key is an error — it is never created (a backup must
 //     not grow key files).
-//   - The DSN carries no pragmas: the journal mode of the database stays
-//     exactly as it is (a journal_mode pragma is persistent for SQLite, so
-//     opening with _pragma=journal_mode(WAL) would convert a DELETE-mode
-//     database). The backup command works on any journal mode; without
-//     busy_timeout a concurrently writing aiployd can produce SQLITE_BUSY,
-//     which is the correct behavior for a maintenance run against a live
-//     database.
+//   - The DSN sets busy_timeout only: it is a per-connection pragma that
+//     writes nothing and keeps the backup from failing on SQLITE_BUSY while
+//     a live aiployd holds the write lock (backup-state treats any error as
+//     fatal, so a transient busy must not kill it). There is deliberately no
+//     journal_mode pragma: that one is persistent for SQLite, so opening
+//     with _pragma=journal_mode(WAL) would convert a DELETE-mode database.
+//     The backup command works on any journal mode.
 //
 // It still refuses a database whose schema version is newer than this
 // binary knows (nothing is written, no backup is taken), and it never
@@ -128,7 +128,7 @@ func OpenNoMigrate(dbPath, masterKeyPath string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o750); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, err
 	}

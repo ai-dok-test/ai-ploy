@@ -582,9 +582,32 @@ func TestConfigLoopbackListeners(t *testing.T) {
 	if _, err := Load(writeConfig(t, "domain: test.local\nmtls_mode: off\nlisten: 0.0.0.0:8080\n")); err != nil {
 		t.Errorf("a non-loopback listen with mTLS off must load: %v", err)
 	}
-	// Loopback variants are accepted.
-	if _, err := Load(writeConfig(t, "domain: test.local\nmtls_mode: required\nlisten: [::1]:8080\nenroll_listen: localhost:8081\n")); err != nil {
-		t.Errorf("loopback listeners must load: %v", err)
+	// Loopback IP variants are accepted; the name "localhost" is not
+	// (Go and Caddy can resolve it differently).
+	if _, err := Load(writeConfig(t, "domain: test.local\nmtls_mode: required\nlisten: [::1]:8080\nenroll_listen: 127.0.0.1:8081\n")); err != nil {
+		t.Errorf("loopback IP listeners must load: %v", err)
+	}
+	if _, err := Load(writeConfig(t, "domain: test.local\nenroll_listen: localhost:8081\n")); err == nil {
+		t.Error("the name localhost must not count as loopback")
+	}
+	if _, err := Load(writeConfig(t, "domain: test.local\nmtls_mode: required\nlisten: 127.0.0.2:8080\n")); err != nil {
+		t.Errorf("any 127.0.0.0/8 address must count as loopback: %v", err)
+	}
+}
+
+// acme_email is interpolated into the Caddyfile: whitespace is a start-up
+// error.
+func TestConfigACMEEmailNoWhitespace(t *testing.T) {
+	clearMonitorEnv(t)
+	clearCAEnv(t)
+	if _, err := Load(writeConfig(t, "domain: test.local\ntls_mode: acme\nacme_email: ops@example.com\n")); err != nil {
+		t.Errorf("a clean acme_email must load: %v", err)
+	}
+	if _, err := Load(writeConfig(t, "domain: test.local\ntls_mode: acme\nacme_email: ops@example.com, other@example.com\n")); err == nil {
+		t.Error("an acme_email with whitespace must be an error")
+	}
+	if _, err := Load(writeConfig(t, "domain: test.local\nacme_email: ops@example.com\n")); err != nil {
+		t.Errorf("acme_email is validated whenever it is set: %v", err)
 	}
 }
 

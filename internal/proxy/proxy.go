@@ -160,11 +160,13 @@ var adminLoad = func(sockPath string, content []byte) (int, []byte, error) {
 // never become that file — a failed load (HTTP error) leaves the existing
 // file byte-identical and returns the error.
 //
-// The one exception: when the admin socket is unreachable (Caddy is not
-// running at all, e.g. right after a restore), the rendered configuration is
-// persisted anyway and the connection error returned. Otherwise nothing
-// could ever write the Caddyfile on a host whose Caddy is down, and Caddy
-// could never start — a deadlock until the installer bootstrap runs.
+// The one exception: when Caddy is really not reachable (the admin socket
+// accepts no connection at all, e.g. right after a restore), the rendered
+// configuration is persisted anyway and the error returned — otherwise
+// nothing could ever write the Caddyfile on a host whose Caddy is down. Any
+// other admin-call error (timeout, reset while Caddy is up) must not
+// persist: the socket is probed with a short dial, and only a failing dial
+// counts as "Caddy is down". An HTTP error never persists.
 //
 // Errors are returned so the caller can record them on the deployment; the
 // platform stays operable even without a reload (Caddy keeps running with
@@ -172,7 +174,12 @@ var adminLoad = func(sockPath string, content []byte) (int, []byte, error) {
 func Reload(cfg config.Config, content string) error {
 	status, body, err := adminLoad(cfg.CaddyAdminSock, []byte(content))
 	if err != nil {
-		// Caddy unreachable: persist for the next start, then report.
+		// The admin call failed. Persist only when Caddy is genuinely not
+		// reachable (nothing is listening on the socket); when something
+		// answers, the running Caddy must keep its file untouched.
+		if caddyReachable(cfg.CaddyAdminSock) {
+			return fmt.Errorf("caddy admin: %w", err)
+		}
 		if perr := persistCaddyfile(cfg.CaddyConfigPath, content); perr != nil {
 			return fmt.Errorf("caddy admin: %w (persisting the Caddyfile failed as well: %v)", err, perr)
 		}
@@ -182,6 +189,18 @@ func Reload(cfg config.Config, content string) error {
 		return fmt.Errorf("caddy load HTTP %d: %s", status, string(body))
 	}
 	return persistCaddyfile(cfg.CaddyConfigPath, content)
+}
+
+// caddyReachable probes the admin socket with a short dial: true when
+// something is listening (even if the load itself just failed or timed
+// out).
+func caddyReachable(sockPath string) bool {
+	conn, err := net.DialTimeout("unix", sockPath, time.Second)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 // persistCaddyfile writes the Caddyfile atomically (temp file + rename). It
@@ -247,27 +266,20 @@ func ReloadFromStore(cfg config.Config, st *store.Store) error {
 	return Reload(cfg, Render(cfg, routes))
 }
 
-// RenderedConfig renders the current proxy configuration from the store
-// state (RoutesFromStore + Render) without loading it. The startup
-// verification of aiployd uses it to check the persisted Caddyfile against
-// the expected mTLS blocks.
-func RenderedConfig(cfg config.Config, st *store.Store) (string, error) {
-	routes, err := RoutesFromStore(cfg, st)
-	if err != nil {
-		return "", err
-	}
-	return Render(cfg, routes), nil
-}
-
-// VerifyMTLSRendered checks a rendered (or persisted) Caddyfile against the
-// mTLS expectations of the configuration: with mTLS enabled, the API route
-// must carry the client_auth block with the configured mode, the client CA
-// as trust pool and the serial stamping. A configuration missing any of it
-// would leave the API reachable with a bearer token only — that must never
-// pass the startup verification.
+// VerifyMTLSRendered checks a persisted Caddyfile against the mTLS
+// expectations of the configuration. Only the block of the API site
+// (https://api.<domain>:443) is verified — a substring match over the whole
+// file could be satisfied by an unrelated site. The API block must carry the
+// client_auth block with the configured mode, the client CA as trust pool
+// and both identity stamps; anything less leaves the API reachable with a
+// bearer token only and must fail the startup verification.
 func VerifyMTLSRendered(caddyfile string, cfg config.Config) error {
 	if !cfg.MTLSEnabled() {
 		return nil
+	}
+	block := siteBlock(caddyfile, "https://api."+cfg.Domain+":443")
+	if block == "" {
+		return fmt.Errorf("the Caddyfile has no %s site block", "https://api."+cfg.Domain+":443")
 	}
 	mode := "verify_if_given"
 	if cfg.MTLSMode == config.MTLSRequired {
@@ -279,9 +291,32 @@ func VerifyMTLSRendered(caddyfile string, cfg config.Config) error {
 		"header_up X-Aiploy-Client-Serial {http.request.tls.client.serial}",
 		"header_up X-Aiploy-Client-Fingerprint {http.request.tls.client.fingerprint}",
 	} {
-		if !strings.Contains(caddyfile, want) {
-			return fmt.Errorf("the Caddyfile is missing %q", want)
+		if !strings.Contains(block, want) {
+			return fmt.Errorf("the API site block is missing %q", want)
 		}
 	}
 	return nil
+}
+
+// siteBlock extracts the block that starts with the given site header line
+// ("... {") up to its matching closing brace. It returns "" when the header
+// is not present.
+func siteBlock(caddyfile, header string) string {
+	start := strings.Index(caddyfile, header+" {")
+	if start < 0 {
+		return ""
+	}
+	depth := 0
+	for i := start + len(header); i < len(caddyfile); i++ {
+		switch caddyfile[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return caddyfile[start : i+1]
+			}
+		}
+	}
+	return ""
 }

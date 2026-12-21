@@ -497,3 +497,32 @@ func TestConcurrentRenewalLeavesConsistentPair(t *testing.T) {
 		}
 	}
 }
+
+// TestEnrollmentRefusalMessages (I5): a 429 with code rate_limited is the
+// per-IP rate limit (transient), a 429 with mtls_cert_limit is the token
+// cap — the messages must not mix them up.
+func TestEnrollmentRefusalMessages(t *testing.T) {
+	rateLimited := []byte(`{"error":{"code":"rate_limited","message":"Too many enrollment attempts from this source","hint":"wait a minute"}}`)
+	certLimit := []byte(`{"error":{"code":"mtls_cert_limit","message":"limit","hint":""}}`)
+	msg := enrollmentRefusalMessage(429, rateLimited)
+	if !strings.Contains(msg, "rate limited") || !strings.Contains(msg, "retry in a minute") {
+		t.Fatalf("rate_limited message wrong: %q", msg)
+	}
+	if strings.Contains(msg, "certificate limit") {
+		t.Fatalf("rate_limited must not be reported as a certificate cap: %q", msg)
+	}
+	msg = enrollmentRefusalMessage(429, certLimit)
+	if !strings.Contains(msg, "certificate limit") {
+		t.Fatalf("mtls_cert_limit message wrong: %q", msg)
+	}
+	if strings.Contains(msg, "retry in a minute") {
+		t.Fatalf("mtls_cert_limit must not be reported as rate limiting: %q", msg)
+	}
+	// The other refusals keep their messages; an unknown status is empty.
+	if m := enrollmentRefusalMessage(401, nil); !strings.Contains(m, "invalid, already used or expired") {
+		t.Fatalf("401 message wrong: %q", m)
+	}
+	if m := enrollmentRefusalMessage(500, nil); m != "" {
+		t.Fatalf("unknown status must map to an empty message, got %q", m)
+	}
+}

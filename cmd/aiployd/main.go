@@ -34,11 +34,16 @@ func main() {
 	if err != nil && *configPath != "" {
 		// Ohne Datei weiterlaufen, wenn Domain per Flag/Env gesetzt ist.
 		if _, statErr := os.Stat(*configPath); statErr != nil && (*domain != "" || os.Getenv("AIPLOY_DOMAIN") != "") {
-			cfg = config.Defaults()
-			if *domain != "" {
-				cfg.Domain = *domain
+			// No config file: everything comes from the environment (the
+			// env-aware Load with an empty path — it applies AIPLOY_MTLS_MODE
+			// and friends, which the old manual Defaults+Domain fallback
+			// silently dropped). When not even the environment has a domain,
+			// the flag wins over Defaults.
+			if envCfg, lerr := config.Load(""); lerr == nil {
+				cfg = envCfg
 			} else {
-				cfg.Domain = os.Getenv("AIPLOY_DOMAIN")
+				cfg = config.Defaults()
+				cfg.Domain = *domain
 			}
 		} else if err != nil {
 			log.Fatalf("config: %v", err)
@@ -52,6 +57,13 @@ func main() {
 	}
 	if *stateDir != "" {
 		cfg.StateDir = *stateDir
+	}
+	// The flag overrides and the no-config-file fallback happen after the
+	// validated Load: validate again so flags cannot bypass the loopback,
+	// hostname and Caddyfile-interpolation rules (e.g. --listen 0.0.0.0:8080
+	// with mtls_mode: required must fail the start).
+	if err := cfg.Validate(); err != nil {
+		log.Fatalf("config: %v", err)
 	}
 	if cfg.Domain == "" {
 		log.Fatalf("domain missing (flag --domain, env AIPLOY_DOMAIN or config)")
@@ -109,8 +121,51 @@ func main() {
 	}
 
 	mgr := deploy.NewManager(cfg, st)
+
+	// The published host port changes when a container is restarted (Docker
+	// assigns a new ephemeral port) — refresh the stored ports before the
+	// proxy configuration is rendered. A failure is not fatal.
+	refreshed, refreshErr := mgr.RefreshPorts()
+	if refreshed > 0 {
+		log.Printf("port refresh: %d environment(s) updated", refreshed)
+	}
+	if refreshErr != nil {
+		log.Printf("warn: port refresh on startup failed: %v", refreshErr)
+	}
+
+	// Load the Caddy configuration from the actual state (if Caddy is
+	// running). With mTLS enabled a failed first reload is fatal: the API
+	// would be reachable with a bearer token only (no client_auth, no
+	// stamping) — a rejected configuration must never silently downgrade the
+	// second factor.
+	//
+	// This block runs BEFORE the orphan recovery and the loops: a fatal
+	// start-up check must not re-mark running deployments and restart queued
+	// ones — otherwise every iteration of the systemd restart loop would
+	// churn the deployments while the operator fixes the configuration.
+	reloadErr := proxy.ReloadFromStore(cfg, st)
+	if reloadErr != nil {
+		if cfg.MTLSEnabled() {
+			log.Fatalf("mTLS is enabled (%s) but the initial Caddy configuration could not be loaded: %v — the API would be reachable without client certificates. Fix Caddy/config and start again.", cfg.MTLSMode, reloadErr)
+		}
+		log.Printf("warn: caddy reload on startup failed: %v", reloadErr)
+	} else if cfg.MTLSEnabled() {
+		// The load succeeded, so Caddy accepted the rendered configuration
+		// and the file was persisted. Verify the persisted file against the
+		// mTLS expectations anyway: a stale or hand-edited file must not
+		// pass.
+		data, rerr := os.ReadFile(cfg.CaddyConfigPath)
+		if rerr != nil {
+			log.Fatalf("mTLS is enabled but the persisted Caddyfile is not readable: %v", rerr)
+		}
+		if err := proxy.VerifyMTLSRendered(string(data), cfg); err != nil {
+			log.Fatalf("mTLS is enabled (%s) but the persisted Caddyfile does not enforce it: %v — refusing to start with an API that is reachable without client certificates.", cfg.MTLSMode, err)
+		}
+	}
+
 	// Deployments of a previous process: running ones are marked failed
-	// (interrupted), queued ones are started again. Before the loops.
+	// (interrupted), queued ones are started again. After the start-up
+	// verification above — a fatal configuration must not churn deployments.
 	if queuedIDs, rerr := mgr.RecoverOrphanedDeployments(); rerr != nil {
 		log.Printf("warn: recovering orphaned deployments failed: %v", rerr)
 	} else {
@@ -153,42 +208,6 @@ func main() {
 			prune()
 		}
 	}()
-
-	// The published host port changes when a container is restarted (Docker
-	// assigns a new ephemeral port) — refresh the stored ports before the
-	// proxy configuration is rendered. A failure is not fatal.
-	refreshed, refreshErr := mgr.RefreshPorts()
-	if refreshed > 0 {
-		log.Printf("port refresh: %d environment(s) updated", refreshed)
-	}
-	if refreshErr != nil {
-		log.Printf("warn: port refresh on startup failed: %v", refreshErr)
-	}
-
-	// Load the Caddy configuration from the actual state (if Caddy is
-	// running). With mTLS enabled a failed first reload is fatal: the API
-	// would be reachable with a bearer token only (no client_auth, no
-	// stamping) — a rejected configuration must never silently downgrade the
-	// second factor.
-	reloadErr := proxy.ReloadFromStore(cfg, st)
-	if reloadErr != nil {
-		if cfg.MTLSEnabled() {
-			log.Fatalf("mTLS is enabled (%s) but the initial Caddy configuration could not be loaded: %v — the API would be reachable without client certificates. Fix Caddy/config and start again.", cfg.MTLSMode, reloadErr)
-		}
-		log.Printf("warn: caddy reload on startup failed: %v", reloadErr)
-	} else if cfg.MTLSEnabled() {
-		// The load succeeded, so Caddy accepted the rendered configuration
-		// and the file was persisted. Verify the persisted file against the
-		// mTLS expectations anyway: a stale or hand-edited file must not
-		// pass.
-		data, rerr := os.ReadFile(cfg.CaddyConfigPath)
-		if rerr != nil {
-			log.Fatalf("mTLS is enabled but the persisted Caddyfile is not readable: %v", rerr)
-		}
-		if err := proxy.VerifyMTLSRendered(string(data), cfg); err != nil {
-			log.Fatalf("mTLS is enabled (%s) but the persisted Caddyfile does not enforce it: %v — refusing to start with an API that is reachable without client certificates.", cfg.MTLSMode, err)
-		}
-	}
 
 	// The enrollment listener (phase C2): a second loopback HTTP server
 	// behind enroll.<domain>. Its mux registers exactly POST

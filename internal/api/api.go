@@ -70,7 +70,8 @@ const (
 )
 
 // readJSON decodes a JSON body of at most maxJSONBytes. Larger bodies fail
-// (http.MaxBytesReader answers 413 on overflow).
+// to decode (http.MaxBytesReader cuts the stream; it does not write a
+// response itself) and the calling handler answers 400 invalid_request.
 func readJSON(w http.ResponseWriter, r *http.Request, v any) error {
 	return readJSONLimit(w, r, v, maxJSONBytes)
 }
@@ -91,8 +92,10 @@ func clientIP(r *http.Request) string {
 	if v := strings.TrimSpace(r.Header.Get("X-Real-IP")); v != "" {
 		return v
 	}
-	host, _, _ := strings.Cut(r.RemoteAddr, ":")
-	return host
+	if _, host, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
 }
 
 func (s *Server) audit(r *http.Request, tok store.Token, action, resource string, status int) {

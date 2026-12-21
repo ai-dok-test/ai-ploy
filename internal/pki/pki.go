@@ -288,16 +288,17 @@ func FingerprintCert(cert *x509.Certificate) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// NormalizeFingerprint strips an optional "sha256:" prefix (any case) and
-// lowercases, so a stored fingerprint always compares equal to the bare-hex
-// Caddy output — and a "sha256:"-prefixed value from a manual check still
+// NormalizeFingerprint strips an optional "sha256:" prefix and any colons
+// (openssl prints colon-separated), and lowercases, so a stored fingerprint
+// always compares equal to the bare-hex Caddy output — and a
+// "sha256:"-prefixed or openssl-style value from a manual check still
 // matches.
 func NormalizeFingerprint(s string) string {
 	s = strings.TrimSpace(s)
 	if len(s) >= 7 && strings.EqualFold(s[:7], "sha256:") {
 		s = s[7:]
 	}
-	return strings.ToLower(s)
+	return strings.ToLower(strings.ReplaceAll(s, ":", ""))
 }
 
 // --- Verification ---

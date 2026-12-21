@@ -62,8 +62,15 @@ func TestEnrollTokenLifecycle(t *testing.T) {
 	if !ok || got.ID != rec.ID || got.TokenID != apiTok.ID || got.Label != "laptop" {
 		t.Fatalf("CheckEnrollToken = %v ok=%v", got, ok)
 	}
-	// A wrong secret does not validate (and is constant-time compared).
-	if _, ok := st.CheckEnrollToken(secret[:len(secret)-1] + "0"); ok {
+	// A wrong secret does not validate (and is constant-time compared): the
+	// last character is flipped to a DIFFERENT value deterministically (the
+	// real secret ends in '0' every ~16 runs, so "+0" would be no-op).
+	last := secret[len(secret)-1]
+	wrongLast := byte('0')
+	if last == '0' {
+		wrongLast = '1'
+	}
+	if _, ok := st.CheckEnrollToken(secret[:len(secret)-1] + string(wrongLast)); ok {
 		t.Fatal("a wrong secret validated")
 	}
 	if _, ok := st.CheckEnrollToken("enr_000000000000_" + strings.Repeat("0", 48)); ok {

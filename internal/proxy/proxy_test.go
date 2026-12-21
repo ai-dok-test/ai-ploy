@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -125,6 +126,23 @@ func TestVerifyMTLSRendered(t *testing.T) {
 	wrongMode := strings.ReplaceAll(good, "require_and_verify", "verify_if_given")
 	if err := VerifyMTLSRendered(wrongMode, cfg); err == nil {
 		t.Fatal("a wrong client_auth mode must not verify")
+	}
+	// Without an API site block at all there is nothing to verify.
+	noAPISite := Render(cfg, []Route{{Host: "shop.dev.example.com", Upstream: "127.0.0.1:32768"}})
+	if err := VerifyMTLSRendered(noAPISite, cfg); err == nil {
+		t.Fatal("a Caddyfile without the API site must not verify")
+	}
+	// The verification is limited to the API site block: another site that
+	// carries all the expected strings must not satisfy it. The API block
+	// below lacks the serial stamp; the enroll block contains it.
+	decoy := strings.ReplaceAll(good,
+		"\t\theader_up X-Aiploy-Client-Serial {http.request.tls.client.serial}\n",
+		"")
+	decoy = strings.ReplaceAll(decoy,
+		"https://enroll.example.com:443 {",
+		"https://enroll.example.com:443 {\n\tmode require_and_verify\n\ttrust_pool file \"/var/lib/aiploy/pki/client-ca.crt\"\n\theader_up X-Aiploy-Client-Serial {http.request.tls.client.serial}\n\theader_up X-Aiploy-Client-Fingerprint {http.request.tls.client.fingerprint}")
+	if err := VerifyMTLSRendered(decoy, cfg); err == nil {
+		t.Fatal("expected strings in another site block must not satisfy the verification")
 	}
 	// With mTLS off nothing is required.
 	if err := VerifyMTLSRendered("{}", mtlsTestCfg(config.MTLSOff, "")); err != nil {
@@ -397,5 +415,60 @@ func TestRenderMTLSEnrollWithoutCIDRs(t *testing.T) {
 	}
 	if !strings.Contains(out, "https://enroll.example.com:443") {
 		t.Fatalf("the enroll vhost is missing\n%s", out)
+	}
+}
+
+// TestReloadProbeDecidesAboutPersist (blocker I2): an admin-call error with
+// a REACHABLE socket (timeout, reset) must not persist; the same error with
+// a DEAD socket must persist (nothing else could ever write the file).
+func TestReloadProbeDecidesAboutPersist(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "admin.sock")
+	cfg := config.Defaults()
+	cfg.CaddyAdminSock = sock
+	cfg.CaddyConfigPath = filepath.Join(dir, "caddy", "Caddyfile")
+
+	// A listening socket (Caddy is up) that the injected adminLoad fails on
+	// (simulated timeout/reset after connect).
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	if err := os.MkdirAll(filepath.Dir(cfg.CaddyConfigPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.CaddyConfigPath, []byte("old content"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := adminLoad
+	t.Cleanup(func() { adminLoad = orig })
+	adminLoad = func(_ string, content []byte) (int, []byte, error) {
+		return 0, nil, fmt.Errorf("context deadline exceeded (Client.Timeout exceeded while awaiting headers)")
+	}
+	if err := Reload(cfg, "must not be persisted"); err == nil {
+		t.Fatal("expected the admin error to be returned")
+	}
+	if data, rerr := os.ReadFile(cfg.CaddyConfigPath); rerr != nil || string(data) != "old content" {
+		t.Fatalf("a reachable Caddy must keep its file untouched (got %q, %v)", data, rerr)
+	}
+
+	// The same error with a dead socket: the file is persisted for the next
+	// start of Caddy.
+	_ = srv.Close()
+	_ = ln.Close()
+	_ = os.Remove(sock)
+	if err := Reload(cfg, "persisted while caddy is gone"); err == nil {
+		t.Fatal("expected the admin error to be returned")
+	}
+	data, rerr := os.ReadFile(cfg.CaddyConfigPath)
+	if rerr != nil {
+		t.Fatalf("the file was not persisted while the socket is dead: %v", rerr)
+	}
+	if string(data) != "persisted while caddy is gone" {
+		t.Fatalf("persisted content = %q", data)
 	}
 }
