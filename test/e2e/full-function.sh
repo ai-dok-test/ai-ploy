@@ -5,6 +5,37 @@
 set -uo pipefail
 API=http://127.0.0.1:8080/v1
 API_HTTPS=https://api.test-03.lan/v1
+# A previous run leaves project fulltest3 behind (the suite has no cleanup);
+# this run needs the name free, so the remains of the previous run go first:
+# environments over the API, containers and networks over Docker, the
+# soft-deleted project row directly (a deleted name stays reserved).
+cleanup_previous_run() {
+  local prev_oper prev_agent e p
+  prev_oper=$(awk '/^operator:/{print $2}' /var/lib/aiploy/bootstrap-tokens.txt 2>/dev/null)
+  [ -n "$prev_oper" ] || return 0
+  for e in dev preview beta; do
+    curl -sS -X DELETE -H "Authorization: Bearer $prev_oper" "$API/projects/fulltest3/environments/$e" -o /dev/null 2>/dev/null
+  done
+  sleep 2
+  curl -sS -X DELETE -H "Authorization: Bearer $prev_oper" "$API/projects/fulltest3" -o /dev/null 2>/dev/null
+  for p in $(docker ps -a --filter label=com.docker.compose.project --format '{{.Label "com.docker.compose.project"}}' 2>/dev/null | grep '^aiploy-fulltest3' | sort -u); do
+    docker compose -p "$p" down --remove-orphans --timeout 3 >/dev/null 2>&1
+  done
+  docker network ls --format '{{.Name}}' 2>/dev/null | grep fulltest3 | while read -r n; do docker network rm "$n" >/dev/null 2>&1; done
+  docker volume ls -q --filter label=com.docker.compose.project 2>/dev/null | grep '^aiploy-fulltest3' | while read -r v; do docker volume rm "$v" >/dev/null 2>&1; done
+  python3 - <<'PY' 2>/dev/null
+import sqlite3
+c = sqlite3.connect("/var/lib/aiploy/aiploy.db", timeout=10)
+c.execute("BEGIN IMMEDIATE")
+c.execute("delete from volume_quotas where environment_id in (select id from environments where project='fulltest3')")
+c.execute("delete from secrets where environment_id in (select id from environments where project='fulltest3')")
+c.execute("delete from deployments where project='fulltest3'")
+c.execute("delete from environments where project='fulltest3'")
+c.execute("delete from projects where name='fulltest3'")
+c.commit()
+PY
+}
+cleanup_previous_run
 # ca_dir from the platform config (offline CA: /var/lib/aiploy/pki; managed: Caddy storage)
 CA_DIR=$(awk -F': ' '/^ca_dir:/{print $2}' /etc/aiploy/config.yaml 2>/dev/null)
 CA_DIR=${CA_DIR:-/var/lib/caddy/.local/share/caddy/pki/authorities/local}
