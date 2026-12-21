@@ -61,7 +61,8 @@ Evidence: SEC-03 (permission matrix), SEC-08 (secrets).
 
 Scenario: An app or dependency attempts to reach the host, the LAN, other stacks or cloud metadata. Impact: escape, attack on LAN devices, data exfiltration.
 
-Measures: each environment has its own network; no shared network; firewall rules in `DOCKER-USER` and `INPUT` drop traffic from containers to the host, into the LAN, into foreign Docker networks and to 169.254.0.0/16; DNS only to the platform's resolver; IPv6 off for Docker; resource limits and process limits per service; log rotation; disk guard.
+Measures: each environment has its own network; no shared network; firewall rules in `DOCKER-USER` and `INPUT` drop traffic from containers to the host, into the LAN, into foreign Docker networks and to 169.254.0.0/16; DNS only to the platform's resolver; IPv6 off for Docker (the installer
+enforces `ipv6: false` in `daemon.json`, like `live-restore`); resource limits and process limits per service; log rotation; disk guard.
 
 Residual risk: internet access is allowed so apps can use external services — data exfiltration is therefore not prevented. Since phase C3 a stack can opt into an egress allowlist (`egress.allow` in `aiploy.yaml`): entries that overlap the protected ranges (the firewall's `LAN_NETS`) are rejected with `egress_rule_protected` and protected-range resolutions are dropped from the sets, so an agent cannot switch off the isolation of LAN, cloud metadata and foreign stacks — except through the explicit, audited platform opt-in `egress_allow_private`. Rules that become undeterminable (git failure, corrupted manifest) stay in place and raise `egress.rules_unknown` instead of silently unfiltering. `AIPLOY_EGRESS=false` removes the environment rules once; the default isolation always applies. DNS tunneling through the platform resolver and the unfiltered build phase remain.
 

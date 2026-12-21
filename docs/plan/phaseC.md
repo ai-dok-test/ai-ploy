@@ -388,6 +388,14 @@ Live findings of this phase (all fixed, kept here because they shaped the design
   until the ipsets expired (removes them now); `volume_quota_action: stop`
   ran `docker compose stop` without a compose file; a manifest quota could
   raise the platform default; an unreadable manifest removed the chains.
+  Second gate residuals: v4-mapped CIDRs with a prefix below 96 slipped past
+  the IPv6 check (masked network decides now); YAML-valid spellings of
+  `ca_mode`/`mtls_mode` made the installer fall back silently (strict,
+  YAML-tolerant read with abort); the pre-health reconcile narrowed the
+  serving slot of a failing blue-green deployment (union + restore at the
+  teardown); the unknown branch let the ipset members expire (refreshed
+  now); the daily sweep could hit a running deployment (skips in-flight
+  directories).
 
 - mTLS: a revoked certificate can still complete a TLS handshake until it expires (≤
   `mtls_cert_ttl_hours`) or Caddy is restarted; the API rejects it immediately through the

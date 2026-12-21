@@ -80,22 +80,35 @@ CA: a re-run without `--ca-*` options on an offline host keeps `ca_mode:
 offline` and the existing `ca_dir` (no CA handover is run), and aborts when
 `root.crt`/`intermediate.crt`/`intermediate.key` are missing from that
 directory — falling back to the managed CA would put a root key back on the
-host and break every client that trusts only the offline root. Keys the run's
-options do not set are carried over from the previous file, each announced
-with `preserved from the existing configuration: …`: `mtls_enroll_cidrs`,
-`mtls_cert_ttl_hours`, `volume_default_quota`, `volume_quota_action`,
-`volume_check_interval_sec`, `github_api_url`, `monitor_interval_sec`,
-`monitor_fail_threshold`, `monitor_auto_rollback`, `monitor_webhook_url`,
-`backup_restic_env_file` — explicit options win over carried values. After
-writing, the installer refuses to restart any service when the resulting file
-is invalid (`mtls_mode: required` together with `exposure: public` without
-`mtls_enroll_cidrs`). **Keys the installer does not know are not preserved** —
-before an upgrade, move custom keys into a supported key or re-add them to
-`/etc/aiploy/config.yaml` after the run. `daemon.json` policy: the platform
-sets `default-address-pools` only when the key is absent (an operator-defined
-pool list is kept — the firewall matches bridge interfaces regardless of the
-range), `live-restore: true` is always enforced, and `log-opts` are merged key
-by key (operator values win); every other existing key is kept.
+host and break every client that trusts only the offline root. The existing
+config is read with a YAML-tolerant parser (indentation, surrounding quotes
+and trailing ` # comments` are stripped): `ca_mode` and `mtls_mode` values
+that are present but not exactly `managed|offline` / `off|optional|required`
+abort the run with the offending line — never an implicit fallback — and the
+same chain/key-match/expiry preflight runs on a **kept** offline CA. Keys the
+run's options do not set are carried over from the previous file, each
+announced with `preserved from the existing configuration: …`:
+`mtls_enroll_cidrs`, `mtls_cert_ttl_hours`, `volume_default_quota`,
+`volume_quota_action`, `volume_check_interval_sec`, `github_api_url`,
+`monitor_interval_sec`, `monitor_fail_threshold`, `monitor_auto_rollback`,
+`monitor_webhook_url`, `backup_restic_env_file` — explicit options win over
+carried values. **Not carried** (recomputed from the options or defaults on
+every run): `domain`, `exposure`, `tls_mode`, `acme_email`, `backup_repo`. A
+carried key can be changed but not cleared through the installer — to remove
+one, delete its line in `/etc/aiploy/config.yaml` by hand. After writing, the
+installer refuses to restart any service when the resulting file is invalid
+(`mtls_mode: required` together with `exposure: public` without
+`mtls_enroll_cidrs`; a carried CIDR list satisfies this). **Keys the installer
+does not know are not preserved** — before an upgrade, move custom keys into a
+supported key or re-add them to `/etc/aiploy/config.yaml` after the run.
+`daemon.json` policy: the platform sets `default-address-pools` only when the
+key is absent (an operator-defined pool list is kept — pools outside
+`172.16.0.0/12` are not covered by the firewall's destination drops; the
+interface match still protects host and LAN, and `100.64.0.0/10` is part of
+the protected ranges), `live-restore: true` **and `ipv6: false`** are always
+enforced (an operator's `ipv6: true` is overridden with a notice — the egress
+chains and the firewall rules are IPv4-only, spec 06), and `log-opts` are
+merged key by key (operator values win); every other existing key is kept.
 
 **mTLS (`--mtls*`).** The installer writes `mtls_mode`, `mtls_enroll_cidrs`,
 `mtls_cert_ttl_hours`, `enroll_listen` and `pki_dir` into the config. With

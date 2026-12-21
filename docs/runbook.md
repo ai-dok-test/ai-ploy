@@ -515,12 +515,18 @@ bash install-host.sh --domain example.com \
 
 **Re-runs of an offline host (do not pass the trio "just in case"):** a
 re-run without `--ca-*` options keeps `ca_mode: offline` and the existing
-`ca_dir` (the installer aborts when the three files are missing there); no CA
-handover runs and the root fingerprint is unchanged. Configuration keys the
-run does not set (`mtls_enroll_cidrs`, `mtls_cert_ttl_hours`, `volume_*`,
+`ca_dir` (the installer aborts when the three files are missing there and
+verifies chain, key match and validity of the kept CA); no CA handover runs
+and the root fingerprint is unchanged. The existing config is parsed
+YAML-tolerantly (quotes/comments/indentation); an unusable `ca_mode` or
+`mtls_mode` value aborts instead of falling back. Configuration keys the run
+does not set (`mtls_enroll_cidrs`, `mtls_cert_ttl_hours`, `volume_*`,
 `github_api_url`, `monitor_*`, `backup_restic_env_file`) are carried over into
-the rewritten config — custom keys the installer does not know are **not**
-preserved and must be re-added by hand after the run.
+the rewritten config — `domain`, `exposure`, `tls_mode`, `acme_email` and
+`backup_repo` are NOT carried (they follow the options), a carried key can be
+changed but not cleared through the installer, and custom keys the installer
+does not know are **not** preserved and must be re-added by hand after the
+run.
 
 **Rotate the intermediate** (the root stays): issue a new intermediate from
 the same root (command above, new `--out` directory), re-run the installer
@@ -658,6 +664,14 @@ enforced (iptables or `ipset` missing) fails closed with `egress_unavailable`.
   could not be read (git error, corrupted manifest) — the environment keeps
   its last rules. Check
   `git -C /var/lib/aiploy/work/<p>/<k>/repo show <sha>:aiploy.yaml`.
+- Audit `egress.rules_protected` (403): the current manifest contains a
+  protected-range entry after the opt-in was turned off — the environment's
+  rules were removed and the stack runs under the platform default until a
+  deployment with a compliant allowlist succeeds. The protected ranges also
+  cover `100.64.0.0/10` (CGNAT), identical to `LAN_NETS` in `firewall.sh`.
+- Audit cadence: `egress.rules_unknown` at most one row per environment and
+  ten minutes (log line every pass — `journalctl -u aiployd` for the cause);
+  the installed set members are refreshed while the rules are unknown.
 - **Kill switch** `AIPLOY_EGRESS=false` (environment of the aiployd unit)
   removes the egress chains, jumps and sets of **all** environments on the
   next pass (≤ 60 s); allowlisted stacks then run with the platform default.
@@ -687,12 +701,14 @@ measured with `du -sB1` (allocated disk usage) before every build and every
   `last_error` on the environment, writes the audit entry
   `volume.quota_exceeded` and calls `monitor_webhook_url`. Repeat
   exceedances do not alarm again.
-- `volume_quota_action: stop` additionally stops the stack with the same
-  compose arguments as a destroy (`docker compose -p <project>
-  --project-directory <repo> -f <repo>/<compose_path> [-f <generated override>]
-  stop` for the base project and both slots).
+- `volume_quota_action: stop` additionally stops the containers of the project
+  by compose label (`docker ps -q --filter label=com.docker.compose.project=<p>`
+  for the base project and both slots, then `docker stop` with the found ids;
+  the compose model is not loaded, so stacks that require variables stop as
+  well; a project without running containers is skipped).
   **A stopped stack is not restarted automatically** — deploy once to bring it
-  back.
+  back. The block message names the clamp when a manifest quota was limited
+  by the platform default.
 - Back under quota: audit entry `volume.quota_ok`, error cleared. An error
   written by the monitor or the pipeline in the meantime is kept.
 
@@ -710,7 +726,8 @@ environment work directory and removes them when the deployment ends. If
 aiployd dies mid-deployment (crash, SIGKILL) they can remain — aiployd sweeps
 them at every start-up (synchronously, before the loops) and with the daily
 cleanup. Everything in those directories is transient; the next deployment
-recreates them.
+recreates them. Work directories with a queued or running deployment are
+skipped; the start-up sweep runs before queued deployments are restarted.
 
 ## Private Registry Credentials and Build Secrets (phase C7)
 
@@ -785,7 +802,8 @@ There is no revocation for a private root. Rotation means:
 
 - production is not part of this platform (own server, later).
 - No dashboard; operations via API/CLI/MCP.
-- preview/beta deployments are not blue-green (brief interruption on switch).
+- preview/beta deployments run in place (blue-green covers only the web
+  service of an eligible stack), so a switch can be a brief interruption.
 - ACME mode (`--tls acme`) uses HTTP-01; for domains not publicly reachable
   use internal mode.
 - One Docker network per environment: with Docker's default address pools a host runs
