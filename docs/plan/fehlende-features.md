@@ -341,7 +341,7 @@ items) — including the full-function regression suite (88/88). A1–A3 and B6 
 ## Recommended Order
 
 **Done (2026-12-20):** A4, A5, A6, A7 (released as v0.1.1). **Deferred:** A1, A2, A3.
-**Done (2026-12-21):** B5, B2, B3, B1, B4 (hermetic tests + live smoke on test-03/test-04, full-function 88/88).
+**Done (2026-12-21):** B5, B2, B3, B1, B4 (hermetic tests + live smoke on test-03/test-04, full-function 88/88; released as v0.2.0).
 
 1. **A5 (CI)** + **A6 (migrations)** — foundation, small and immediately doable.
 2. **A1 (Production)** on a separate machine — largest remaining feature block.
