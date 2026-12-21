@@ -167,6 +167,7 @@ func usage() {
   aiploy secret set <projekt> <env> KEY=VALUE [KEY=VALUE...]
   aiploy secret list <projekt> <env>
   aiploy deployment status <id>
+  aiploy deployment cancel <id>
   aiploy mcp            MCP server (stdio) for OpenCode`)
 }
 
@@ -199,6 +200,13 @@ func runCLI(c *Client, args []string) error {
 	case "deployment":
 		if len(args) >= 3 && args[1] == "status" {
 			m, _, err := c.call("GET", "/v1/deployments/"+args[2], nil)
+			if err == nil {
+				printJSON(m)
+			}
+			return err
+		}
+		if len(args) >= 3 && args[1] == "cancel" {
+			m, _, err := c.call("POST", "/v1/deployments/"+args[2]+"/cancel", map[string]any{})
 			if err == nil {
 				printJSON(m)
 			}

@@ -20,6 +20,7 @@ The platform is operated entirely via the MCP tools `aiploy_*`
 | `aiploy_env_deploy` | Start a deployment (dev: with `ref`; preview/beta: trigger only) |
 | `aiploy_env_status` | URL, SHA, drift/pin, last error |
 | `aiploy_deployment_status` | Poll a deployment |
+| `aiploy_deployment_cancel` | Cancel a queued or running deployment |
 | `aiploy_env_logs` | Logs (`stream`: `build`/`run`, `tail`, optional `service`) |
 | `aiploy_env_rollback` | Roll back to `previous` or a SHA (pins in preview/beta) |
 | `aiploy_env_destroy` | Destroy an environment (beta: operator only) |

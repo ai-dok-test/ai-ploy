@@ -336,6 +336,24 @@ func (s *Store) UpdateEnvironment(e Environment) error {
 	return err
 }
 
+// RestoreEnvironmentIfDeploying writes back the columns the deployment
+// pipeline owns, but only if the environment is still in the state
+// "deploying" that the pipeline set at the start of the deployment.
+//
+// The desired state, the access data and the destruction of the environment
+// are never touched: a newer job or a destroy in the meantime wins.
+//
+// It returns the number of affected rows: 0 means that the environment was
+// changed in the meantime.
+func (s *Store) RestoreEnvironmentIfDeploying(e Environment) (int64, error) {
+	res, err := s.db.Exec(`UPDATE environments SET state=?,current_deployment_id=?,last_good_deployment_id=?,port=?,web_service=?,last_error_code=?,last_error_message=?,last_activity_at=? WHERE id=? AND state='deploying'`,
+		e.State, e.CurrentDeploymentID, e.LastGoodDeploymentID, e.Port, e.WebService, e.LastErrorCode, e.LastErrorMessage, e.LastActivityAt, e.ID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // --- Deployments ---
 
 func scanDeployment(row interface{ Scan(...any) error }) (Deployment, bool) {
@@ -389,6 +407,95 @@ func (s *Store) UpdateDeployment(d Deployment) error {
 	_, err := s.db.Exec(`UPDATE deployments SET sha=?,state=?,phase=?,error_code=?,error_message=?,error_details=?,build_log_path=?,image_refs=?,finished_at=? WHERE id=?`,
 		d.SHA, d.State, d.Phase, d.ErrorCode, d.ErrorMessage, d.ErrorDetails, d.BuildLogPath, d.ImageRefs, d.FinishedAt, d.ID)
 	return err
+}
+
+// placeholders returns the SQL placeholders of an IN clause.
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+// UpdateDeploymentIf writes the fields of a deployment, but only if its
+// current state is one of the allowed states.
+//
+// It returns the number of affected rows: 0 means that the precondition did
+// not hold, e.g. because the deployment was canceled in the meantime.
+func (s *Store) UpdateDeploymentIf(d Deployment, allowed ...string) (int64, error) {
+	q := `UPDATE deployments SET sha=?,state=?,phase=?,error_code=?,error_message=?,error_details=?,build_log_path=?,image_refs=?,finished_at=? WHERE id=?`
+	args := []any{d.SHA, d.State, d.Phase, d.ErrorCode, d.ErrorMessage, d.ErrorDetails, d.BuildLogPath, d.ImageRefs, d.FinishedAt, d.ID}
+	if len(allowed) > 0 {
+		q += ` AND state IN (` + placeholders(len(allowed)) + `)`
+		for _, a := range allowed {
+			args = append(args, a)
+		}
+	}
+	res, err := s.db.Exec(q, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// SetDeploymentState sets the state of a deployment, but only if its current
+// state is one of the allowed states. An empty finishedAt leaves the column
+// unchanged.
+//
+// It returns the number of affected rows: 0 means that the precondition did
+// not hold.
+func (s *Store) SetDeploymentState(id, state, finishedAt string, allowed ...string) (int64, error) {
+	q := `UPDATE deployments SET state=?`
+	args := []any{state}
+	if finishedAt != "" {
+		q += `, finished_at=?`
+		args = append(args, finishedAt)
+	}
+	q += ` WHERE id=?`
+	args = append(args, id)
+	if len(allowed) > 0 {
+		q += ` AND state IN (` + placeholders(len(allowed)) + `)`
+		for _, a := range allowed {
+			args = append(args, a)
+		}
+	}
+	res, err := s.db.Exec(q, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// FinishDeployment writes the terminal state of a deployment, but only if the
+// deployment is still in the given state. It returns the number of affected
+// rows: 0 means that the deployment was canceled or superseded in the
+// meantime.
+func (s *Store) FinishDeployment(d Deployment, from string) (int64, error) {
+	res, err := s.db.Exec(`UPDATE deployments SET sha=?,state=?,phase=?,error_code=?,error_message=?,error_details=?,build_log_path=?,image_refs=?,finished_at=? WHERE id=? AND state=?`,
+		d.SHA, d.State, d.Phase, d.ErrorCode, d.ErrorMessage, d.ErrorDetails, d.BuildLogPath, d.ImageRefs, d.FinishedAt, d.ID, from)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// SetFinishedAtIfEmpty sets the end time of a deployment if it is still empty
+// and the deployment is in one of the allowed states. It returns the number of
+// affected rows.
+func (s *Store) SetFinishedAtIfEmpty(id, finishedAt string, allowed ...string) (int64, error) {
+	q := `UPDATE deployments SET finished_at=? WHERE id=? AND (finished_at='' OR finished_at IS NULL)`
+	args := []any{finishedAt, id}
+	if len(allowed) > 0 {
+		q += ` AND state IN (` + placeholders(len(allowed)) + `)`
+		for _, a := range allowed {
+			args = append(args, a)
+		}
+	}
+	res, err := s.db.Exec(q, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // --- Secrets (AES-GCM) ---

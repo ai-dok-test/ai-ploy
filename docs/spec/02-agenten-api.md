@@ -84,6 +84,12 @@ Status response:
 | `POST` | `/projects/{p}/environments/{env}/rollback` | Body: `{to: "previous" \| "<sha>"}` |
 | `POST` | `/deployments/{id}/cancel` | Cancel running or waiting deployment |
 
+Cancel: `POST /deployments/{id}/cancel` (body `{}`) stops a deployment that is
+`queued` or `running`. The state becomes `canceled`, the pipeline stops at the
+next phase boundary and the environment goes back to the state before the
+deployment. A deployment that is already finished is a `409 conflict`, an
+unknown deployment is a `404`. The answer is `202` with the deployment.
+
 Rules for `ref`:
 
 - `dev`: `ref` is required (branch, tag, or commit) and must exist in the repository.
@@ -189,6 +195,7 @@ The MCP server (`aiploy mcp`, stdio) maps the REST endpoints as tools:
 | `aiploy_env_deploy` | `project`, `env`, `ref?` | `POST …/deployments` |
 | `aiploy_env_status` | `project`, `env` | `GET …/environments/{env}` |
 | `aiploy_deployment_status` | `deployment_id` | `GET /deployments/{id}` |
+| `aiploy_deployment_cancel` | `deployment_id` | `POST /deployments/{id}/cancel` |
 | `aiploy_env_logs` | `project`, `env`, `stream`, `tail?`, `service?` | `GET /deployments/{id}/logs` or last deployment logs |
 | `aiploy_env_rollback` | `project`, `env`, `to?` | `POST …/rollback` |
 | `aiploy_env_destroy` | `project`, `env` | `DELETE …/environments/{env}` |

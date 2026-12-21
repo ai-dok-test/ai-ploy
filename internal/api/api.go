@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -237,6 +238,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/projects/{p}/environments/{env}/deployments", s.auth(s.listDeployments, false))
 	mux.HandleFunc("GET /v1/deployments/{id}", s.auth(s.getDeployment, false))
 	mux.HandleFunc("GET /v1/deployments/{id}/logs", s.auth(s.getLogs, false))
+	mux.HandleFunc("POST /v1/deployments/{id}/cancel", s.auth(s.cancelDeployment, true))
 	mux.HandleFunc("POST /v1/projects/{p}/environments/{env}/rollback", s.auth(s.rollback, true))
 	mux.HandleFunc("POST /v1/projects/{p}/environments/{env}/reconcile", s.auth(s.reconcile, true))
 	mux.HandleFunc("PUT /v1/projects/{p}/environments/{env}/secrets", s.auth(s.putSecrets, true))
@@ -653,6 +655,8 @@ func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal", err.Error(), "", nil)
 		return
 	}
+	// The new deployment replaces the deployment that is still running.
+	_ = s.mgr.SupersedeOlder(projName, kind, dep.ID)
 	env.DesiredRef = ref
 	_ = s.st.UpdateEnvironment(env)
 	go s.mgr.RunDeployment(dep.ID)
@@ -723,6 +727,38 @@ func (s *Server) getDeployment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"deployment": s.depJSON(d)})
+}
+
+// cancelDeployment cancels a deployment that is queued or running.
+//
+// Unknown deployments and deployments of another project are not found
+// (404), a deployment that cannot be canceled anymore is a conflict (409).
+func (s *Server) cancelDeployment(w http.ResponseWriter, r *http.Request) {
+	tok, _ := tokenFrom(r)
+	id := r.PathValue("id")
+	d, ok := s.st.DeploymentByID(id)
+	if !ok {
+		writeErr(w, 404, "not_found", "Deployment not found", "", nil)
+		return
+	}
+	if tok.Role == "agent" && tok.ScopeProject != "" && tok.ScopeProject != d.Project {
+		writeErr(w, 404, "not_found", "Deployment not found", "", nil)
+		return
+	}
+	updated, err := s.mgr.CancelDeployment(id)
+	if err != nil {
+		switch {
+		case errors.Is(err, deploy.ErrDeploymentNotFound):
+			writeErr(w, 404, "not_found", "Deployment not found", "", nil)
+		case errors.Is(err, deploy.ErrDeploymentNotCancelable):
+			writeErr(w, 409, "conflict", "Deployment cannot be canceled", "the deployment is already finished", nil)
+		default:
+			writeErr(w, 500, "internal", err.Error(), "", nil)
+		}
+		return
+	}
+	s.audit(r, tok, "deployment.cancel", id, 202)
+	writeJSON(w, 202, map[string]any{"deployment": s.depJSON(updated)})
 }
 
 func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
@@ -840,6 +876,8 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal", err.Error(), "", nil)
 		return
 	}
+	// The rollback replaces the deployment that is still running.
+	_ = s.mgr.SupersedeOlder(projName, kind, dep.ID)
 	// Pinning: In preview/beta bleibt die Environment auf dem Zielstand, bis sich
 	// the target state changes (phase 2).
 	if kind == "preview" || kind == "beta" {

@@ -54,6 +54,9 @@ func toolsList() []toolDef {
 			"project": strProp("Project"), "env": strProp("dev|preview|beta"), "ref": strProp("Branch/tag (dev only)"),
 		}, "project", "env")},
 		{"aiploy_deployment_status", "Status of a deployment.", objSchema(map[string]any{"deployment_id": strProp("Deployment ID")}, "deployment_id")},
+		{"aiploy_deployment_cancel", "Cancel a queued or running deployment.", objSchema(map[string]any{
+			"deployment_id": strProp("Deployment ID"),
+		}, "deployment_id")},
 		{"aiploy_env_logs", "Logs of an environment (stream=build|run).", objSchema(map[string]any{
 			"project": strProp("Project"), "env": strProp("Environment"), "stream": strProp("build|run"), "tail": map[string]any{"type": "integer"}, "service": strProp("optional Service"),
 		}, "project", "env")},
@@ -112,6 +115,8 @@ func (c *Client) callTool(name string, args map[string]any) (map[string]any, int
 		return c.call("POST", "/v1/projects/"+argString(args, "project")+"/environments/"+argString(args, "env")+"/deployments", body)
 	case "aiploy_deployment_status":
 		return c.call("GET", "/v1/deployments/"+argString(args, "deployment_id"), nil)
+	case "aiploy_deployment_cancel":
+		return c.call("POST", "/v1/deployments/"+argString(args, "deployment_id")+"/cancel", map[string]any{})
 	case "aiploy_env_logs":
 		// Determine the current deployment ID via the environment status.
 		st, _, err := c.call("GET", "/v1/projects/"+argString(args, "project")+"/environments/"+argString(args, "env"), nil)

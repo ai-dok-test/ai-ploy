@@ -37,11 +37,13 @@ Rules: `service` must exist in the resolved compose file, `port` is between 1 an
 2. **Resolve.** `docker compose -f <compose> config --format json` with the environment's env file. The result is the truth about services, images, volumes, networks and keys — YAML anchors, `extends`, `include` and interpolation are already resolved in it.
 3. **Check.** The policy validator runs against the resolved result (rules below). On violation: abort with `policy_violation` and a list of service, rule and value.
 4. **Generate override.** See below.
-5. **Build.** `docker compose … build --progress=plain`; the log goes to `/var/lib/aiploy/logs/<deployment>.build.log`. Failure → `build_failed` with the last 50 lines.
-6. **Start.** `docker compose … up -d --remove-orphans --wait --wait-timeout 120`. Failure → `start_failed`.
+5. **Build.** `docker compose … build --progress=plain`; the log goes to `/var/lib/aiploy/logs/<deployment>.build.log`. Failure → `build_failed` with the last 50 lines. A rollback builds nothing (it uses the stored image references).
+6. **Start.** `docker compose … up -d --no-build --remove-orphans`; a rollback starts the stack with `--no-build --remove-orphans --force-recreate`. Failure → `start_failed`.
 7. **Read port.** `docker compose … port <service> <port>` returns the published loopback port.
 8. **Health check.** HTTP probes against `http://127.0.0.1:<port><health.path>` with `Host: <environment-host>`. Status below 400 counts as healthy. Start after `start_period`, then `retries` attempts at `interval`, at most 5 minutes total.
 9. **Finish.** On success: environment `ready`, reload Caddy configuration, return URL. On failure: `health_check_failed` with number of attempts, last status, truncated response body and the last 50 runtime log lines.
+
+Abort points: the pipeline checks before every phase (fetch, resolve, build, start), before every health check attempt and before the success whether the deployment was canceled (`POST /deployments/{id}/cancel`) or superseded by a newer job. The state written by the canceller is kept, `finished_at` is set, the environment goes back to the state before the deployment (only the columns of the pipeline: `state`, deployment ids, `port`, `web_service`, last error — a desired state written by a newer job in the meantime and a destroyed environment win) and no attempt is counted. The build and the health check stop immediately; the start is never interrupted — a cancel is honored right after the command returns, so that no half-started stack is left behind. A canceled deployment that had already started the stack queues a rollback to the last good state; a superseded deployment does not, the newer job replaces the stack. A deployment that was canceled while the health check was running keeps the environment of the last good stack: the port of the unverified stack is not stored and the proxy is not reloaded onto it.
 
 ## Policy Validator
 
@@ -164,7 +166,7 @@ Platform secrets are available in v1 only at runtime, not in the build. Secrets 
 Every successful deployment stores its image references. A rollback creates a new deployment with `source=rollback`:
 
 - Override with the stored references and `pull_policy: never`.
-- `docker compose up -d --remove-orphans` without a build.
+- `docker compose up -d --no-build --remove-orphans --force-recreate` without a build.
 - Health check as usual.
 
 The last 5 successful image states per service and environment are kept. In `preview` and `beta`, a failed deployment automatically triggers a rollback; in `dev`, the agent decides.

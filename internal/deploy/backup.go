@@ -311,6 +311,10 @@ func (m *Manager) RestoreBackup(project, snapshotID string) error {
 	if err := m.st.CreateDeployment(newDep); err != nil {
 		return err
 	}
+	// The redeployment replaces the deployments that are still active.
+	if err := m.SupersedeOlder(project, "beta", newDep.ID); err != nil {
+		return err
+	}
 	go m.RunDeployment(newDep.ID)
 	return nil
 }

@@ -1,0 +1,205 @@
+package deploy
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"aiploy/internal/store"
+)
+
+// The states of a deployment. A deployment is canceled while it is queued or
+// running; a newer job replaces it with "superseded".
+const (
+	stateQueued     = "queued"
+	stateRunning    = "running"
+	stateSucceeded  = "succeeded"
+	stateFailed     = "failed"
+	stateCanceled   = "canceled"
+	stateSuperseded = "superseded"
+)
+
+// The states of an environment.
+const (
+	envStateReady  = "ready"
+	envStateFailed = "failed"
+)
+
+// ErrDeploymentNotFound is returned when a deployment does not exist. The API
+// maps it to 404.
+var ErrDeploymentNotFound = errors.New("deployment not found")
+
+// ErrDeploymentNotCancelable is returned when a deployment is not in a
+// cancelable state (already finished, or finished in the meantime). The API
+// maps it to 409.
+var ErrDeploymentNotCancelable = errors.New("deployment is not cancelable")
+
+// nowStamp is the timestamp of the deployment records.
+func nowStamp() string { return time.Now().UTC().Format(time.RFC3339) }
+
+// cancelRegistry keeps the cancel function of every deployment that runs. It
+// has its own mutex: the registry must never block the environment lock.
+type cancelRegistry struct {
+	mu  sync.Mutex
+	fns map[string]context.CancelFunc
+}
+
+func newCancelRegistry() *cancelRegistry {
+	return &cancelRegistry{fns: map[string]context.CancelFunc{}}
+}
+
+// register remembers the cancel function of a deployment.
+func (r *cancelRegistry) register(id string, fn context.CancelFunc) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.fns[id] = fn
+}
+
+// unregister forgets the cancel function of a deployment.
+func (r *cancelRegistry) unregister(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.fns, id)
+}
+
+// cancel stops the deployment with the given id. It reports whether a
+// deployment was registered.
+func (r *cancelRegistry) cancel(id string) bool {
+	r.mu.Lock()
+	fn, ok := r.fns[id]
+	r.mu.Unlock()
+	if ok {
+		fn()
+	}
+	return ok
+}
+
+// CancelDeployment cancels a deployment that is queued or running.
+//
+// The state of the deployment becomes "canceled" (conditional write: a
+// deployment that finished in the meantime is reported as a conflict) and the
+// commands of the deployment are stopped. The pipeline then restores the
+// environment and stops at the next phase boundary.
+func (m *Manager) CancelDeployment(depID string) (store.Deployment, error) {
+	dep, ok := m.st.DeploymentByID(depID)
+	if !ok {
+		return store.Deployment{}, ErrDeploymentNotFound
+	}
+	if dep.State != stateQueued && dep.State != stateRunning {
+		return dep, ErrDeploymentNotCancelable
+	}
+	n, err := m.st.SetDeploymentState(depID, stateCanceled, nowStamp(), stateQueued, stateRunning)
+	if err != nil {
+		return dep, err
+	}
+	if n == 0 {
+		// The deployment finished between the read and the write.
+		cur, _ := m.st.DeploymentByID(depID)
+		return cur, ErrDeploymentNotCancelable
+	}
+	m.cancels.cancel(depID)
+	cur, _ := m.st.DeploymentByID(depID)
+	return cur, nil
+}
+
+// SupersedeOlder marks every queued or running deployment of an environment
+// except exceptID as "superseded" and stops their commands. The newer job
+// takes over the environment.
+func (m *Manager) SupersedeOlder(project, env, exceptID string) error {
+	deps, err := m.st.ListDeployments(project, env, 100)
+	if err != nil {
+		return err
+	}
+	for _, d := range deps {
+		if d.ID == exceptID {
+			continue
+		}
+		if d.State != stateQueued && d.State != stateRunning {
+			continue
+		}
+		n, err := m.st.SetDeploymentState(d.ID, stateSuperseded, nowStamp(), stateQueued, stateRunning)
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			m.cancels.cancel(d.ID)
+		}
+	}
+	return nil
+}
+
+// abortReason reads the state of a deployment and reports whether it was
+// canceled or superseded. The state is the reason of the abort.
+func (m *Manager) abortReason(depID string) (string, bool) {
+	dep, ok := m.st.DeploymentByID(depID)
+	if !ok {
+		return "", false
+	}
+	switch dep.State {
+	case stateCanceled, stateSuperseded:
+		return dep.State, true
+	}
+	return "", false
+}
+
+// checkAbort reports whether the deployment was canceled or superseded. In
+// that case the abort path runs and the pipeline must stop.
+func (m *Manager) checkAbort(dep *store.Deployment, origEnv store.Environment, stackTouched bool) bool {
+	if _, ok := m.abortReason(dep.ID); !ok {
+		return false
+	}
+	m.abortDeployment(dep, origEnv, stackTouched)
+	return true
+}
+
+// abortDeployment is the path of a deployment that was canceled or
+// superseded:
+//
+//   - the state written by the canceller is kept, only finished_at is added;
+//   - the environment goes back to the state before the deployment;
+//   - no attempt is counted and no automatic rollback is started;
+//   - a canceled deployment that already changed the stack queues a rollback
+//     to the last good state (a superseded deployment does not: the newer job
+//     replaces the stack).
+func (m *Manager) abortDeployment(dep *store.Deployment, origEnv store.Environment, stackTouched bool) {
+	reason, ok := m.abortReason(dep.ID)
+	if !ok {
+		return
+	}
+	_, _ = m.st.SetFinishedAtIfEmpty(dep.ID, nowStamp(), stateCanceled, stateSuperseded)
+	if origEnv.ID != "" {
+		restored := origEnv
+		if reason == stateCanceled && stackTouched && restored.State == envStateReady {
+			// The stack was changed and the deployment was canceled: the
+			// environment must not claim to be ready. The rollback to the
+			// last good state below makes it ready again.
+			restored.State = envStateFailed
+		}
+		// The restore only touches the columns of the pipeline and only
+		// while the environment is still the one of this deployment. A
+		// newer job or a destroy in the meantime wins.
+		_, _ = m.st.RestoreEnvironmentIfDeploying(restored)
+	}
+	if reason == stateCanceled && stackTouched {
+		m.queueRollbackAfterCancel(dep)
+	}
+}
+
+// queueRollbackAfterCancel starts a rollback to the last good state after a
+// canceled deployment that already changed the stack.
+func (m *Manager) queueRollbackAfterCancel(dep *store.Deployment) {
+	good, ok := m.st.LastGoodDeployment(dep.Project, dep.Env)
+	if !ok || good.ID == dep.ID {
+		return
+	}
+	rb := store.Deployment{
+		ID: store.RandID("dep_"), Project: dep.Project, Env: dep.Env,
+		Ref: good.Ref, SHA: good.SHA, Source: "rollback",
+		State: stateQueued, Phase: stateQueued, ImageRefs: good.ImageRefs,
+		TriggeredBy: "cancel",
+	}
+	if err := m.st.CreateDeployment(rb); err == nil {
+		go m.RunDeployment(rb.ID)
+	}
+}

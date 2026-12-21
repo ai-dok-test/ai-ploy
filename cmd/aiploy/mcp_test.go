@@ -59,6 +59,7 @@ func TestMCPToolSchemas(t *testing.T) {
 		props    []string
 	}{
 		{"aiploy_health", nil, nil},
+		{"aiploy_deployment_cancel", []string{"deployment_id"}, []string{"deployment_id"}},
 		{"aiploy_backup_list", []string{"project", "env"}, []string{"project", "env"}},
 		{"aiploy_backup_create", []string{"project", "env"}, []string{"project", "env"}},
 		{"aiploy_backup_restore", []string{"project", "env", "backup_id"}, []string{"project", "env", "backup_id"}},
@@ -157,6 +158,39 @@ func TestMCPCallBackupAndHealthTools(t *testing.T) {
 		if strings.TrimSpace(got.body) != tc.body {
 			t.Errorf("%s: body = %q, want %q", tc.tool, got.body, tc.body)
 		}
+	}
+}
+
+// TestMCPCallDeploymentCancel checks the HTTP method and the path of the
+// cancel tool.
+func TestMCPCallDeploymentCancel(t *testing.T) {
+	var rec []recordedRequest
+	ts := newRecordingServer(t, &rec)
+	c := testClient(t, ts)
+
+	rec = rec[:0]
+	res, status, err := c.callTool("aiploy_deployment_cancel", map[string]any{"deployment_id": "dep_1"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if status != http.StatusOK {
+		t.Errorf("status = %d, want %d", status, http.StatusOK)
+	}
+	if ok, _ := res["ok"].(bool); !ok {
+		t.Errorf("result = %v, want ok:true", res)
+	}
+	if len(rec) != 1 {
+		t.Fatalf("got %d requests, want exactly 1", len(rec))
+	}
+	got := rec[0]
+	if got.method != "POST" {
+		t.Errorf("method = %q, want %q", got.method, "POST")
+	}
+	if got.path != "/v1/deployments/dep_1/cancel" {
+		t.Errorf("path = %q, want %q", got.path, "/v1/deployments/dep_1/cancel")
+	}
+	if strings.TrimSpace(got.body) != "{}" {
+		t.Errorf("body = %q, want %q", got.body, "{}")
 	}
 }
 

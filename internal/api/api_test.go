@@ -230,6 +230,88 @@ func TestRollbackCrossProjectRejected(t *testing.T) {
 	}
 }
 
+// A deployment can be canceled while it is queued or running. Unknown
+// deployments and deployments of another project are not found, a deployment
+// that is finished is a conflict.
+func TestCancelDeployment(t *testing.T) {
+	e := setup(t)
+	e.do(t, "POST", "/v1/projects", e.agent, map[string]any{"name": "shop", "repo_url": "/tmp/shop"})
+	e.do(t, "POST", "/v1/projects", e.agent, map[string]any{"name": "blog", "repo_url": "/tmp/blog"})
+
+	// Unknown deployment.
+	code, _ := e.do(t, "POST", "/v1/deployments/dep_unknown1/cancel", e.agent, map[string]any{})
+	if code != 404 {
+		t.Fatalf("cancel of an unknown deployment code=%d, want 404", code)
+	}
+
+	// A finished deployment cannot be canceled.
+	finished := store.Deployment{ID: "dep_fin001", Project: "shop", Env: "dev", Ref: "main",
+		SHA: "abc1234", Source: "agent", State: "succeeded", FinishedAt: "2026-12-19T00:00:00Z"}
+	if err := e.st.CreateDeployment(finished); err != nil {
+		t.Fatal(err)
+	}
+	code, m := e.do(t, "POST", "/v1/deployments/dep_fin001/cancel", e.agent, map[string]any{})
+	if code != 409 {
+		t.Fatalf("cancel of a finished deployment code=%d, want 409", code)
+	}
+	if errObj, ok := m["error"].(map[string]any); ok && errObj["code"] != "conflict" {
+		t.Errorf("error code = %v, want conflict", errObj["code"])
+	}
+
+	// A queued deployment is canceled.
+	queued := store.Deployment{ID: "dep_queue01", Project: "shop", Env: "dev", Ref: "main",
+		Source: "agent", State: "queued", Phase: "queued"}
+	if err := e.st.CreateDeployment(queued); err != nil {
+		t.Fatal(err)
+	}
+	code, m = e.do(t, "POST", "/v1/deployments/dep_queue01/cancel", e.agent, map[string]any{})
+	if code != 202 {
+		t.Fatalf("cancel of a queued deployment code=%d, want 202 (m=%v)", code, m)
+	}
+	dep, _ := m["deployment"].(map[string]any)
+	if dep == nil || dep["state"] != "canceled" {
+		t.Fatalf("deployment = %v, want state canceled", m["deployment"])
+	}
+	stored, _ := e.st.DeploymentByID("dep_queue01")
+	if stored.State != "canceled" {
+		t.Errorf("stored state = %q, want canceled", stored.State)
+	}
+
+	// A project-scoped agent may not cancel a deployment of another project.
+	foreign := store.Deployment{ID: "dep_foreign1", Project: "blog", Env: "dev", Ref: "main",
+		Source: "agent", State: "queued", Phase: "queued"}
+	if err := e.st.CreateDeployment(foreign); err != nil {
+		t.Fatal(err)
+	}
+	code, _ = e.do(t, "POST", "/v1/deployments/dep_foreign1/cancel", e.scoped, map[string]any{})
+	if code != 404 {
+		t.Fatalf("cancel of a foreign deployment code=%d, want 404", code)
+	}
+
+	// A project-scoped agent may cancel a deployment of its own project.
+	own := store.Deployment{ID: "dep_own0001", Project: "shop", Env: "dev", Ref: "main",
+		Source: "agent", State: "queued", Phase: "queued"}
+	if err := e.st.CreateDeployment(own); err != nil {
+		t.Fatal(err)
+	}
+	code, _ = e.do(t, "POST", "/v1/deployments/dep_own0001/cancel", e.scoped, map[string]any{})
+	if code != 202 {
+		t.Fatalf("cancel of an own deployment code=%d, want 202", code)
+	}
+
+	// The cancel is recorded in the audit log.
+	entries, _ := e.st.ListAudit(50)
+	found := false
+	for _, entry := range entries {
+		if entry["action"] == "deployment.cancel" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("the cancel is not in the audit log")
+	}
+}
+
 func TestPreviewDeployPhase2(t *testing.T) {
 	e := setup(t)
 	e.do(t, "POST", "/v1/projects", e.agent, map[string]any{"name": "shop", "repo_url": "/tmp/shop"})

@@ -153,18 +153,32 @@ func (m *Manager) ReconcileEnv(project, kind string) (string, bool, error) {
 		log.Printf("reconcile %s/%s: blocked for sha %s (3 failed attempts)", project, kind, desiredSHA)
 		return "", false, nil
 	}
-	// Is a deployment already running for this environment?
-	deps, _ := m.st.ListDeployments(project, kind, 5)
+	// An active deployment for this environment: it is kept when it already
+	// targets the desired state, otherwise the new job replaces it.
+	deps, _ := m.st.ListDeployments(project, kind, 100)
+	active := false
+	sameTarget := false
 	for _, d := range deps {
-		if d.State == "queued" || d.State == "running" {
-			return "", false, nil
+		if d.State != stateQueued && d.State != stateRunning {
+			continue
 		}
+		active = true
+		if d.SHA == desiredSHA || (d.SHA == "" && d.Ref == desiredRef) {
+			sameTarget = true
+		}
+	}
+	if active && sameTarget {
+		return "", false, nil
 	}
 	dep := store.Deployment{
 		ID: store.RandID("dep_"), Project: project, Env: kind, Ref: desiredRef,
-		Source: "reconciler", State: "queued", Phase: "queued",
+		Source: "reconciler", State: stateQueued, Phase: stateQueued,
 	}
 	if err := m.st.CreateDeployment(dep); err != nil {
+		return "", false, err
+	}
+	// The new job replaces the deployments that are still active.
+	if err := m.SupersedeOlder(project, kind, dep.ID); err != nil {
 		return "", false, err
 	}
 	go m.RunDeployment(dep.ID)

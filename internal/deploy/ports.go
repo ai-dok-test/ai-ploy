@@ -3,7 +3,6 @@ package deploy
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -117,6 +116,10 @@ type portMapping struct {
 // "<containerPort>/<proto> -> <host>:<hostPort>".
 var portMappingRE = regexp.MustCompile(`^(\d+)/(\S+)\s*->\s*(.+)$`)
 
+// containerIDRE matches a container id. The output of "docker ps -q" is
+// filtered with it, so that a warning on stderr does not become the id.
+var containerIDRE = regexp.MustCompile(`^[a-f0-9]{12,}$`)
+
 // publishedPort reads the host port of the web service from the running
 // container. The container is found via its compose labels, so no checkout and
 // no compose file are needed.
@@ -159,12 +162,12 @@ func (m *Manager) containerID(project, kind, service string) (string, bool) {
 	args := []string{"ps", "-q",
 		"--filter", "label=com.docker.compose.project=aiploy-" + project + "-" + kind,
 		"--filter", "label=com.docker.compose.service=" + service}
-	out, err := exec.Command("docker", args...).Output()
+	out, err := runCmd(nil, "", "docker", args...)
 	if err != nil {
 		return "", false
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		if id := strings.TrimSpace(line); id != "" {
+	for _, line := range strings.Split(out, "\n") {
+		if id := strings.TrimSpace(line); containerIDRE.MatchString(id) {
 			return id, true
 		}
 	}
@@ -173,11 +176,11 @@ func (m *Manager) containerID(project, kind, service string) (string, bool) {
 
 // containerPorts returns the published ports of a container.
 func (m *Manager) containerPorts(id string) ([]portMapping, bool) {
-	out, err := exec.Command("docker", "port", id).Output()
+	out, err := runCmd(nil, "", "docker", "port", id)
 	if err != nil {
 		return nil, false
 	}
-	mappings := parsePortMappings(string(out))
+	mappings := parsePortMappings(out)
 	return mappings, len(mappings) > 0
 }
 

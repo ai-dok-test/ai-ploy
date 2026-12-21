@@ -62,7 +62,7 @@ queued/running ──▶ superseded (by a newer deployment) or canceled
 | `fetching` | `git fetch`, checkout of the ref, record SHA | `repo_unreadable`, `ref_not_found` |
 | `validating` | Resolve compose, check policy, read `aiploy.yaml` | `policy_violation`, `invalid_manifest` |
 | `building` | `docker compose build`, log to file | `build_failed` |
-| `starting` | `docker compose up -d --remove-orphans` | `start_failed` |
+| `starting` | `docker compose up -d --no-build --remove-orphans` | `start_failed` |
 | `health_checking` | HTTP probes against the published port | `health_check_failed` |
 
 `source` is `agent`, `reconciler`, `rollback` or `selfcheck`. `attempt` counts retries of the same SHA.
@@ -70,6 +70,10 @@ queued/running ──▶ superseded (by a newer deployment) or canceled
 Rules:
 
 - At most one deployment runs per environment. A new job marks a running one as `superseded` (abort at the next phase boundary) and queues itself; a waiting job is replaced.
+- A deployment can be canceled with `POST /deployments/{id}/cancel` while it is `queued` or `running`. The state becomes `canceled`; a deployment that is already finished is a conflict (`409`).
+- The pipeline checks before every phase (`fetching`, `validating`, `building`, `starting`), before every health check attempt and before the success whether the deployment was canceled or superseded. The state written by the canceller is kept, `finished_at` is set and the environment goes back to the state it had before the deployment. Only the columns of the pipeline are restored (`state`, deployment ids, `port`, `web_service`, last error); a desired state written by a newer job in the meantime and a destroyed environment are not touched. No attempt is counted and no automatic rollback is started.
+- The build and the start are two separate steps: `docker compose … build --progress=plain` and afterwards `docker compose … up -d --no-build --remove-orphans`. A rollback starts the stack without a build (`--no-build --remove-orphans --force-recreate`). The start is never interrupted by a cancel — a cancel is honored right after the command returns.
+- A canceled deployment that had already started the stack queues a rollback to the last good state (`source=rollback`, `triggered_by=cancel`). A superseded deployment does not: the newer job replaces the stack.
 - A deployment to a SHA that is already running healthy ends as a no-op.
 - On failure in `preview` or `beta`, aiployd automatically starts a deployment with `source=rollback` to `last_good_deployment_id`, without a build, using the stored image references. If that also fails, the environment remains `failed` and the reconciler does not retry until the desired state changes.
 - In `dev`, the faulty state remains in place so the agent can read logs and inspect the state.

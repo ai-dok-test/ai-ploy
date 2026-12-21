@@ -3,14 +3,14 @@
 package deploy
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -33,10 +33,11 @@ type Manager struct {
 	mu         sync.Mutex
 	reloadHook func()
 	attempts   map[string]int
+	cancels    *cancelRegistry
 }
 
 func NewManager(cfg config.Config, st *store.Store) *Manager {
-	return &Manager{cfg: cfg, st: st, locks: map[string]*sync.Mutex{}}
+	return &Manager{cfg: cfg, st: st, locks: map[string]*sync.Mutex{}, cancels: newCancelRegistry()}
 }
 
 func (m *Manager) envLock(key string) *sync.Mutex {
@@ -101,8 +102,7 @@ func (m *Manager) EnsureDeployKey(project string) (string, error) {
 	keyPath := filepath.Join(dir, "id_ed25519")
 	pubPath := keyPath + ".pub"
 	if _, err := os.Stat(keyPath); os.IsNotExist(err) {
-		cmd := exec.Command("ssh-keygen", "-t", "ed25519", "-N", "", "-C", "aiploy-"+project, "-f", keyPath)
-		if out, err := cmd.CombinedOutput(); err != nil {
+		if out, err := runCmd(nil, "", "ssh-keygen", "-t", "ed25519", "-N", "", "-C", "aiploy-"+project, "-f", keyPath); err != nil {
 			return "", fmt.Errorf("ssh-keygen: %v %s", err, string(out))
 		}
 	}
@@ -140,38 +140,31 @@ func projectRepoURL(m *Manager, name string) string {
 	return ""
 }
 
-func runCmd(env []string, dir string, name string, args ...string) (string, error) {
-	cmd := exec.Command(name, args...)
-	cmd.Env = env
-	if dir != "" {
-		cmd.Dir = dir
-	}
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	err := cmd.Run()
-	return buf.String(), err
-}
-
 func (m *Manager) checkoutDir(project, env string) string {
 	return filepath.Join(m.cfg.WorkDir(), project, env, "repo")
 }
 
 func (m *Manager) ensureCheckout(project, envName, repoURL string) error {
+	return m.ensureCheckoutCtx(context.Background(), project, envName, repoURL)
+}
+
+// ensureCheckoutCtx clones or updates the checkout of an environment. The git
+// commands stop when the context is canceled.
+func (m *Manager) ensureCheckoutCtx(ctx context.Context, project, envName, repoURL string) error {
 	dir := m.checkoutDir(project, envName)
 	gitEnv := m.gitEnv(project)
 	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
-		if out, err := runCmd(gitEnv, dir, "git", "fetch", "origin", "--tags", "--prune"); err != nil {
+		if out, err := runCmdC(ctx, gitEnv, dir, "git", "fetch", "origin", "--tags", "--prune"); err != nil {
 			return fmt.Errorf("git fetch: %v\n%s", err, tailLines(out, 20))
 		}
 		// Explicitly update branches (fetch without a ref does this for remote tracking).
-		_, _ = runCmd(gitEnv, dir, "git", "fetch", "origin", "+refs/heads/*:refs/remotes/origin/*")
+		_, _ = runCmdC(ctx, gitEnv, dir, "git", "fetch", "origin", "+refs/heads/*:refs/remotes/origin/*")
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(dir), 0o750); err != nil {
 		return err
 	}
-	out, err := runCmd(gitEnv, "", "git", "clone", "--no-checkout", repoURL, dir)
+	out, err := runCmdC(ctx, gitEnv, "", "git", "clone", "--no-checkout", repoURL, dir)
 	if err != nil {
 		return fmt.Errorf("git clone: %v\n%s", err, tailLines(out, 20))
 	}
@@ -187,6 +180,12 @@ func tailLines(s string, n int) string {
 }
 
 func (m *Manager) resolveRef(project, envName, ref string) (string, error) {
+	return m.resolveRefCtx(context.Background(), project, envName, ref)
+}
+
+// resolveRefCtx resolves a ref to a commit. The git command stops when the
+// context is canceled.
+func (m *Manager) resolveRefCtx(ctx context.Context, project, envName, ref string) (string, error) {
 	if strings.HasPrefix(ref, "-") {
 		return "", fmt.Errorf("ref must not start with -")
 	}
@@ -194,7 +193,7 @@ func (m *Manager) resolveRef(project, envName, ref string) (string, error) {
 	gitEnv := m.gitEnv(project)
 	// Remote first: the local branch in the checkout is a stale clone state.
 	for _, cand := range []string{"origin/" + ref, ref, "refs/tags/" + ref, "refs/heads/" + ref} {
-		out, err := runCmd(gitEnv, dir, "git", "rev-parse", "--verify", cand+"^{commit}")
+		out, err := runCmdC(ctx, gitEnv, dir, "git", "rev-parse", "--verify", cand+"^{commit}")
 		if err == nil {
 			return strings.TrimSpace(out), nil
 		}
@@ -389,8 +388,11 @@ func (m *Manager) renderOverride(project *store.Project, env *store.Environment,
 	return b.String()
 }
 
-func failDeployment(st *store.Store, d *store.Deployment, code, msg, details string) {
-	d.State = "failed"
+// failDeployment writes the terminal failure of a deployment. The write is
+// conditional: a deployment that was canceled or superseded in the meantime
+// keeps its state. It reports whether the failure was written.
+func failDeployment(st *store.Store, d *store.Deployment, code, msg, details string) bool {
+	d.State = stateFailed
 	d.ErrorCode = code
 	d.ErrorMessage = msg
 	d.ErrorDetails = details
@@ -398,19 +400,61 @@ func failDeployment(st *store.Store, d *store.Deployment, code, msg, details str
 	if d.FinishedAt == "" {
 		d.FinishedAt = d.StartedAt
 	}
-	_ = st.UpdateDeployment(*d)
+	n, err := st.FinishDeployment(*d, stateRunning)
+	if err != nil || n == 0 {
+		return false
+	}
+	return true
 }
 
 // RunDeployment executes a deployment (called in a goroutine).
+//
+// The build and the start are two separate steps, so that a cancel can stop
+// the deployment between them. The deployment checks at every phase boundary
+// whether it was canceled (state "canceled") or superseded (state
+// "superseded"); in that case the environment goes back to the state before
+// the deployment and the pipeline stops.
 func (m *Manager) RunDeployment(depID string) {
 	dep, ok := m.st.DeploymentByID(depID)
 	if !ok {
 		return
 	}
+	// Every interruptible command of the pipeline is bound to this context.
+	ctx, cancel := context.WithCancel(context.Background())
+	m.cancels.register(depID, cancel)
+	defer func() {
+		cancel()
+		m.cancels.unregister(depID)
+	}()
+
 	lock := m.envLock(dep.Project + "/" + dep.Env)
 	lock.Lock()
 	defer lock.Unlock()
 
+	// A job that was canceled or superseded while it waited for the lock
+	// must not run.
+	dep, ok = m.st.DeploymentByID(depID)
+	if !ok {
+		return
+	}
+	if dep.State != stateQueued {
+		_, _ = m.st.SetFinishedAtIfEmpty(dep.ID, nowStamp(), stateCanceled, stateSuperseded)
+		return
+	}
+
+	// The deployment runs now: queued -> running. The write is conditional,
+	// a job that was canceled in the meantime does not start.
+	dep.State = stateRunning
+	dep.Phase = "fetching"
+	n, err := m.st.UpdateDeploymentIf(dep, stateQueued)
+	if err != nil {
+		log.Printf("deployment %s: writing the state failed: %v", dep.ID, err)
+		return
+	}
+	if n == 0 {
+		m.abortDeployment(&dep, store.Environment{}, false)
+		return
+	}
 	proj, ok := m.st.ProjectByName(dep.Project)
 	if !ok {
 		failDeployment(m.st, &dep, "project_not_found", "Project not found", "")
@@ -421,11 +465,16 @@ func (m *Manager) RunDeployment(depID string) {
 		failDeployment(m.st, &dep, "environment_not_found", "Environment not found", "")
 		return
 	}
-	dep.State = "running"
-	dep.Phase = "fetching"
-	_ = m.st.UpdateDeployment(dep)
+	// The environment as it is before the pipeline changes it. An abort
+	// restores it.
+	origEnv := env
 	env.State = "deploying"
 	_ = m.st.UpdateEnvironment(env)
+
+	// stackTouched reports whether the stack was already changed (the "up"
+	// command was started). A canceled deployment that touched the stack
+	// needs a rollback to the last good state.
+	stackTouched := false
 
 	failEnv := func(code, msg string) {
 		env.State = "failed"
@@ -444,7 +493,7 @@ func (m *Manager) RunDeployment(depID string) {
 					rb := store.Deployment{
 						ID: store.RandID("dep_"), Project: dep.Project, Env: dep.Env,
 						Ref: good.Ref, SHA: good.SHA, Source: "rollback",
-						State: "queued", Phase: "queued", ImageRefs: good.ImageRefs, TriggeredBy: "reconciler",
+						State: stateQueued, Phase: stateQueued, ImageRefs: good.ImageRefs, TriggeredBy: "reconciler",
 					}
 					if err := m.st.CreateDeployment(rb); err == nil {
 						go m.RunDeployment(rb.ID)
@@ -454,10 +503,30 @@ func (m *Manager) RunDeployment(depID string) {
 		}
 	}
 
+	// fail ends the deployment with an error. It reports whether the failure
+	// was written: when the deployment was canceled or superseded in the
+	// meantime, the abort path runs instead and nothing is reported as
+	// failed. The optional envMsg is the message the environment shows; it
+	// defaults to the message of the deployment.
+	fail := func(code, msg, details string, envMsg ...string) bool {
+		if !failDeployment(m.st, &dep, code, msg, details) {
+			m.abortDeployment(&dep, origEnv, stackTouched)
+			return false
+		}
+		em := msg
+		if len(envMsg) > 0 {
+			em = envMsg[0]
+		}
+		failEnv(code, em)
+		return true
+	}
+
 	// 1. Fetch + Checkout
-	if err := m.ensureCheckout(dep.Project, dep.Env, proj.RepoURL); err != nil {
-		failDeployment(m.st, &dep, "repo_unreadable", "Repository is not readable", err.Error())
-		failEnv("repo_unreadable", "Repository is not readable")
+	if m.checkAbort(&dep, origEnv, stackTouched) {
+		return
+	}
+	if err := m.ensureCheckoutCtx(ctx, dep.Project, dep.Env, proj.RepoURL); err != nil {
+		fail("repo_unreadable", "Repository is not readable", err.Error())
 		return
 	}
 	repoDir := m.checkoutDir(dep.Project, dep.Env)
@@ -465,95 +534,83 @@ func (m *Manager) RunDeployment(depID string) {
 	// branch tip (e.g. the broken commit) and miss the target.
 	sha := dep.SHA
 	if dep.Source != "rollback" || sha == "" {
-		resolved, rerr := m.resolveRef(dep.Project, dep.Env, dep.Ref)
+		resolved, rerr := m.resolveRefCtx(ctx, dep.Project, dep.Env, dep.Ref)
 		if rerr != nil {
-			failDeployment(m.st, &dep, "ref_not_found", rerr.Error(), "")
-			failEnv("ref_not_found", rerr.Error())
+			fail("ref_not_found", rerr.Error(), "")
 			return
 		}
 		sha = resolved
 	}
 	dep.SHA = sha
-	if out, err := runCmd(m.gitEnv(dep.Project), repoDir, "git", "checkout", "-f", sha); err != nil {
-		failDeployment(m.st, &dep, "ref_not_found", "Checkout failed", tailLines(out, 20))
-		failEnv("ref_not_found", "Checkout failed")
+	if out, err := runCmdC(ctx, m.gitEnv(dep.Project), repoDir, "git", "checkout", "-f", sha); err != nil {
+		fail("ref_not_found", "Checkout failed", tailLines(out, 20))
 		return
 	}
-	_, _ = runCmd(m.gitEnv(dep.Project), repoDir, "git", "reset", "--hard", sha)
-	_, _ = runCmd(m.gitEnv(dep.Project), repoDir, "git", "clean", "-fdx")
+	_, _ = runCmdC(ctx, m.gitEnv(dep.Project), repoDir, "git", "reset", "--hard", sha)
+	_, _ = runCmdC(ctx, m.gitEnv(dep.Project), repoDir, "git", "clean", "-fdx")
 
 	// Manifest
 	mf, err := m.loadManifest(repoDir)
 	if err != nil {
-		failDeployment(m.st, &dep, "invalid_manifest", err.Error(), "")
-		failEnv("invalid_manifest", err.Error())
+		fail("invalid_manifest", err.Error(), "")
 		return
 	}
 	composeAbs := filepath.Join(repoDir, proj.ComposePath)
 	// Defense in depth: the compose path must stay inside the checkout (even with manipulated DB entries).
 	if rel, rerr := filepath.Rel(repoDir, composeAbs); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		failDeployment(m.st, &dep, "invalid_manifest", "compose_path leaves the repository", "")
-		failEnv("invalid_manifest", "invalid compose_path")
+		fail("invalid_manifest", "compose_path leaves the repository", "", "invalid compose_path")
 		return
 	}
 	if _, err := os.Stat(composeAbs); err != nil {
-		failDeployment(m.st, &dep, "invalid_manifest", "Compose file missing: "+proj.ComposePath, "")
-		failEnv("invalid_manifest", "Compose file missing")
+		fail("invalid_manifest", "Compose file missing: "+proj.ComposePath, "", "Compose file missing")
 		return
 	}
 
 	envFile, err := m.writeEnvFile(&proj, &env)
 	if err != nil {
-		failDeployment(m.st, &dep, "internal", "Writing the env file failed", err.Error())
-		failEnv("internal", "Writing the env file failed")
+		fail("internal", "Writing the env file failed", err.Error())
 		return
 	}
 	defer os.Remove(envFile)
 
 	// 2. Resolve agent config + policy (before the override)
-	dep.Phase = "validating"
-	_ = m.st.UpdateDeployment(dep)
-	resolvedPath := filepath.Join(m.cfg.WorkDir(), dep.Project, dep.Env, "resolved-agent.json")
-	agentArgs := m.composeArgs(&proj, &env, repoDir, "", envFile, false)
-	cmd := exec.Command("docker", append(agentArgs, "config", "--format", "json")...)
-	var confOut bytes.Buffer
-	cmd.Stdout = &confOut
-	cmd.Stderr = &confOut
-	if err := cmd.Run(); err != nil {
-		failDeployment(m.st, &dep, "invalid_manifest", "docker compose config fehlgeschlagen", tailLines(confOut.String(), 30))
-		failEnv("invalid_manifest", "Compose file invalid")
+	if m.checkAbort(&dep, origEnv, stackTouched) {
 		return
 	}
-	if err := os.WriteFile(resolvedPath, confOut.Bytes(), 0o640); err != nil {
-		failDeployment(m.st, &dep, "internal", "Writing the resolved config failed", err.Error())
-		failEnv("internal", "Internal error")
+	dep.Phase = "validating"
+	_, _ = m.st.UpdateDeploymentIf(dep, stateRunning)
+	resolvedPath := filepath.Join(m.cfg.WorkDir(), dep.Project, dep.Env, "resolved-agent.json")
+	agentArgs := m.composeArgs(&proj, &env, repoDir, "", envFile, false)
+	confOut, err := runCmdC(ctx, nil, "", "docker", append(append([]string{}, agentArgs...), "config", "--format", "json")...)
+	if err != nil {
+		fail("invalid_manifest", "docker compose config failed", tailLines(confOut, 30), "Compose file invalid")
+		return
+	}
+	if err := os.WriteFile(resolvedPath, []byte(confOut), 0o640); err != nil {
+		fail("internal", "Writing the resolved config failed", err.Error(), "Internal error")
 		return
 	}
 	// The resolved config contains interpolated secrets: remove it after the check.
 	defer os.Remove(resolvedPath)
 	violations, err := policy.Validate(resolvedPath, composeAbs, repoDir)
 	if err != nil {
-		failDeployment(m.st, &dep, "internal", "Policy check failed", err.Error())
-		failEnv("internal", "Policy check failed")
+		fail("internal", "Policy check failed", err.Error())
 		return
 	}
 	if len(violations) > 0 {
 		details, _ := json.Marshal(map[string]any{"violations": violations})
-		failDeployment(m.st, &dep, "policy_violation", "Compose file violates the policy", string(details))
-		failEnv("policy_violation", "Compose file violates the policy")
+		fail("policy_violation", "Compose file violates the policy", string(details))
 		return
 	}
 	var resolved struct {
 		Services map[string]map[string]any `json:"services"`
 	}
-	if err := json.Unmarshal(confOut.Bytes(), &resolved); err != nil {
-		failDeployment(m.st, &dep, "internal", "Parsing the resolved config failed", err.Error())
-		failEnv("internal", "Internal error")
+	if err := json.Unmarshal([]byte(confOut), &resolved); err != nil {
+		fail("internal", "Parsing the resolved config failed", err.Error(), "Internal error")
 		return
 	}
 	if _, ok := resolved.Services[mf.Service]; !ok {
-		failDeployment(m.st, &dep, "invalid_manifest", "Service "+mf.Service+" in aiploy.yaml does not exist in the compose file", "")
-		failEnv("invalid_manifest", "Web service missing")
+		fail("invalid_manifest", "Service "+mf.Service+" in aiploy.yaml does not exist in the compose file", "", "Web service missing")
 		return
 	}
 
@@ -583,18 +640,17 @@ func (m *Manager) RunDeployment(depID string) {
 	overridePath := filepath.Join(m.cfg.WorkDir(), dep.Project, dep.Env, "override.generated.yaml")
 	override := m.renderOverride(&proj, &env, mf, resolved.Services, sha, imageRefs, m.cfg.DNSAddr)
 	if err := os.WriteFile(overridePath, []byte(override), 0o640); err != nil {
-		failDeployment(m.st, &dep, "internal", "Writing the override failed", err.Error())
-		failEnv("internal", "Internal error")
+		fail("internal", "Writing the override failed", err.Error(), "Internal error")
 		return
 	}
 	fullArgs := m.composeArgs(&proj, &env, repoDir, overridePath, envFile, true)
 
-	// 4. Build + Start
-	dep.Phase = "building"
-	_ = m.st.UpdateDeployment(dep)
+	// 4. Build (phase "building")
+	if m.checkAbort(&dep, origEnv, stackTouched) {
+		return
+	}
 	if err := os.MkdirAll(m.cfg.LogsDir(), 0o750); err != nil {
-		failDeployment(m.st, &dep, "internal", "Log-Verzeichnis fehlt", err.Error())
-		failEnv("internal", "Internal error")
+		fail("internal", "Log directory is missing", err.Error(), "Internal error")
 		return
 	}
 	logPath := filepath.Join(m.cfg.LogsDir(), dep.ID+".build.log")
@@ -603,56 +659,63 @@ func (m *Manager) RunDeployment(depID string) {
 	if logFile != nil {
 		defer logFile.Close()
 	}
-	build := dep.Source != "rollback"
-	var upArgs []string
-	if build {
-		upArgs = []string{"up", "-d", "--remove-orphans", "--build"}
-	} else {
-		upArgs = []string{"up", "-d", "--remove-orphans", "--force-recreate"}
-	}
-	upCmd := exec.Command("docker", append(fullArgs, upArgs...)...)
-	if logFile != nil {
-		upCmd.Stdout = logFile
-		upCmd.Stderr = logFile
-	}
-	if build {
-		dep.Phase = "building"
-	} else {
-		dep.Phase = "starting"
-	}
-	_ = m.st.UpdateDeployment(dep)
-	if err := upCmd.Run(); err != nil {
-		tail := readTail(logPath, 50)
-		code := "start_failed"
-		if build {
-			code = "build_failed"
+	dep.Phase = "building"
+	if dep.Source != "rollback" {
+		// The images of the deployment are built here. A rollback uses the
+		// stored images and builds nothing.
+		_, _ = m.st.UpdateDeploymentIf(dep, stateRunning)
+		buildArgs := append(append([]string{}, fullArgs...), "build", "--progress=plain")
+		if _, err := runCmdCtx(ctx, nil, "", "docker", buildArgs, logFile); err != nil {
+			if m.checkAbort(&dep, origEnv, stackTouched) {
+				return
+			}
+			fail("build_failed", "Build failed", readTail(logPath, 50))
+			return
 		}
-		failDeployment(m.st, &dep, code, "Build/start failed", tail)
-		failEnv(code, "Build/start failed")
+	}
+
+	// 5. Start (phase "starting")
+	if m.checkAbort(&dep, origEnv, stackTouched) {
 		return
 	}
-	defer os.Remove(envFile)
+	dep.Phase = "starting"
+	_, _ = m.st.UpdateDeploymentIf(dep, stateRunning)
+	upArgs := []string{"up", "-d", "--no-build", "--remove-orphans"}
+	if dep.Source == "rollback" {
+		upArgs = append(upArgs, "--force-recreate")
+	}
+	// The start must not be interrupted: a half-started stack is worse than
+	// a finished one. A cancel is honored right after the command returns.
+	upCtx := context.WithoutCancel(ctx)
+	stackTouched = true
+	if _, err := runCmdCtx(upCtx, nil, "", "docker", append(append([]string{}, fullArgs...), upArgs...), logFile); err != nil {
+		if m.checkAbort(&dep, origEnv, stackTouched) {
+			return
+		}
+		fail("start_failed", "Start failed", readTail(logPath, 50))
+		return
+	}
 
 	// Port lesen
-	portCmd := exec.Command("docker", append(fullArgs, "port", mf.Service, strconv.Itoa(mf.Port))...)
-	portOut, err := portCmd.Output()
-	if err != nil {
-		failDeployment(m.st, &dep, "start_failed", "Published port not found", string(portOut))
-		failEnv("start_failed", "No published port")
+	if m.checkAbort(&dep, origEnv, stackTouched) {
 		return
 	}
-	portStr := strings.TrimSpace(string(portOut))
+	portOut, err := runCmdC(ctx, nil, "", "docker", append(append([]string{}, fullArgs...), "port", mf.Service, strconv.Itoa(mf.Port))...)
+	if err != nil {
+		fail("start_failed", "Published port not found", portOut, "No published port")
+		return
+	}
+	portStr := strings.TrimSpace(portOut)
 	idx := strings.LastIndex(portStr, ":")
 	portNum, err := strconv.Atoi(strings.TrimSpace(portStr[idx+1:]))
 	if err != nil || portNum <= 0 {
-		failDeployment(m.st, &dep, "start_failed", "Invalid published port", portStr)
-		failEnv("start_failed", "Invalid port")
+		fail("start_failed", "Invalid published port", portStr, "Invalid port")
 		return
 	}
 
-	// 5. Health-Check
+	// 6. Health-Check
 	dep.Phase = "health_checking"
-	_ = m.st.UpdateDeployment(dep)
+	_, _ = m.st.UpdateDeploymentIf(dep, stateRunning)
 	interval := parseDurationDefault(mf.Health.Interval, 5*time.Second)
 	timeout := parseDurationDefault(mf.Health.Timeout, 3*time.Second)
 	startPeriod := parseDurationDefault(mf.Health.StartPeriod, 10*time.Second)
@@ -669,8 +732,18 @@ func (m *Manager) RunDeployment(depID string) {
 	attempts := 0
 	sleep := startPeriod
 	for time.Now().Before(deadline) {
+		// A cancel is honored before every attempt.
+		if m.checkAbort(&dep, origEnv, stackTouched) {
+			return
+		}
 		if sleep > 0 {
-			time.Sleep(sleep)
+			if !waitFor(ctx, sleep) {
+				if m.checkAbort(&dep, origEnv, stackTouched) {
+					return
+				}
+				fail("internal", "The deployment was stopped", "")
+				return
+			}
 			sleep = 0
 		}
 		attempts++
@@ -692,7 +765,13 @@ func (m *Manager) RunDeployment(depID string) {
 		if attempts > mf.Health.Retries+10 {
 			break
 		}
-		time.Sleep(interval)
+		if !waitFor(ctx, interval) {
+			if m.checkAbort(&dep, origEnv, stackTouched) {
+				return
+			}
+			fail("internal", "The deployment was stopped", "")
+			return
+		}
 	}
 	if !healthy {
 		// Append runtime logs as context
@@ -700,8 +779,12 @@ func (m *Manager) RunDeployment(depID string) {
 		if logs := m.runLogs(&proj, &env, mf, "", 50); logs != "" {
 			diag += "\n--- logs ---\n" + logs
 		}
-		failDeployment(m.st, &dep, "health_check_failed", "Health check failed: "+path, diag)
-		failEnv("health_check_failed", "Health check failed")
+		if !fail("health_check_failed", "Health check failed: "+path, diag) {
+			// The deployment was canceled or superseded: the abort path
+			// restored the environment. The port of the unverified stack
+			// must not be stored and the proxy must not be reloaded.
+			return
+		}
 		// Port merken, damit der Fehlerstand im Dev erreichbar/debugbar bleibt
 		env.Port = portNum
 		env.WebService = mf.Service
@@ -710,13 +793,26 @@ func (m *Manager) RunDeployment(depID string) {
 		return
 	}
 
-	// 6. Erfolg
+	// 7. Erfolg
+	if m.checkAbort(&dep, origEnv, stackTouched) {
+		return
+	}
 	refsJSON, _ := json.Marshal(imageRefs)
-	dep.State = "succeeded"
+	dep.State = stateSucceeded
 	dep.Phase = "done"
 	dep.ImageRefs = string(refsJSON)
-	dep.FinishedAt = time.Now().UTC().Format(time.RFC3339)
-	_ = m.st.UpdateDeployment(dep)
+	dep.FinishedAt = nowStamp()
+	// The write is conditional: a deployment that was canceled or superseded
+	// in the meantime keeps its state and the abort path runs.
+	rows, ferr := m.st.FinishDeployment(dep, stateRunning)
+	if ferr != nil {
+		fail("internal", "Writing the result failed", ferr.Error())
+		return
+	}
+	if rows == 0 {
+		m.abortDeployment(&dep, origEnv, stackTouched)
+		return
+	}
 
 	env.State = "ready"
 	env.CurrentDeploymentID = dep.ID
@@ -736,7 +832,23 @@ func (m *Manager) RunDeployment(depID string) {
 	if rerr := proxy.ReloadFromStore(m.cfg, m.st); rerr != nil {
 		// Stack is running; record the Caddy reload error on the deployment, do not count it as failure.
 		dep.ErrorDetails = fmt.Sprintf("proxy reload failed: %v", rerr)
-		_ = m.st.UpdateDeployment(dep)
+		_, _ = m.st.FinishDeployment(dep, stateSucceeded)
+	}
+}
+
+// waitFor waits for the given duration. It reports false when the context was
+// canceled while waiting.
+func waitFor(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
 	}
 }
 
@@ -755,12 +867,11 @@ func (m *Manager) runLogs(proj *store.Project, env *store.Environment, mf Manife
 	if service != "" {
 		args = append(args, service)
 	}
-	cmd := exec.Command("docker", args...)
-	out, err := cmd.CombinedOutput()
+	out, err := runCmd(nil, "", "docker", args...)
 	if err != nil {
 		return ""
 	}
-	return tailLines(string(out), tail)
+	return tailLines(out, tail)
 }
 
 // Logs returns runtime logs of an environment.
