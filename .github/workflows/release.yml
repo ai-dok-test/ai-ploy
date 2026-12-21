@@ -3,8 +3,15 @@
 # The tag is only published after the CI checks are green (reusable workflow
 # ci.yml). The assets are the flat files produced by scripts/build-release.sh,
 # exactly as the one-liner installers expect them at the release root.
-# No repository secrets are needed: the release is created with the standard
-# GITHUB_TOKEN of the workflow run.
+#
+# Signed releases (C2): the workflow signs SHA256SUMS and both installers with
+# Minisign, using the MINISIGN_SECRET_KEY repository secret (unencrypted key,
+# see docs/runbook.md, "Signed releases"). Without that secret the workflow
+# fails — no release is published unsigned. The signatures must verify against
+# the pinned public keys in install/release-keys.pub, the same list the
+# installers carry; a mismatch fails the release.
+# Operator step: create the key pair, store the secret key as
+# MINISIGN_SECRET_KEY and publish the public key with the release notes.
 name: Release
 
 on:
@@ -24,7 +31,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   release:
-    name: Build and publish
+    name: Build, sign and publish
     needs: verify
     runs-on: ubuntu-latest
     permissions:
@@ -37,8 +44,21 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Install minisign
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq minisign
       - name: Build release directory
         run: bash scripts/build-release.sh "$GITHUB_REF_NAME"
+      - name: Sign release (Minisign)
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "::error::MINISIGN_SECRET_KEY is not set — refusing to publish an unsigned release (docs/runbook.md, 'Signed releases')"
+            exit 1
+          fi
+          bash scripts/sign-release.sh dist-release
       - name: Verify assets
         run: |
           cd dist-release
@@ -46,8 +66,32 @@ jobs:
           for f in aiployd-amd64 aiployd-arm64 aiploy-amd64 aiploy-arm64; do
             sha256sum -c "$f.sha256"
           done
+          for f in SHA256SUMS install-host.sh install-agent.sh; do
+            test -s "$f.minisig" || { echo "::error::$f.minisig missing"; exit 1; }
+          done
           test -s install-host.sh
           test -s install-agent.sh
+      - name: Verify signatures against pinned public keys
+        run: |
+          fail=0
+          for f in SHA256SUMS install-host.sh install-agent.sh; do
+            ok=""
+            while IFS= read -r key; do
+              case "$key" in RW*) ;;
+                *) continue ;;
+              esac
+              if [ -z "$ok" ] && minisign -V -q -P "$key" -m "dist-release/$f" -x "dist-release/$f.minisig" >/dev/null 2>&1; then
+                ok="$key"
+              fi
+            done < <(grep -vE '^[[:space:]]*(#|$)' install/release-keys.pub || true)
+            if [ -z "$ok" ]; then
+              echo "::error::$f.minisig verifies against none of the keys in install/release-keys.pub (empty list also fails: releases are blocked until the operator pins a key)"
+              fail=1
+            fi
+          done
+          exit $fail
+      - name: Check pinned keys consistency
+        run: bash scripts/check-release-keys.sh
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

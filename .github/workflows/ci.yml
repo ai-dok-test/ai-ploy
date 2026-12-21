@@ -1,7 +1,10 @@
 # Continuous integration for ai-ploy.
 #
 # On every push and pull request: Go vet and tests, shell syntax, the policy
-# corpus (Bun + Python) and a release build for amd64 and arm64.
+# corpus (Go validator against the Python reference with the real compose
+# resolver) and a release build for amd64 and arm64, followed by
+# the signed-release verification drill (test/release-verify-drill.sh,
+# needs minisign).
 # release.yml calls this workflow (workflow_call), so a tag is only published
 # after the same checks are green.
 name: CI
@@ -40,16 +43,17 @@ jobs:
         run: |
           find . -path ./.git -prune -o -type f -name '*.sh' -print0 | xargs -0 -n 1 bash -n
           sh -n install/firewall.sh
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-      - name: Policy corpus
+      - name: Policy corpus (Go validator vs Python reference, real compose resolver)
         run: |
           sudo apt-get update -qq
+          # python3-yaml is needed only by the Python *reference* validator in
+          # spikes/s2-policy that the parity harness compares against; the
+          # product validator (internal/policy) is pure Go.
           sudo apt-get install -y -qq python3-yaml
-          bun spikes/s2-policy/local-check.js
-          python3 -m unittest spikes/s2-policy/test_policycheck.py
+          go build -o "$RUNNER_TEMP/policycheck-go" ./cmd/policycheck
+          AIPLOY_POLICYCHECK_GO="$RUNNER_TEMP/policycheck-go" bash test/policy-parity.sh
+      - name: Python reference unit tests
+        run: python3 -m unittest spikes/s2-policy/test_policycheck.py
 
   build:
     name: build amd64 + arm64
@@ -72,3 +76,9 @@ jobs:
           path: dist-release/*
           if-no-files-found: error
           retention-days: 7
+      - name: Install minisign
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq minisign
+      - name: Release verification drill (SEC-13, signed releases)
+        run: bash test/release-verify-drill.sh

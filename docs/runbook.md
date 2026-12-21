@@ -17,6 +17,11 @@ AIPLOY_BINARY=/path/aiployd bash install/install-host.sh --domain example.com --
 curl -fsSL <release-url>/install-host.sh | bash -s -- --domain example.com --release <release-url>
 ```
 
+The installer verifies every release asset against the signed `SHA256SUMS`
+manifest before installing anything (see "Signed Releases" below). Check the
+installer script itself with Minisign before `curl | bash`; `--verify-only`
+previews the verification without changing anything.
+
 ### Schema Migrations
 
 `aiployd` records the applied schema version in the table `schema_migrations`
@@ -77,6 +82,71 @@ opencode auth list        # shows "OpenCode  aiploy  stored", also in a new shel
   the installer. It is not part of the aiploy state backup.
 - `--provider-auth -` reads the JSON from stdin; that only works when the installer
   runs from a file, not via `curl | bash`.
+
+## Signed Releases (Minisign)
+
+Since C2, a release is only installed when a Minisign signature over the checksum
+manifest verifies against a pinned public key, the manifest version matches the
+requested tag and every downloaded file is listed in the manifest and matches its
+checksum. `scripts/build-release.sh <version>` writes `SHA256SUMS` over **all**
+assets of `dist-release/` (except the manifest itself and `SHA256SUMS.minisig`)
+with the first line `# aiploy-release: <version>`; `scripts/sign-release.sh`
+signs the manifest and both installers (`*.minisig` next to each). The per-binary
+`.sha256` files remain for legacy releases; they are ordinary manifest-covered
+assets in a signed release.
+
+### Key generation and where the private key lives
+
+```bash
+# on the operator's machine (offline is fine):
+minisign -G -p aiploy-release.pub -s aiploy-release.key
+# unencrypted copy for CI (minisign cannot read a password non-interactively):
+minisign -C -W -s aiploy-release.key
+```
+
+- The private key stays offline on the operator's machine. For CI signing, store
+  the **unencrypted** key as the repository secret `MINISIGN_SECRET_KEY` (path or
+  key content are both accepted by `scripts/sign-release.sh`; the key is never
+  passed as an argument and temp copies are removed on exit).
+- Publish the public key with the release notes. The raw public-key line goes
+  into `install/release-keys.pub` **and** into the `AIPLOY_MINISIGN_PUBKEYS`
+  constants of both installers — the two places must match; `scripts/check-release-keys.sh`
+  (run in CI and in `build-release.sh`) fails when they diverge.
+- Until a key is pinned there, the installers refuse every signed release and the
+  release workflow refuses to publish: fail-closed by design.
+- Stronger option: sign outside CI (build locally, `scripts/sign-release.sh`,
+  `gh release upload`). CI then only publishes what you handed it; the `MINISIGN_SECRET_KEY`
+  secret never exists in the repository.
+
+### Key rotation
+
+The installers pin a **list** of public keys; any one match is enough.
+
+1. Generate a new pair, publish the new public key, append its raw line to
+   `install/release-keys.pub` and to both installer constants (same commit),
+   sign new releases with the new key.
+2. Old installers keep the old list and still verify old releases; new installers
+   accept both keys, so upgrades from any previous release work.
+3. After the transition window, remove the old key line from the file and both
+   constants in the same commit (installers that only know the old key keep
+   working against already-installed releases; new installs need the new installer).
+
+### What the signature protects — and what it does not
+
+- Protects against: tampering in transport (CDN/proxy/MITM), tampered or swapped
+  uploads, wrong-version manifests, and assets that are not covered by the signed
+  manifest (unlisted assets are refused).
+- Does **not** protect against: a compromised repository, workflow or operator
+  machine — the signing key lives there, so an attacker with that access can sign
+  their own release. Signing outside CI reduces the workflow exposure but not the
+  repository exposure.
+- `--allow-unsigned` (only together with `--release-version <tag>`) reinstates the
+  legacy per-file `.sha256` path for old releases. The sums come from the same
+  untrusted channel as the files themselves — the installers print exactly that
+  warning.
+- `--verify-only` downloads and verifies everything an installation would use and
+  changes nothing (exit 0/1). The drill `test/release-verify-drill.sh` exercises
+  all refusal paths hermetically (SEC-13).
 
 ## Daily Operations
 

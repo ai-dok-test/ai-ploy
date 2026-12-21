@@ -1,0 +1,6 @@
+untrusted comment: aiploy release signing public keys (one raw Minisign public-key line per entry)
+# Keep this file in sync with the AIPLOY_MINISIGN_PUBKEYS constants in
+# install/install-host.sh and install/install-agent.sh —
+# scripts/check-release-keys.sh (run in CI) fails when they diverge.
+# An empty list is valid only as the initial state: until the operator adds
+# a key here, installers refuse every signed release (fail-closed).

@@ -20,8 +20,29 @@ Hosting host (fresh Debian 13 / Ubuntu 24.04 machine):
 
 ```bash
 REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.2.0
-curl -fsSL "$REL/install-host.sh" | bash -s -- --domain example.com --dns external --release "$REL"
+
+# Recommended: verify the installer itself before running it (Minisign,
+# public key from the release notes):
+curl -fsSL "$REL/install-host.sh" -o install-host.sh
+curl -fsSL "$REL/install-host.sh.minisig" -o install-host.sh.minisig
+minisign -Vm install-host.sh -x install-host.sh.minisig -P <release-public-key-line>
+bash install-host.sh --domain example.com --dns external --release "$REL"
 ```
+
+The installer verifies every release asset (binary, firewall units, snippets, …)
+against a Minisign-signed `SHA256SUMS` manifest before installing anything:
+the signature must match a pinned public key, the manifest version must match
+the release tag, and every downloaded file must be listed in the manifest and
+match its checksum. Rehearse a machine without installing anything:
+
+```bash
+bash install-host.sh --verify-only --release "$REL"        # exit 0/1, changes nothing
+```
+
+Old releases without a signed manifest run only with both `--allow-unsigned` and
+`--release-version <tag>` (warning: the per-file `.sha256` sums then come from
+the same untrusted channel as the files). Details: `docs/runbook.md`,
+"Signed Releases".
 
 Off-host backups (optional, host installer): with `--offhost-target storage:/srv/aiploy/state`
 the platform state (database, master key, deploy keys, CA) is mirrored daily to
@@ -34,7 +55,12 @@ Agent machine:
 
 ```bash
 REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.2.0
-curl -fsSL "$REL/install-agent.sh" | bash -s -- \
+
+# Recommended: verify first, then run:
+curl -fsSL "$REL/install-agent.sh" -o install-agent.sh
+curl -fsSL "$REL/install-agent.sh.minisig" -o install-agent.sh.minisig
+minisign -Vm install-agent.sh -x install-agent.sh.minisig -P <release-public-key-line>
+bash install-agent.sh \
   --api https://api.example.com \
   --ca-fingerprint sha256:<fingerprint-from-host-installation> \
   --token-file <agent-token-file> \
@@ -90,6 +116,9 @@ Each environment is a docker-compose stack from the repository (`compose.yaml` p
 - Token rights: beta can only be destroyed by operator; secrets encrypted,
   never returned.
 - Own CA for local domains; fingerprint verification on first contact.
+- Signed releases: installers verify a Minisign signature over a checksum
+  manifest of all assets against pinned public keys; unsigned releases are
+  refused (legacy exception: `--allow-unsigned --release-version <tag>`).
 - Agents have no SSH/Docker access to the hosting host.
 
 Details: `docs/spec/06-sicherheit.md`.
@@ -112,7 +141,8 @@ Details: `docs/spec/06-sicherheit.md`.
 
 ```bash
 go vet ./... && go test ./...
-scripts/build-release.sh
+scripts/build-release.sh                              # binaries + checksums + signed-manifest input
+bash test/release-verify-drill.sh                     # signed-release drill (needs minisign + Go)
 bash spikes/s1-caddy-compose/local-caddy-smoke.sh   # without Docker/root
 bun spikes/s2-policy/local-check.js                  # policy corpus local
 ```

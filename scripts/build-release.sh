@@ -6,6 +6,8 @@
 #   aiployd-amd64, aiployd-arm64, aiploy-amd64, aiploy-arm64 (jeweils + .sha256)
 #   install-host.sh, install-agent.sh, firewall.sh, aiploy-firewall.service/.timer
 #   aiploy-state-backup.sh, aiploy-state-backup.service/.timer
+#   SHA256SUMS over ALL assets (first line: "# aiploy-release: <version>").
+# The manifest is signed afterwards with scripts/sign-release.sh (C2).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -22,6 +24,10 @@ else
   exit 2
 fi
 
+# The pinned Minisign keys in the installers must match install/release-keys.pub
+# (C2): a release built from diverging constants would not be verifiable in the field.
+bash "$ROOT/scripts/check-release-keys.sh"
+
 rm -rf "$OUT"
 mkdir -p "$OUT"
 cd "$ROOT"
@@ -37,10 +43,18 @@ cp install/install-host.sh install/install-agent.sh install/firewall.sh \
 cp install/agents-snippet.md "$OUT/agents-snippet.md"
 cp install/skills/aiploy/SKILL.md "$OUT/aiploy-skill.md"
 cp install/orchestrator-append.md "$OUT/orchestrator-append.md"
-(cd "$OUT" && sha256sum aiployd-amd64 aiployd-arm64 aiploy-amd64 aiploy-arm64 > SHA256SUMS)
+# Per-binary checksums stay (legacy releases rely on them; the signed path
+# treats them as ordinary assets covered by the manifest).
 for f in aiployd-amd64 aiployd-arm64 aiploy-amd64 aiploy-arm64; do
   (cd "$OUT" && sha256sum "$f" > "$f.sha256")
 done
+# Manifest over ALL assets except itself and its signature (created later by
+# scripts/sign-release.sh), with the requested version as the first line.
+(cd "$OUT" &&
+  printf '# aiploy-release: %s\n' "$VERSION" > SHA256SUMS &&
+  find . -maxdepth 1 -type f ! -name SHA256SUMS ! -name 'SHA256SUMS.minisig' ! -name '*.minisig' -printf '%f\0' |
+    LC_ALL=C sort -z | xargs -0 sha256sum >> SHA256SUMS
+)
 echo
 echo "Release $VERSION built to $OUT:"
 ls -la "$OUT"

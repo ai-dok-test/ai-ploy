@@ -12,6 +12,16 @@
 #   --dns MODE        install|external (default: external; scope see spec 05)
 #   --binary PATH     copy the aiployd binary locally instead of downloading the release
 #   --release URL     base URL of the release (default: $AIPLOY_RELEASE_URL)
+#   --release-version TAG
+#                   expected release tag. Mandatory when the last path segment
+#                   of --release is not a v<digit>… tag, and together with
+#                   --allow-unsigned. Compared with the signed manifest.
+#   --verify-only     download and verify everything the installer would use
+#                   (Minisign signature, manifest version, checksums) and
+#                   change nothing; installs nothing, needs minisign + curl
+#   --allow-unsigned  accept an unsigned (legacy) release; only valid together
+#                   with --release-version, weaker guarantee (the per-file
+#                   .sha256 sums come from the same untrusted channel)
 #   --exposure MODE   lan|public (default: lan)
 #   --restic-repo PATH|URL
 #                   restic repository (default: /var/lib/aiploy/backups/restic).
@@ -28,7 +38,7 @@
 #   --dry-run         print the plan only, change nothing (after prechecks)
 set -euo pipefail
 
-DOMAIN="" DNS_MODE="external" BINARY="${AIPLOY_BINARY:-}" RELEASE_URL="${AIPLOY_RELEASE_URL:-}" EXPOSURE="lan" DRY=0 TLS_MODE="internal" ACME_EMAIL="" ALLOW_PUBLIC_CA=0 UNINSTALL=0 PURGE=0
+DOMAIN="" DNS_MODE="external" BINARY="${AIPLOY_BINARY:-}" RELEASE_URL="${AIPLOY_RELEASE_URL:-}" EXPOSURE="lan" DRY=0 TLS_MODE="internal" ACME_EMAIL="" ALLOW_PUBLIC_CA=0 UNINSTALL=0 PURGE=0 VERIFY_ONLY=0 ALLOW_UNSIGNED=0 RELEASE_VERSION=""
 RESTIC_REPO="/var/lib/aiploy/backups/restic" RESTIC_ENV_FILE="" OFFHOST_TARGET="" OFFHOST_SSH_KEY=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -36,6 +46,9 @@ while [ $# -gt 0 ]; do
     --dns) DNS_MODE="$2"; shift 2 ;;
     --binary) BINARY="$2"; shift 2 ;;
     --release) RELEASE_URL="$2"; shift 2 ;;
+    --release-version) RELEASE_VERSION="$2"; shift 2 ;;
+    --verify-only) VERIFY_ONLY=1; shift ;;
+    --allow-unsigned) ALLOW_UNSIGNED=1; shift ;;
     --exposure) EXPOSURE="$2"; shift 2 ;;
     --tls) TLS_MODE="$2"; shift 2 ;;
     --acme-email) ACME_EMAIL="$2"; shift 2 ;;
@@ -96,6 +109,166 @@ if [ "$UNINSTALL" = 1 ]; then
   exit 0
 fi
 
+log()  { printf '\n== %s\n' "$*"; }
+info() { printf '   %s\n' "$*"; }
+die()  { printf 'FEHLER: %s\n' "$*" >&2; exit 1; }
+
+# --- Signed release verification (C2) -------------------------------------
+#
+# A release is only used when
+#   1. a Minisign signature over SHA256SUMS verifies against one of the
+#      pinned public keys below (any one match is enough),
+#   2. the manifest's '# aiploy-release:' version matches the requested
+#      release tag, and
+#   3. every downloaded file is listed in the manifest and matches its
+#      SHA-256 checksum (an unlisted asset is a hard failure).
+#
+# TEST ONLY: AIPLOY_TEST_MINISIGN_PUBKEY (path to a public key file) replaces
+# the pinned key list. Not part of the documented interface, never set it in
+# production; it exists for test/release-verify-drill.sh and hermetic tests.
+
+# BEGIN pinned release keys (keep in sync with install/release-keys.pub;
+# scripts/check-release-keys.sh fails when this list diverges)
+AIPLOY_MINISIGN_PUBKEYS=(
+  # One raw Minisign public-key line per entry, single-quoted, e.g.:
+  #   'RWS…'
+  # An empty list means: no signed release can be verified (fail-closed).
+)
+# END pinned release keys
+
+AIPLOY_VERIFY_DIR="" AIPLOY_MANIFEST="" AIPLOY_SIGNED=0
+
+aiploy_expected_version() {
+  # The tag the release must carry: --release-version wins, otherwise the
+  # last path segment of --release when it looks like a tag (v<digit>…).
+  local seg
+  if [ -n "$RELEASE_VERSION" ]; then printf '%s\n' "$RELEASE_VERSION"; return 0; fi
+  seg=$(printf '%s\n' "$RELEASE_URL" | sed -E 's#/+$##; s#.*/##')
+  case "$seg" in
+    v[0-9]*) printf '%s\n' "$seg" ;;
+    *) return 1 ;;
+  esac
+}
+
+aiploy_verify_manifest() {
+  [ -n "$AIPLOY_VERIFY_DIR" ] && return 0
+  command -v minisign >/dev/null 2>&1 \
+    || die "minisign is required to verify signed releases (apt-get install minisign)"
+  local man sig want key ok got
+  AIPLOY_VERIFY_DIR=$(mktemp -d "${TMPDIR:-/tmp}/aiploy-verify.XXXXXX")
+  trap 'rm -rf "$AIPLOY_VERIFY_DIR"' EXIT
+  man="$AIPLOY_VERIFY_DIR/SHA256SUMS" sig="$AIPLOY_VERIFY_DIR/SHA256SUMS.minisig"
+  if ! curl -fsSL --max-time 60 "$RELEASE_URL/SHA256SUMS" -o "$man" 2>/dev/null; then
+    # No manifest at all: an unsigned legacy release (per-binary .sha256 only).
+    if [ "$ALLOW_UNSIGNED" = 1 ] && [ -n "$RELEASE_VERSION" ]; then
+      printf 'WARNING: --allow-unsigned: this release carries no Minisign signature. Files are only checked against per-file .sha256 sums fetched from the same untrusted channel as the files themselves.\n' >&2
+      return 0
+    fi
+    rm -rf "$AIPLOY_VERIFY_DIR"
+    AIPLOY_VERIFY_DIR=""
+    die "the release has no SHA256SUMS manifest — refusing (legacy releases need --allow-unsigned together with --release-version <tag>)"
+  fi
+  want=$(aiploy_expected_version) \
+    || die "--release has no v… tag as its last path segment: pass --release-version <tag>"
+  if curl -fsSL --max-time 60 "$RELEASE_URL/SHA256SUMS.minisig" -o "$sig" 2>/dev/null; then
+    if [ -n "${AIPLOY_TEST_MINISIGN_PUBKEY:-}" ]; then
+      [ -f "$AIPLOY_TEST_MINISIGN_PUBKEY" ] || die "AIPLOY_TEST_MINISIGN_PUBKEY is not a file: $AIPLOY_TEST_MINISIGN_PUBKEY"
+      minisign -V -q -p "$AIPLOY_TEST_MINISIGN_PUBKEY" -x "$sig" -m "$man" >/dev/null 2>&1 \
+        || die "signature over SHA256SUMS does not verify against AIPLOY_TEST_MINISIGN_PUBKEY — refusing"
+    else
+      [ "${#AIPLOY_MINISIGN_PUBKEYS[@]}" -gt 0 ] \
+        || die "the release is signed, but no Minisign public keys are pinned in this installer — refusing (fail-closed)"
+      ok=0
+      for key in ${AIPLOY_MINISIGN_PUBKEYS[@]+"${AIPLOY_MINISIGN_PUBKEYS[@]}"}; do
+        if minisign -V -q -P "$key" -x "$sig" -m "$man" >/dev/null 2>&1; then ok=1; break; fi
+      done
+      [ "$ok" = 1 ] || die "the signature over SHA256SUMS verifies against none of the pinned public keys — refusing"
+    fi
+    AIPLOY_SIGNED=1
+    info "release signature verified (Minisign)"
+  else
+    rm -f "$sig"
+    if [ "$ALLOW_UNSIGNED" = 1 ] && [ -n "$RELEASE_VERSION" ]; then
+      printf 'WARNING: --allow-unsigned: this release carries no Minisign signature. Files are only checked against per-file .sha256 sums fetched from the same untrusted channel as the files themselves.\n' >&2
+    else
+      die "the release has no SHA256SUMS.minisig signature — refusing (legacy releases need --allow-unsigned together with --release-version <tag>)"
+    fi
+  fi
+  got=$(sed -n 's/^# aiploy-release:[[:space:]]*//p' "$man" | head -n 1)
+  [ -n "$got" ] || die "SHA256SUMS has no '# aiploy-release: <version>' line — refusing"
+  [ "$got" = "$want" ] \
+    || die "manifest version '$got' does not match the requested release '$want' — refusing"
+  AIPLOY_MANIFEST="$man"
+}
+
+aiploy_fetch() { # aiploy_fetch ASSET DEST — only download what the signed manifest vouches for
+  local asset="$1" dest="$2" want got
+  [ -n "$AIPLOY_MANIFEST" ] || die "internal: no verified release manifest"
+  want=$(awk -v f="$asset" '$2 == f && length($1) == 64 && $1 ~ /^[0-9a-f]+$/ { print $1; ok = 1 } END { exit ok ? 0 : 1 }' "$AIPLOY_MANIFEST") \
+    || die "asset '$asset' is not listed in the signed manifest — refusing (unlisted asset)"
+  curl -fsSL --max-time 300 "$RELEASE_URL/$asset" -o "$dest" \
+    || die "could not download $RELEASE_URL/$asset"
+  got=$(sha256sum "$dest" | awk '{print $1}')
+  [ "$got" = "$want" ] \
+    || die "checksum mismatch for $asset (manifest: $want, downloaded: $got) — refusing"
+}
+
+aiploy_verify_only() {
+  aiploy_verify_manifest
+  local hash asset n=0 arch
+  if [ "$AIPLOY_SIGNED" = 1 ]; then
+    # Signed path: check every asset the manifest vouches for (superset of
+    # what an installation would download).
+    while read -r hash asset; do
+      case "$hash" in '#'*) continue ;; esac
+      case "$hash" in *[!0-9a-f]*) continue ;; esac
+      [ ${#hash} -eq 64 ] || continue
+      case "$asset" in SHA256SUMS|SHA256SUMS.minisig) continue ;; esac
+      aiploy_fetch "$asset" "$AIPLOY_VERIFY_DIR/$asset"
+      n=$((n + 1))
+    done < "$AIPLOY_MANIFEST"
+    info "verified $n release assets against the signed manifest"
+  else
+    # Legacy path: same files and the same (weaker) checks as an installation.
+    arch=$(dpkg --print-architecture 2>/dev/null) || arch=$(uname -m | sed 's/^x86_64$/amd64/;s/^aarch64$/arm64/')
+    info "legacy check: aiployd-$arch against its per-file .sha256 (unsigned release)"
+    curl -fsSL --max-time 300 "$RELEASE_URL/aiployd-$arch" -o "$AIPLOY_VERIFY_DIR/aiployd-$arch" \
+      || die "could not download aiployd-$arch"
+    curl -fsSL --max-time 60 "$RELEASE_URL/aiployd-$arch.sha256" -o "$AIPLOY_VERIFY_DIR/aiployd-$arch.sha256" \
+      || die "checksum missing (aiployd-$arch.sha256) — refusing"
+    (cd "$AIPLOY_VERIFY_DIR" && sha256sum -c "aiployd-$arch.sha256") >/dev/null || die "checksum mismatch — refusing"
+    n=1
+    for asset in firewall.sh aiploy-firewall.service aiploy-firewall.timer; do
+      if curl -fsSL --max-time 60 "$RELEASE_URL/$asset" -o "$AIPLOY_VERIFY_DIR/$asset" 2>/dev/null; then
+        n=$((n + 1))
+      else
+        info "note: $asset is not in this release"
+      fi
+    done
+    if [ -n "$OFFHOST_TARGET" ]; then
+      for asset in aiploy-state-backup.sh aiploy-state-backup.service aiploy-state-backup.timer; do
+        if curl -fsSL --max-time 60 "$RELEASE_URL/$asset" -o "$AIPLOY_VERIFY_DIR/$asset" 2>/dev/null; then
+          n=$((n + 1))
+        else
+          info "note: $asset is not in this release"
+        fi
+      done
+    fi
+    info "legacy verify: fetched $n file(s); side assets were NOT verified (--allow-unsigned: same untrusted channel)"
+  fi
+}
+
+if [ "$VERIFY_ONLY" = 1 ]; then
+  if [ -n "$BINARY" ]; then die "--verify-only verifies release assets; --binary is a local file and stays unsigned (nothing to verify)"; fi
+  if [ "$UNINSTALL" = 1 ]; then die "--verify-only cannot be combined with --uninstall"; fi
+  [ -n "$RELEASE_URL" ] || die "--verify-only requires --release <url> (it installs nothing)"
+  command -v curl >/dev/null 2>&1 || die "--verify-only requires curl and installs nothing — install curl first"
+  command -v minisign >/dev/null 2>&1 || die "--verify-only requires minisign and installs nothing — install it first (apt-get install minisign)"
+  aiploy_verify_only
+  echo "OK: all release assets at $RELEASE_URL verified (--verify-only changed nothing)."
+  exit 0
+fi
+
 [ -n "$DOMAIN" ] || { echo "--domain ist Pflicht" >&2; exit 2; }
 if [ "$EXPOSURE" = public ] && [ "$TLS_MODE" != acme ] && [ "$ALLOW_PUBLIC_CA" != 1 ]; then
   echo "--exposure public verlangt --tls acme --acme-email <address> (or --allow-public-internal-ca)" >&2; exit 2
@@ -104,11 +277,8 @@ if [ "$TLS_MODE" = acme ] && [ -z "$ACME_EMAIL" ]; then
   echo "--tls acme verlangt --acme-email" >&2; exit 2
 fi
 
-log()  { printf '\n== %s\n' "$*"; }
-info() { printf '   %s\n' "$*"; }
-die()  { printf 'FEHLER: %s\n' "$*" >&2; exit 1; }
-
 [ "$(id -u)" -eq 0 ] || die "please run as root"
+
 # shellcheck disable=SC1091
 . /etc/os-release
 case "${ID:-}" in debian|ubuntu) ;; *) die "unsupported distribution: ${ID:-unknown}" ;; esac
@@ -147,7 +317,14 @@ info "disk: ${FREE_GB}G free, ports 80/443 check ok"
 if plan "apt: Grundpakete"; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y -qq ca-certificates curl gnupg jq python3 python3-yaml git iproute2 iptables ssh restic >/dev/null
+  apt-get install -y -qq ca-certificates curl gnupg jq minisign python3 python3-yaml git iproute2 iptables ssh restic >/dev/null
+fi
+
+# C2: with a release URL, verify manifest + signature once, before anything
+# is downloaded or installed. A dry-run downloads nothing, so it stays
+# verification-free (it installs nothing either).
+if [ "$DRY" = 0 ] && [ -n "$RELEASE_URL" ]; then
+  aiploy_verify_manifest
 fi
 
 # --- Docker (official repository, as proven in the spikes) ---
@@ -213,10 +390,16 @@ if plan "binary + config"; then
     install -m 0755 "$BINARY" /usr/local/bin/aiployd
   elif [ -n "$RELEASE_URL" ]; then
     ARCH=$(dpkg --print-architecture)
-    curl -fsSL "$RELEASE_URL/aiployd-$ARCH" -o "/tmp/aiployd-$ARCH"
-    # Checksum is mandatory: nothing is installed without it.
-    curl -fsSL "$RELEASE_URL/aiployd-$ARCH.sha256" -o "/tmp/aiployd-$ARCH.sha256" || die "checksum missing (aiployd-$ARCH.sha256) — installation aborted"
-    (cd /tmp && sha256sum -c "aiployd-$ARCH.sha256") || die "checksum mismatch — installation aborted"
+    if [ "$AIPLOY_SIGNED" = 1 ]; then
+      # Signed path: the manifest vouches for the asset (listed + checksum).
+      aiploy_fetch "aiployd-$ARCH" "/tmp/aiployd-$ARCH"
+    else
+      # Legacy path: per-file checksum from the same untrusted channel.
+      curl -fsSL "$RELEASE_URL/aiployd-$ARCH" -o "/tmp/aiployd-$ARCH"
+      # Checksum is mandatory: nothing is installed without it.
+      curl -fsSL "$RELEASE_URL/aiployd-$ARCH.sha256" -o "/tmp/aiployd-$ARCH.sha256" || die "checksum missing (aiployd-$ARCH.sha256) — installation aborted"
+      (cd /tmp && sha256sum -c "aiployd-$ARCH.sha256") || die "checksum mismatch — installation aborted"
+    fi
     install -m 0755 "/tmp/aiployd-$ARCH" /usr/local/bin/aiployd
     rm -f "/tmp/aiployd-$ARCH"
   else
@@ -363,6 +546,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo
 FW_SH=""; FW_SERVICE=""; FW_TIMER=""
 if [ -f "$SCRIPT_DIR/firewall.sh" ]; then
   FW_SH="$SCRIPT_DIR/firewall.sh"; FW_SERVICE="$SCRIPT_DIR/aiploy-firewall.service"; FW_TIMER="$SCRIPT_DIR/aiploy-firewall.timer"
+elif [ -n "$RELEASE_URL" ] && [ "$AIPLOY_SIGNED" = 1 ]; then
+  mkdir -p /tmp/aiploy-fw
+  aiploy_fetch firewall.sh /tmp/aiploy-fw/firewall.sh
+  aiploy_fetch aiploy-firewall.service /tmp/aiploy-fw/aiploy-firewall.service
+  aiploy_fetch aiploy-firewall.timer /tmp/aiploy-fw/aiploy-firewall.timer
+  FW_SH=/tmp/aiploy-fw/firewall.sh
+  FW_SERVICE=/tmp/aiploy-fw/aiploy-firewall.service
+  FW_TIMER=/tmp/aiploy-fw/aiploy-firewall.timer
 elif [ -n "$RELEASE_URL" ]; then
   mkdir -p /tmp/aiploy-fw
   curl -fsSL "$RELEASE_URL/firewall.sh" -o /tmp/aiploy-fw/firewall.sh \
@@ -393,6 +584,14 @@ if [ -n "$OFFHOST_TARGET" ]; then
   BK_SH=""; BK_SERVICE=""; BK_TIMER=""
   if [ -f "$SCRIPT_DIR/aiploy-state-backup.sh" ]; then
     BK_SH="$SCRIPT_DIR/aiploy-state-backup.sh"; BK_SERVICE="$SCRIPT_DIR/aiploy-state-backup.service"; BK_TIMER="$SCRIPT_DIR/aiploy-state-backup.timer"
+  elif [ -n "$RELEASE_URL" ] && [ "$AIPLOY_SIGNED" = 1 ]; then
+    mkdir -p /tmp/aiploy-backup
+    aiploy_fetch aiploy-state-backup.sh /tmp/aiploy-backup/aiploy-state-backup.sh
+    aiploy_fetch aiploy-state-backup.service /tmp/aiploy-backup/aiploy-state-backup.service
+    aiploy_fetch aiploy-state-backup.timer /tmp/aiploy-backup/aiploy-state-backup.timer
+    BK_SH=/tmp/aiploy-backup/aiploy-state-backup.sh
+    BK_SERVICE=/tmp/aiploy-backup/aiploy-state-backup.service
+    BK_TIMER=/tmp/aiploy-backup/aiploy-state-backup.timer
   elif [ -n "$RELEASE_URL" ]; then
     mkdir -p /tmp/aiploy-backup
     curl -fsSL "$RELEASE_URL/aiploy-state-backup.sh" -o /tmp/aiploy-backup/aiploy-state-backup.sh \
