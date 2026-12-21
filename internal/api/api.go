@@ -66,6 +66,14 @@ func readJSON(r *http.Request, v any) error {
 }
 
 func clientIP(r *http.Request) string {
+	// The identity of the caller comes from the X-Real-IP header that Caddy
+	// stamps (S-M-e: header_up overwrites a client-supplied header). Both
+	// listeners are loopback-only, so a remote client cannot set the header
+	// directly; a request without it comes from the host itself and uses
+	// RemoteAddr.
+	if v := strings.TrimSpace(r.Header.Get("X-Real-IP")); v != "" {
+		return v
+	}
 	host, _, _ := strings.Cut(r.RemoteAddr, ":")
 	return host
 }
@@ -129,9 +137,95 @@ func (s *Server) auth(next http.HandlerFunc, write bool) http.HandlerFunc {
 			writeErr(w, 429, "rate_limited", "Rate limit reached", "wait briefly", nil)
 			return
 		}
+		if !s.mtlsBindingOK(w, r, tok) {
+			return
+		}
 		r = r.WithContext(reqWithToken(r, tok))
 		next(w, r)
 	}
+}
+
+// mtlsBindingOK enforces the client certificate binding (phase C2) after the
+// bearer token is validated. Caddy stamps the decimal serial of the
+// presented certificate into X-Aiploy-Client-Serial (S-M-e); "<nil>" or an
+// empty value means that no certificate was presented.
+//
+//   - off: no check.
+//   - header absent: a direct/loopback request (operator recovery path,
+//     host-side e2e scripts) → allow.
+//   - "<nil>"/empty: through Caddy without a certificate → required: 401
+//     client_certificate_required; optional: allow, one audit row
+//     mtls.absent for non-GET requests.
+//   - a serial: looked up in client_certs; it must not be revoked or
+//     expired, its token_id must equal the presented token and — when
+//     X-Aiploy-Client-Fingerprint is present — the fingerprint must match.
+//     Otherwise 401 client_certificate_invalid.
+//
+// A stale Caddyfile that proxies without stamping is indistinguishable from
+// a direct loopback request here (no header = allow); the runbook check
+// after enabling mtls_mode: required is therefore a request without a
+// certificate from another machine, which Caddy's require_and_verify already
+// fails at the TLS layer.
+func (s *Server) mtlsBindingOK(w http.ResponseWriter, r *http.Request, tok store.Token) bool {
+	if !s.cfg.MTLSEnabled() {
+		return true
+	}
+	values, present := r.Header["X-Aiploy-Client-Serial"]
+	if !present {
+		return true
+	}
+	serialHdr := strings.TrimSpace(strings.Join(values, ","))
+	if serialHdr == "" || serialHdr == "<nil>" {
+		if s.cfg.MTLSMode == config.MTLSRequired {
+			writeErr(w, 401, "client_certificate_required",
+				"A client certificate is required",
+				"enroll with aiploy mtls enroll, then present the certificate", nil)
+			return false
+		}
+		if r.Method != http.MethodGet {
+			s.st.Audit(tok.ID, "mtls.absent", r.URL.Path, 200, clientIP(r))
+		}
+		return true
+	}
+	cert, ok := s.lookupClientCert(serialHdr)
+	if !ok {
+		writeErr(w, 401, "client_certificate_invalid",
+			"Client certificate is unknown, revoked or expired",
+			"renew the certificate (aiploy mtls renew) or enroll again with a new enrollment token", nil)
+		return false
+	}
+	if cert.TokenID != tok.ID {
+		writeErr(w, 401, "client_certificate_invalid",
+			"Client certificate is not bound to this token", "", nil)
+		return false
+	}
+	if fp := strings.TrimSpace(r.Header.Get("X-Aiploy-Client-Fingerprint")); fp != "" && !strings.EqualFold(fp, cert.Fingerprint) {
+		writeErr(w, 401, "client_certificate_invalid",
+			"Client certificate fingerprint does not match", "", nil)
+		return false
+	}
+	return true
+}
+
+// lookupClientCert resolves a stamped serial header to the stored row and
+// checks revoked/expired. The Caddy placeholder delivers the serial in
+// decimal; the store keeps lowercase hex without leading zeros.
+func (s *Server) lookupClientCert(serialHdr string) (store.ClientCert, bool) {
+	serial := canonicalSerial(serialHdr)
+	if serial == "" {
+		return store.ClientCert{}, false
+	}
+	cert, found := s.st.ClientCertBySerial(serial)
+	if !found {
+		return store.ClientCert{}, false
+	}
+	if cert.RevokedAt != "" {
+		return store.ClientCert{}, false
+	}
+	if cert.NotAfter != "" && cert.NotAfter < time.Now().UTC().Format(time.RFC3339) {
+		return store.ClientCert{}, false
+	}
+	return cert, true
 }
 
 // scopeOK checks a project token against the path parameter.
@@ -316,6 +410,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/tokens", s.auth(s.createToken, true))
 	mux.HandleFunc("GET /v1/tokens", s.auth(s.listTokens, false))
 	mux.HandleFunc("DELETE /v1/tokens/{id}", s.auth(s.deleteToken, true))
+	// mTLS as a second factor (phase C2). The enrollment itself lives on the
+	// separate listener (EnrollHandler), the rest on the main listener.
+	mux.HandleFunc("POST /v1/mtls/enroll-tokens", s.auth(s.createEnrollToken, true))
+	mux.HandleFunc("POST /v1/mtls/renew", s.auth(s.renewClientCert, true))
+	mux.HandleFunc("GET /v1/mtls/certs", s.auth(s.listClientCerts, false))
+	mux.HandleFunc("DELETE /v1/mtls/certs/{serial}", s.auth(s.revokeClientCert, true))
 	mux.HandleFunc("GET /v1/overview", s.auth(s.overview, false))
 	mux.HandleFunc("GET /v1/audit", s.auth(s.auditList, false))
 	mux.HandleFunc("GET /v1/projects/{p}/environments/{env}/backups", s.auth(s.listBackups, false))
@@ -347,7 +447,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	if checks["docker"] != "ok" {
 		status = 503
 	}
-	writeJSON(w, status, map[string]any{"ok": status == 200, "checks": checks, "ca": s.caHealth()})
+	writeJSON(w, status, map[string]any{"ok": status == 200, "checks": checks, "ca": s.caHealth(), "mtls": s.mtlsHealth()})
 }
 
 // caHealth reports the CA mode and, in offline mode, the remaining lifetime
@@ -366,6 +466,19 @@ func (s *Server) caHealth() map[string]any {
 	}
 	out["intermediate_not_after"] = cert.NotAfter.UTC().Format(time.RFC3339)
 	out["intermediate_days_left"] = pki.DaysLeft(cert)
+	return out
+}
+
+// mtlsHealth reports the mode and the fingerprint of the client CA (no key
+// material). When the CA file is not readable the error is reported instead.
+func (s *Server) mtlsHealth() map[string]any {
+	out := map[string]any{"mode": s.cfg.MTLSMode}
+	cert, err := pki.ParseCertificateFile(filepath.Join(s.cfg.PKIDir, pki.ClientCACertFile))
+	if err != nil {
+		out["error"] = "client CA unreadable"
+		return out
+	}
+	out["client_ca_fingerprint"] = pki.FingerprintCert(cert)
 	return out
 }
 
@@ -1095,7 +1208,9 @@ func (s *Server) listSecrets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) createToken(w http.ResponseWriter, r *http.Request) {
-	if !requireOperator(w, r) {
+	actor, _ := tokenFrom(r)
+	if actor.Role != "operator" {
+		writeErr(w, 403, "forbidden", "Only the operator may create tokens", "", nil)
 		return
 	}
 	var body struct {
@@ -1115,6 +1230,7 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal", err.Error(), "", nil)
 		return
 	}
+	s.audit(r, actor, "token.create", tok.ID, 201)
 	writeJSON(w, 201, map[string]any{"token": full, "id": tok.ID, "name": tok.Name, "role": tok.Role, "scope_project": tok.ScopeProject})
 }
 
@@ -1131,14 +1247,22 @@ func (s *Server) listTokens(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteToken(w http.ResponseWriter, r *http.Request) {
-	if !requireOperator(w, r) {
+	actor, _ := tokenFrom(r)
+	if actor.Role != "operator" {
+		writeErr(w, 403, "forbidden", "Only the operator may revoke tokens", "", nil)
 		return
 	}
 	id := r.PathValue("id")
+	if _, ok := s.st.TokenByID(id); !ok {
+		writeErr(w, 404, "not_found", "Token not found", "", nil)
+		return
+	}
 	if err := s.st.RevokeToken(id); err != nil {
+		s.audit(r, actor, "token.revoke", id, 500)
 		writeErr(w, 500, "internal", err.Error(), "", nil)
 		return
 	}
+	s.audit(r, actor, "token.revoke", id, 200)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 

@@ -2,10 +2,12 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Config ist die Konfiguration von aiployd (siehe docs/spec/01 und 05).
@@ -26,13 +28,28 @@ type Config struct {
 	CAPublicDir string `yaml:"ca_public_dir"`
 	// EnrollListen is the loopback listener of the mTLS enrollment API
 	// (phase C2). It is a separate listener behind enroll.<domain>.
-	EnrollListen   string `yaml:"enroll_listen"`
-	DNSAddr        string `yaml:"dns_addr"`
-	Exposure       string `yaml:"exposure"`
-	TLSMode        string `yaml:"tls_mode"`
-	ACMEEmail      string `yaml:"acme_email"`
-	BackupRepo     string `yaml:"backup_repo"`
-	BackupPassFile string `yaml:"backup_passphrase_file"`
+	EnrollListen string `yaml:"enroll_listen"`
+	// PKIDir holds the client CA of the mTLS second factor
+	// (client-ca.crt/client-ca.key). In offline mode ca_dir may be the same
+	// directory.
+	PKIDir string `yaml:"pki_dir"`
+	// MTLSMode: "off" (default), "optional" (verify_if_given, migration
+	// mode) or "required" (require_and_verify). An unknown value is a
+	// start-up error.
+	MTLSMode string `yaml:"mtls_mode"`
+	// MTLSCertTTLHours is the validity of an issued client certificate
+	// (1-8760, default 168).
+	MTLSCertTTLHours int `yaml:"mtls_cert_ttl_hours"`
+	// MTLSEnrollCIDRs is a comma-separated list of CIDRs that may reach the
+	// enrollment host. Empty means any source. It is mandatory when
+	// mtls_mode is required and exposure is public.
+	MTLSEnrollCIDRs string `yaml:"mtls_enroll_cidrs"`
+	DNSAddr         string `yaml:"dns_addr"`
+	Exposure        string `yaml:"exposure"`
+	TLSMode         string `yaml:"tls_mode"`
+	ACMEEmail       string `yaml:"acme_email"`
+	BackupRepo      string `yaml:"backup_repo"`
+	BackupPassFile  string `yaml:"backup_passphrase_file"`
 	// BackupResticEnvFile points to a root-only KEY=VALUE file whose entries
 	// are passed to every restic call (e.g. AWS_ACCESS_KEY_ID,
 	// AWS_SECRET_ACCESS_KEY, AWS_DEFAULT_REGION).
@@ -64,20 +81,37 @@ const (
 // must never be configured as the ca_dir of the offline mode.
 const managedCADir = "/var/lib/caddy/.local/share/caddy/pki/authorities/local"
 
+// mTLS modes (mtls_mode). Anything else is rejected by Validate.
+const (
+	MTLSOff      = "off"
+	MTLSOptional = "optional"
+	MTLSRequired = "required"
+)
+
+// Bounds of mtls_cert_ttl_hours (outside is a start-up error, not a silent
+// fallback).
+const (
+	MinCertTTLHours = 1
+	MaxCertTTLHours = 8760
+)
+
 func Defaults() Config {
 	return Config{
-		Listen:          "127.0.0.1:8080",
-		StateDir:        "/var/lib/aiploy",
-		CaddyAdminSock:  "/run/caddy/admin.sock",
-		CaddyConfigPath: "/var/lib/aiploy/caddy/Caddyfile",
-		CADir:           managedCADir,
-		CAMode:          CAModeManaged,
-		CAPublicDir:     "/var/lib/aiploy/ca-public",
-		EnrollListen:    "127.0.0.1:8081",
-		Exposure:        "lan",
-		TLSMode:         "internal",
-		BackupRepo:      "/var/lib/aiploy/backups/restic",
-		BackupPassFile:  "/etc/aiploy/restic-passphrase",
+		Listen:           "127.0.0.1:8080",
+		StateDir:         "/var/lib/aiploy",
+		CaddyAdminSock:   "/run/caddy/admin.sock",
+		CaddyConfigPath:  "/var/lib/aiploy/caddy/Caddyfile",
+		CADir:            managedCADir,
+		CAMode:           CAModeManaged,
+		CAPublicDir:      "/var/lib/aiploy/ca-public",
+		EnrollListen:     "127.0.0.1:8081",
+		PKIDir:           "/var/lib/aiploy/pki",
+		MTLSMode:         MTLSOff,
+		MTLSCertTTLHours: 168,
+		Exposure:         "lan",
+		TLSMode:          "internal",
+		BackupRepo:       "/var/lib/aiploy/backups/restic",
+		BackupPassFile:   "/etc/aiploy/restic-passphrase",
 
 		MonitorIntervalSec:   30,
 		MonitorFailThreshold: 3,
@@ -148,6 +182,14 @@ func Load(path string) (Config, error) {
 				cfg.CAPublicDir = v
 			case "enroll_listen":
 				cfg.EnrollListen = v
+			case "pki_dir":
+				cfg.PKIDir = v
+			case "mtls_mode":
+				cfg.MTLSMode = v
+			case "mtls_cert_ttl_hours":
+				cfg.MTLSCertTTLHours = parseIntOrZero(v)
+			case "mtls_enroll_cidrs":
+				cfg.MTLSEnrollCIDRs = v
 			case "dns_addr":
 				cfg.DNSAddr = v
 			case "exposure":
@@ -197,6 +239,18 @@ func Load(path string) (Config, error) {
 	if v := os.Getenv("AIPLOY_ENROLL_LISTEN"); v != "" {
 		cfg.EnrollListen = v
 	}
+	if v := os.Getenv("AIPLOY_PKI_DIR"); v != "" {
+		cfg.PKIDir = v
+	}
+	if v := os.Getenv("AIPLOY_MTLS_MODE"); v != "" {
+		cfg.MTLSMode = v
+	}
+	if v := os.Getenv("AIPLOY_MTLS_CERT_TTL_HOURS"); v != "" {
+		cfg.MTLSCertTTLHours = parseIntOrZero(v)
+	}
+	if v := os.Getenv("AIPLOY_MTLS_ENROLL_CIDRS"); v != "" {
+		cfg.MTLSEnrollCIDRs = v
+	}
 	// The monitoring settings: the environment wins over the file, an
 	// invalid value falls back to the default.
 	if v := os.Getenv("AIPLOY_MONITOR_INTERVAL_SEC"); v != "" {
@@ -235,7 +289,7 @@ func Load(path string) (Config, error) {
 func (c Config) Validate() error {
 	switch c.CAMode {
 	case CAModeManaged:
-		return nil
+		// nothing to check
 	case CAModeOffline:
 		if c.CADir == "" {
 			return fmt.Errorf("ca_mode offline requires ca_dir")
@@ -255,6 +309,49 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("ca_mode must be %s or %s, got %q (config or AIPLOY_CA_MODE)", CAModeManaged, CAModeOffline, c.CAMode)
 	}
+	// The mTLS settings fail closed: an unknown mode, an out-of-range TTL or
+	// an unparsable CIDR is a start-up error, never a silent default.
+	switch c.MTLSMode {
+	case MTLSOff, MTLSOptional, MTLSRequired:
+	default:
+		return fmt.Errorf("mtls_mode must be %s, %s or %s, got %q (config or AIPLOY_MTLS_MODE)", MTLSOff, MTLSOptional, MTLSRequired, c.MTLSMode)
+	}
+	if c.MTLSCertTTLHours < MinCertTTLHours || c.MTLSCertTTLHours > MaxCertTTLHours {
+		return fmt.Errorf("mtls_cert_ttl_hours must be between %d and %d, got %d", MinCertTTLHours, MaxCertTTLHours, c.MTLSCertTTLHours)
+	}
+	cidrs := c.EnrollCIDRs()
+	for _, cidr := range cidrs {
+		if _, _, err := net.ParseCIDR(cidr); err != nil {
+			return fmt.Errorf("mtls_enroll_cidrs: %q is not a valid CIDR (%w)", cidr, err)
+		}
+	}
+	if c.MTLSMode == MTLSRequired && c.Exposure == "public" && len(cidrs) == 0 {
+		return fmt.Errorf("mtls_enroll_cidrs is mandatory when mtls_mode is %s and exposure is public (otherwise the enrollment host is reachable from anywhere)", MTLSRequired)
+	}
+	return nil
+}
+
+// EnrollCIDRs splits the comma-separated list of enrollment CIDRs. Empty
+// entries are dropped; an empty list means "any source".
+func (c Config) EnrollCIDRs() []string {
+	var out []string
+	for _, part := range strings.Split(c.MTLSEnrollCIDRs, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+// MTLSEnabled reports whether the mTLS second factor is switched on (an
+// unset mode behaves like off; real loads are validated).
+func (c Config) MTLSEnabled() bool {
+	return c.MTLSMode == MTLSOptional || c.MTLSMode == MTLSRequired
+}
+
+// CertTTL is the validity of issued client certificates.
+func (c Config) CertTTL() time.Duration {
+	return time.Duration(c.MTLSCertTTLHours) * time.Hour
 }
 
 // CAPublicRootPath is the published root certificate that the ca.<domain>

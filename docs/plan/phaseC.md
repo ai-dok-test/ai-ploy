@@ -104,9 +104,11 @@ credential, a certificate bound to exactly one token, and renewal that needs bot
   60 minutes, single use, stored hashed, shown once). `POST /v1/mtls/enroll
   {enroll_token, csr, label}` needs no API token — the enrollment record carries the token
   id — and returns the certificate, the client CA certificate, the serial and the expiry.
-- **Renewal**: `POST /v1/mtls/renew` on `api.<domain>` with the current certificate **and**
-  the API token; the old serial is revoked. An expired certificate needs a new enrollment
-  token from the operator.
+- **Renewal**: `POST /v1/mtls/renew {csr, label?}` on `api.<domain>` with the current
+  certificate **and** the API token; the client generates a fresh key per renewal. The old
+  serial stays valid (a long-running MCP process and a CLI call may hold different
+  certificates); the cap evicts the oldest active certificate. An expired certificate needs
+  a new enrollment token from the operator.
 - **Binding**: `auth()` converts the stamped decimal serial to hex, looks it up in
   `client_certs` and requires: not revoked, not expired, `token_id` equal to the presented
   token. Otherwise `401 client_certificate_invalid`. In `optional` mode a request without a

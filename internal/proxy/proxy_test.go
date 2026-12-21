@@ -324,3 +324,108 @@ func TestReloadViaUnixSocket(t *testing.T) {
 		t.Fatalf("a successful load did not persist the file: %q", data)
 	}
 }
+
+// mtlsTestCfg builds a config with a fixed PKI dir for the mTLS render tests.
+func mtlsTestCfg(mode string, cidrs string) config.Config {
+	cfg := config.Defaults()
+	cfg.Domain = "example.com"
+	cfg.PKIDir = "/var/lib/aiploy/pki"
+	cfg.MTLSMode = mode
+	cfg.MTLSEnrollCIDRs = cidrs
+	return cfg
+}
+
+// TestRenderMTLSOff: no client_auth, no enroll vhost — but the identity
+// headers are stamped in all modes.
+func TestRenderMTLSOff(t *testing.T) {
+	cfg := mtlsTestCfg(config.MTLSOff, "")
+	out := Render(cfg, []Route{
+		{Host: "api.example.com", Upstream: "127.0.0.1:8080", APIRoute: true},
+		{Host: "shop.dev.example.com", Upstream: "127.0.0.1:32768"},
+	})
+	t.Log("\n" + out)
+	if strings.Contains(out, "client_auth") || strings.Contains(out, "trust_pool") {
+		t.Fatalf("off mode rendered client_auth\n%s", out)
+	}
+	if strings.Contains(out, "enroll.example.com") {
+		t.Fatalf("off mode rendered the enroll vhost\n%s", out)
+	}
+	// The stamps are present in all modes (S-M-e: header_up overwrites
+	// client-supplied headers).
+	for _, want := range []string{
+		"\t\theader_up X-Aiploy-Client-Serial {http.request.tls.client.serial}\n",
+		"\t\theader_up X-Aiploy-Client-Fingerprint {http.request.tls.client.fingerprint}\n",
+		"\t\theader_up X-Real-IP {remote_host}\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("the identity header stamp %q is missing\n%s", want, out)
+		}
+	}
+	// The stamps belong to the API route only: the environment route stays a
+	// plain reverse_proxy.
+	if strings.Count(out, "header_up X-Aiploy-Client-Serial") != 1 {
+		t.Fatalf("the API stamps are not limited to the API route\n%s", out)
+	}
+	if !strings.Contains(out, "reverse_proxy 127.0.0.1:32768\n") {
+		t.Fatalf("the environment route is not a plain reverse_proxy\n%s", out)
+	}
+}
+
+// TestRenderMTLSRequired: client_auth with require_and_verify, the client CA
+// as trust pool, and the enroll vhost with the CIDR matcher.
+func TestRenderMTLSRequired(t *testing.T) {
+	cfg := mtlsTestCfg(config.MTLSRequired, "10.0.0.0/8, 192.168.1.0/24")
+	out := Render(cfg, []Route{
+		{Host: "api.example.com", Upstream: "127.0.0.1:8080", APIRoute: true},
+	})
+	t.Log("\n" + out)
+	for _, want := range []string{
+		"\t\tclient_auth {\n\t\t\tmode require_and_verify\n\t\t\ttrust_pool file /var/lib/aiploy/pki/client-ca.crt\n\t\t}\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("required render fehlt %q\n%s", want, out)
+		}
+	}
+	// The enroll vhost with the CIDR matcher and the loopback upstream.
+	for _, want := range []string{
+		"https://enroll.example.com:443 {\n",
+		"\t@blocked not remote_ip 10.0.0.0/8 192.168.1.0/24\n",
+		"\trespond @blocked \"forbidden\" 403\n",
+		"\treverse_proxy 127.0.0.1:8081 {\n\t\theader_up X-Real-IP {remote_host}\n\t}\n",
+		"http://enroll.example.com:80 {\n\tredir https://{host}{uri} 308\n}\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("the enroll vhost fehlt %q\n%s", want, out)
+		}
+	}
+	// The environment host is untouched (only the API route carries mTLS).
+	cfgNoEnv := mtlsTestCfg(config.MTLSRequired, "")
+	outNoEnv := Render(cfgNoEnv, []Route{{Host: "shop.dev.example.com", Upstream: "127.0.0.1:32768"}})
+	if strings.Contains(outNoEnv, "client_auth") {
+		t.Fatalf("a non-API route carries client_auth\n%s", outNoEnv)
+	}
+}
+
+// TestRenderMTLSOptional: verify_if_given is the migration mode.
+func TestRenderMTLSOptional(t *testing.T) {
+	cfg := mtlsTestCfg(config.MTLSOptional, "10.1.2.3/32")
+	out := Render(cfg, []Route{{Host: "api.example.com", Upstream: "127.0.0.1:8080", APIRoute: true}})
+	if !strings.Contains(out, "\t\t\tmode verify_if_given\n") {
+		t.Fatalf("optional renders not verify_if_given\n%s", out)
+	}
+	if !strings.Contains(out, "\t@blocked not remote_ip 10.1.2.3/32\n") {
+		t.Fatalf("the single CIDR is missing in the matcher\n%s", out)
+	}
+}
+
+// Without mtls_enroll_cidrs the enroll vhost has no matcher (any source).
+func TestRenderMTLSEnrollWithoutCIDRs(t *testing.T) {
+	cfg := mtlsTestCfg(config.MTLSOptional, "")
+	out := Render(cfg, []Route{{Host: "api.example.com", Upstream: "127.0.0.1:8080", APIRoute: true}})
+	if strings.Contains(out, "@blocked") {
+		t.Fatalf("an empty CIDR list rendered a matcher\n%s", out)
+	}
+	if !strings.Contains(out, "https://enroll.example.com:443") {
+		t.Fatalf("the enroll vhost is missing\n%s", out)
+	}
+}

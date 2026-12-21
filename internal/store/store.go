@@ -261,7 +261,16 @@ func (s *Store) TokenByFull(full string) (Token, bool) {
 }
 
 func (s *Store) RevokeToken(id string) error {
-	_, err := s.db.Exec(`UPDATE tokens SET revoked_at=? WHERE id=?`, now(), id)
+	if _, err := s.db.Exec(`UPDATE tokens SET revoked_at=? WHERE id=?`, now(), id); err != nil {
+		return err
+	}
+	// Cascade (phase C2): the certificates of a revoked token lose their
+	// binding target, and its unused enrollment tokens must not survive a
+	// revocation (a stolen enrollment token must not outlive its token).
+	if _, err := s.db.Exec(`UPDATE client_certs SET revoked_at=? WHERE token_id=? AND revoked_at=''`, now(), id); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(`DELETE FROM mtls_enroll_tokens WHERE token_id=? AND used_at=''`, id)
 	return err
 }
 

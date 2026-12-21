@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // clearMonitorEnv removes the monitoring environment variables, so that the
@@ -397,5 +398,143 @@ func TestConfigOfflineRequiresReadableFiles(t *testing.T) {
 	}
 	if cfg.CAMode != CAModeOffline {
 		t.Errorf("ca_mode = %q, want offline", cfg.CAMode)
+	}
+}
+
+// The mTLS settings have defaults: off, a TTL of 168 hours and the pki
+// directory next to the state directory.
+func TestConfigMTLSDefaults(t *testing.T) {
+	clearMonitorEnv(t)
+	clearCAEnv(t)
+	cfg := Defaults()
+	if cfg.MTLSMode != MTLSOff {
+		t.Errorf("mtls_mode = %q, want off", cfg.MTLSMode)
+	}
+	if cfg.MTLSCertTTLHours != 168 {
+		t.Errorf("mtls_cert_ttl_hours = %d, want 168", cfg.MTLSCertTTLHours)
+	}
+	if cfg.PKIDir != "/var/lib/aiploy/pki" {
+		t.Errorf("pki_dir = %q", cfg.PKIDir)
+	}
+	if cfg.EnrollListen != "127.0.0.1:8081" {
+		t.Errorf("enroll_listen = %q", cfg.EnrollListen)
+	}
+	if cfg.MTLSEnabled() {
+		t.Error("mtls must be disabled by default")
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("defaults must validate: %v", err)
+	}
+}
+
+// The mTLS settings are read from the file and the environment wins.
+func TestConfigMTLSFromFileAndEnv(t *testing.T) {
+	clearMonitorEnv(t)
+	clearCAEnv(t)
+	path := writeConfig(t, `domain: test.local
+mtls_mode: optional
+mtls_cert_ttl_hours: 72
+mtls_enroll_cidrs: 10.0.0.0/8, 192.168.1.0/24
+pki_dir: /tmp/aiploy-pki-test
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.MTLSMode != MTLSOptional || !cfg.MTLSEnabled() {
+		t.Errorf("mtls_mode = %q", cfg.MTLSMode)
+	}
+	if cfg.MTLSCertTTLHours != 72 || cfg.CertTTL() != 72*time.Hour {
+		t.Errorf("mtls_cert_ttl_hours = %d", cfg.MTLSCertTTLHours)
+	}
+	if cfg.PKIDir != "/tmp/aiploy-pki-test" {
+		t.Errorf("pki_dir = %q", cfg.PKIDir)
+	}
+	got := cfg.EnrollCIDRs()
+	if len(got) != 2 || got[0] != "10.0.0.0/8" || got[1] != "192.168.1.0/24" {
+		t.Errorf("enroll cidrs = %v", got)
+	}
+	// The environment wins over the file.
+	t.Setenv("AIPLOY_MTLS_MODE", "required")
+	t.Setenv("AIPLOY_MTLS_CERT_TTL_HOURS", "48")
+	t.Setenv("AIPLOY_MTLS_ENROLL_CIDRS", "172.16.0.0/12")
+	t.Setenv("AIPLOY_PKI_DIR", "/tmp/aiploy-pki-env")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("load config with env: %v", err)
+	}
+	if cfg.MTLSMode != MTLSRequired || cfg.MTLSCertTTLHours != 48 || cfg.PKIDir != "/tmp/aiploy-pki-env" {
+		t.Fatalf("env overrides lost: %+v", cfg)
+	}
+	if len(cfg.EnrollCIDRs()) != 1 || cfg.EnrollCIDRs()[0] != "172.16.0.0/12" {
+		t.Errorf("env enroll cidrs = %v", cfg.EnrollCIDRs())
+	}
+}
+
+// An unknown mtls_mode is a start-up error.
+func TestConfigMTLSInvalidModeIsError(t *testing.T) {
+	clearMonitorEnv(t)
+	clearCAEnv(t)
+	path := writeConfig(t, "domain: test.local\nmtls_mode: strict\n")
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected an error for an unknown mtls_mode")
+	} else if !strings.Contains(err.Error(), "mtls_mode") {
+		t.Fatalf("error does not name mtls_mode: %v", err)
+	}
+	t.Setenv("AIPLOY_MTLS_MODE", "Required")
+	if _, err := Load(writeConfig(t, "domain: test.local\n")); err == nil {
+		t.Fatal("expected an error for a case-mismatched AIPLOY_MTLS_MODE")
+	}
+}
+
+// The certificate TTL is validated (out of range is a start-up error).
+func TestConfigMTLSTTLRange(t *testing.T) {
+	clearMonitorEnv(t)
+	clearCAEnv(t)
+	if _, err := Load(writeConfig(t, "domain: test.local\nmtls_cert_ttl_hours: 0\n")); err == nil {
+		t.Fatal("expected an error for a TTL of 0")
+	}
+	if _, err := Load(writeConfig(t, "domain: test.local\nmtls_cert_ttl_hours: 8761\n")); err == nil {
+		t.Fatal("expected an error for a TTL above 8760")
+	}
+	if _, err := Load(writeConfig(t, "domain: test.local\nmtls_cert_ttl_hours: 8760\n")); err != nil {
+		t.Fatalf("8760 must be valid: %v", err)
+	}
+	if _, err := Load(writeConfig(t, "domain: test.local\nmtls_cert_ttl_hours: 1\n")); err != nil {
+		t.Fatalf("1 must be valid: %v", err)
+	}
+}
+
+// Unparsable CIDRs are a start-up error.
+func TestConfigMTLSInvalidCIDRs(t *testing.T) {
+	clearMonitorEnv(t)
+	clearCAEnv(t)
+	path := writeConfig(t, "domain: test.local\nmtls_enroll_cidrs: 10.0.0.0/8,not-a-cidr\n")
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected an error for an invalid CIDR")
+	} else if !strings.Contains(err.Error(), "not-a-cidr") {
+		t.Fatalf("error does not name the bad CIDR: %v", err)
+	}
+}
+
+// mtls_enroll_cidrs is mandatory when required meets public exposure.
+func TestConfigMTLSCIDRsMandatoryForPublicRequired(t *testing.T) {
+	clearMonitorEnv(t)
+	clearCAEnv(t)
+	path := writeConfig(t, "domain: test.local\nexposure: public\nmtls_mode: required\n")
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected an error for required+public without enroll CIDRs")
+	} else if !strings.Contains(err.Error(), "mtls_enroll_cidrs") {
+		t.Fatalf("error does not name mtls_enroll_cidrs: %v", err)
+	}
+	// With CIDRs the configuration is valid.
+	path = writeConfig(t, "domain: test.local\nexposure: public\nmtls_mode: required\nmtls_enroll_cidrs: 10.0.0.0/8\n")
+	if _, err := Load(path); err != nil {
+		t.Fatalf("required+public with CIDRs must validate: %v", err)
+	}
+	// required with lan exposure needs no CIDRs.
+	path = writeConfig(t, "domain: test.local\nexposure: lan\nmtls_mode: required\n")
+	if _, err := Load(path); err != nil {
+		t.Fatalf("required+lan must validate without CIDRs: %v", err)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -18,23 +19,62 @@ type ClientConfig struct {
 	API    string `json:"api"`
 	Token  string `json:"token"`
 	CAFile string `json:"ca_file,omitempty"`
+	// ClientCert/ClientKey are the mTLS client certificate and key (phase
+	// C2). They are always configured together.
+	ClientCert string `json:"client_cert,omitempty"`
+	ClientKey  string `json:"client_key,omitempty"`
+	// EnrollURL is the enrollment endpoint (https://enroll.<domain>).
+	EnrollURL string `json:"enroll_url,omitempty"`
 }
 
 type Client struct {
 	cfg  ClientConfig
+	mu   sync.Mutex
 	http *http.Client
+	// Renewal bookkeeping: the check runs before every request, the renewal
+	// itself at most once per minute and serialized (the long-running MCP
+	// process calls do() concurrently).
+	renewMu       sync.Mutex
+	lastRenewTime time.Time
+	// renewErr caches a failed renewal for the requests of the same minute
+	// (the check is throttled; the error must not vanish between them).
+	renewErr error
 }
 
+// configPath returns the path of the client configuration file (environment
+// first, then the default in the home directory).
+func configPath() string {
+	if p := os.Getenv("AIPLOY_CONFIG"); p != "" {
+		return p
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config", "aiploy", "config.json")
+}
+
+// loadConfig reads the environment and the configuration file. It fails when
+// no API is configured.
 func loadConfig() (ClientConfig, error) {
+	cfg, err := loadConfigLenient()
+	if err != nil {
+		return cfg, err
+	}
+	if cfg.API == "" {
+		return cfg, fmt.Errorf("no API configured (AIPLOY_API or ~/.config/aiploy/config.json)")
+	}
+	return cfg, nil
+}
+
+// loadConfigLenient reads the configuration without requiring an API: the
+// enrollment works before any platform access is configured.
+func loadConfigLenient() (ClientConfig, error) {
 	var cfg ClientConfig
 	cfg.API = os.Getenv("AIPLOY_API")
 	cfg.Token = os.Getenv("AIPLOY_TOKEN")
 	cfg.CAFile = os.Getenv("AIPLOY_CA")
-	path := os.Getenv("AIPLOY_CONFIG")
-	if path == "" {
-		home, _ := os.UserHomeDir()
-		path = filepath.Join(home, ".config", "aiploy", "config.json")
-	}
+	cfg.ClientCert = os.Getenv("AIPLOY_CLIENT_CERT")
+	cfg.ClientKey = os.Getenv("AIPLOY_CLIENT_KEY")
+	cfg.EnrollURL = os.Getenv("AIPLOY_ENROLL_URL")
+	path := configPath()
 	if data, err := os.ReadFile(path); err == nil {
 		var fileCfg ClientConfig
 		if err := json.Unmarshal(data, &fileCfg); err == nil {
@@ -47,27 +87,77 @@ func loadConfig() (ClientConfig, error) {
 			if cfg.CAFile == "" {
 				cfg.CAFile = fileCfg.CAFile
 			}
+			if cfg.ClientCert == "" {
+				cfg.ClientCert = fileCfg.ClientCert
+			}
+			if cfg.ClientKey == "" {
+				cfg.ClientKey = fileCfg.ClientKey
+			}
+			if cfg.EnrollURL == "" {
+				cfg.EnrollURL = fileCfg.EnrollURL
+			}
 		}
-	}
-	if cfg.API == "" {
-		return cfg, fmt.Errorf("no API configured (AIPLOY_API or ~/.config/aiploy/config.json)")
 	}
 	return cfg, nil
 }
 
-func newClient(cfg ClientConfig) (*Client, error) {
+// transportWithRoots builds a transport with the configured CA file (or the
+// system roots when none is set).
+func transportWithRoots(caFile string) (*http.Transport, error) {
 	tr := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
-	if cfg.CAFile != "" {
-		pem, err := os.ReadFile(cfg.CAFile)
+	if caFile != "" {
+		pem, err := os.ReadFile(caFile)
 		if err != nil {
 			return nil, err
 		}
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("Invalid CA file: %s", cfg.CAFile)
+			return nil, fmt.Errorf("Invalid CA file: %s", caFile)
 		}
 		tr.TLSClientConfig.RootCAs = pool
 	}
+	return tr, nil
+}
+
+// loadClientPair loads the client key pair into a transport. A configured
+// pair that cannot be loaded is an explicit error — never a silent fallback
+// to token-only.
+func loadClientPair(tr *http.Transport, certFile, keyFile string) error {
+	certPEM, err := os.ReadFile(certFile)
+	if err != nil {
+		return fmt.Errorf("client certificate %s is not readable — run 'aiploy mtls enroll' first", certFile)
+	}
+	keyPEM, err := os.ReadFile(keyFile)
+	if err != nil {
+		return fmt.Errorf("client key %s is not readable — run 'aiploy mtls enroll' first", keyFile)
+	}
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return fmt.Errorf("client certificate/key pair is invalid: %w", err)
+	}
+	tr.TLSClientConfig.Certificates = []tls.Certificate{pair}
+	return nil
+}
+
+func newClient(cfg ClientConfig) (*Client, error) {
+	if (cfg.ClientCert == "") != (cfg.ClientKey == "") {
+		return nil, fmt.Errorf("client_cert and client_key must be configured together")
+	}
+	tr, err := transportWithRoots(cfg.CAFile)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.ClientCert != "" {
+		if err := loadClientPair(tr, cfg.ClientCert, cfg.ClientKey); err != nil {
+			return nil, err
+		}
+	}
+	return newClientWithTransport(cfg, tr)
+}
+
+// newClientWithTransport wraps an already-built transport (renewal rebuilds
+// the transport with the fresh key pair).
+func newClientWithTransport(cfg ClientConfig, tr *http.Transport) (*Client, error) {
 	return &Client{cfg: cfg, http: &http.Client{Transport: tr, Timeout: 120 * time.Second}}, nil
 }
 
@@ -76,7 +166,17 @@ type apiResp struct {
 	Body   []byte
 }
 
+// do performs a request after the opportunistic certificate renewal.
 func (c *Client) do(method, path string, body any) (apiResp, error) {
+	if err := c.maybeRenew(); err != nil {
+		return apiResp{}, err
+	}
+	return c.doRaw(method, path, body)
+}
+
+// doRaw performs a request without the renewal check (the renewal itself
+// must not recurse into it).
+func (c *Client) doRaw(method, path string, body any) (apiResp, error) {
 	var reader io.Reader
 	if body != nil {
 		data, _ := json.Marshal(body)
@@ -92,7 +192,10 @@ func (c *Client) do(method, path string, body any) (apiResp, error) {
 	if c.cfg.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
 	}
-	resp, err := c.http.Do(req)
+	c.mu.Lock()
+	hc := c.http
+	c.mu.Unlock()
+	resp, err := hc.Do(req)
 	if err != nil {
 		return apiResp{}, err
 	}
@@ -126,11 +229,14 @@ func printJSON(v any) {
 }
 
 func main() {
-	// `ca` is the offline CA tooling: it works on local files and needs no
-	// API configuration, so it is dispatched before any HTTP client is
-	// built. It exits with 1 on a failed verification, 2 on usage errors.
+	// `ca` (offline root CA tooling) and `mtls` (client certificate
+	// enrollment) work on local files and are dispatched before any HTTP
+	// client is built. They exit with 1 on failure, 2 on usage errors.
 	if len(os.Args) > 1 && os.Args[1] == "ca" {
 		os.Exit(runCA(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "mtls" {
+		os.Exit(runMTLS(os.Args[2:]))
 	}
 	if len(os.Args) > 1 && os.Args[1] == "mcp" {
 		runMCP()
@@ -178,6 +284,10 @@ func usage() {
   aiploy ca issue-intermediate --root-cert F --root-key F --out DIR [--cn ...] [--days 1825] [--force]
   aiploy ca verify --root-cert F --intermediate-cert F --intermediate-key F
   aiploy ca fingerprint --cert F
+  aiploy mtls enroll --enroll-token-file F [--label L] [--enroll-url URL]
+  aiploy mtls enroll-token --token-id tok_x [--label L] [--ttl-minutes N]
+  aiploy mtls list
+  aiploy mtls revoke <serial>
   aiploy mcp            MCP server (stdio) for OpenCode`)
 }
 

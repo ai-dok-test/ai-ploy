@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -67,6 +68,12 @@ func main() {
 		verifyOfflineCA(cfg)
 	}
 
+	// Client CA for mTLS: created before the first proxy reload, atomically
+	// and idempotently (concurrent starts serialize on a flock).
+	if err := pki.EnsureClientCA(cfg.PKIDir); err != nil {
+		log.Fatalf("client CA: %v", err)
+	}
+
 	st, err := store.Open(cfg.DBPath(), cfg.MasterKeyPath())
 	if err != nil {
 		log.Fatalf("store: %v", err)
@@ -106,6 +113,29 @@ func main() {
 	mgr.StartLoops()
 	srv := api.NewServer(cfg, st, mgr)
 
+	// Expired client certificates and used/expired enrollment tokens are
+	// pruned daily (phase C2) — also once at startup.
+	prune := func() {
+		if n, err := st.PruneClientCerts(); err != nil {
+			log.Printf("warn: pruning expired client certificates failed: %v", err)
+		} else if n > 0 {
+			log.Printf("pruned %d expired client certificate(s)", n)
+		}
+		if n, err := st.PruneEnrollTokens(); err != nil {
+			log.Printf("warn: pruning enrollment tokens failed: %v", err)
+		} else if n > 0 {
+			log.Printf("pruned %d enrollment token(s)", n)
+		}
+	}
+	prune()
+	go func() {
+		ticker := time.NewTicker(24 * time.Hour)
+		defer ticker.Stop()
+		for range ticker.C {
+			prune()
+		}
+	}()
+
 	// The published host port changes when a container is restarted (Docker
 	// assigns a new ephemeral port) — refresh the stored ports before the
 	// proxy configuration is rendered. A failure is not fatal.
@@ -128,6 +158,22 @@ func main() {
 	if err := proxy.ReloadFromStore(cfg, st); err != nil {
 		log.Printf("warn: caddy reload on startup failed: %v", err)
 	}
+
+	// The enrollment listener (phase C2): a second loopback HTTP server
+	// behind enroll.<domain>. Its mux registers exactly POST
+	// /v1/mtls/enroll; every other path answers 404.
+	enrollSrv := &http.Server{
+		Addr:         cfg.EnrollListen,
+		Handler:      srv.EnrollHandler(),
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 120 * time.Second,
+	}
+	go func() {
+		log.Printf("enroll listener on %s (mTLS %s)", cfg.EnrollListen, cfg.MTLSMode)
+		if err := enrollSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("warn: enroll listener failed: %v", err)
+		}
+	}()
 
 	httpSrv := &http.Server{
 		Addr:         cfg.Listen,
@@ -245,6 +291,19 @@ func runBackupState(args []string) {
 		for _, en := range entries {
 			if !en.IsDir() {
 				copyFile(filepath.Join(cfg.CADir, en.Name()), filepath.Join(caDir, en.Name()))
+			}
+		}
+	}
+	// Client CA (pki_dir) — only when it is not the ca_dir itself (offline
+	// mode may share the directory, then everything is already copied).
+	if cfg.PKIDir != cfg.CADir {
+		if entries, err := os.ReadDir(cfg.PKIDir); err == nil {
+			pkiDir := filepath.Join(target, "pki")
+			_ = os.MkdirAll(pkiDir, 0o750)
+			for _, en := range entries {
+				if !en.IsDir() {
+					copyFile(filepath.Join(cfg.PKIDir, en.Name()), filepath.Join(pkiDir, en.Name()))
+				}
 			}
 		}
 	}

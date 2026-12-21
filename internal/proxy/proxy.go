@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"aiploy/internal/config"
+	"aiploy/internal/pki"
 	"aiploy/internal/store"
 )
 
@@ -74,9 +75,45 @@ func Render(cfg config.Config, routes []Route) string {
 		if r.AuthHash != "" {
 			b.WriteString("\tbasic_auth {\n\t\taiploy " + r.AuthHash + "\n\t}\n")
 		}
-		b.WriteString("\treverse_proxy " + r.Upstream + "\n")
+		if r.APIRoute {
+			// mTLS as a second factor (phase C2): the client CA of the
+			// platform is the only accepted trust pool. optional renders
+			// verify_if_given (migration mode), required require_and_verify.
+			if cfg.MTLSEnabled() {
+				mode := "verify_if_given"
+				if cfg.MTLSMode == config.MTLSRequired {
+					mode = "require_and_verify"
+				}
+				b.WriteString("\ttls {\n\t\tclient_auth {\n\t\t\tmode " + mode + "\n\t\t\ttrust_pool file " + filepath.Join(cfg.PKIDir, pki.ClientCACertFile) + "\n\t\t}\n\t}\n")
+			}
+			// In all modes the identity headers are stamped (S-M-e):
+			// header_up overwrites client-supplied headers, so a request can
+			// never spoof its serial, fingerprint or source IP. The serial is
+			// the decimal serial number; "<nil>" means no certificate.
+			b.WriteString("\treverse_proxy " + r.Upstream + " {\n")
+			b.WriteString("\t\theader_up X-Aiploy-Client-Serial {http.request.tls.client.serial}\n")
+			b.WriteString("\t\theader_up X-Aiploy-Client-Fingerprint {http.request.tls.client.fingerprint}\n")
+			b.WriteString("\t\theader_up X-Real-IP {remote_host}\n")
+			b.WriteString("\t}\n")
+		} else {
+			b.WriteString("\treverse_proxy " + r.Upstream + "\n")
+		}
 		b.WriteString("}\n\n")
 		b.WriteString("http://" + r.Host + ":80 {\n\tredir https://{host}{uri} 308\n}\n")
+	}
+
+	// The enrollment vhost: a second listener behind Caddy, reachable only
+	// when mTLS is enabled. With mtls_enroll_cidrs the sources outside the
+	// CIDRs are blocked in the Caddyfile.
+	if cfg.MTLSEnabled() {
+		b.WriteString("\nhttps://enroll." + cfg.Domain + ":443 {\n")
+		if cidrs := cfg.EnrollCIDRs(); len(cidrs) > 0 {
+			b.WriteString("\t@blocked not remote_ip " + strings.Join(cidrs, " ") + "\n")
+			b.WriteString("\trespond @blocked \"forbidden\" 403\n")
+		}
+		b.WriteString("\treverse_proxy " + cfg.EnrollListen + " {\n\t\theader_up X-Real-IP {remote_host}\n\t}\n")
+		b.WriteString("}\n")
+		b.WriteString("http://enroll." + cfg.Domain + ":80 {\n\tredir https://{host}{uri} 308\n}\n")
 	}
 	return b.String()
 }

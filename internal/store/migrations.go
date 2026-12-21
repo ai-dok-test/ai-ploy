@@ -24,7 +24,7 @@ type migration struct {
 
 // migrations is the ordered list of schema migrations contained in this
 // binary. Version 1 is the baseline schema (the tables of the first release),
-// the next schema change must be appended as version 4.
+// the next schema change must be appended as version 5.
 var migrations = []migration{
 	{
 		Version: 1,
@@ -61,6 +61,19 @@ var migrations = []migration{
 			`DROP TABLE environments`,
 			`ALTER TABLE environments_branch RENAME TO environments`,
 			`ALTER TABLE deployments ADD COLUMN branch TEXT DEFAULT ''`,
+		},
+	},
+	{
+		// mTLS as a second factor (phase C2): the issued client
+		// certificates (bound to an API token) and the one-time enrollment
+		// tokens (only their SHA-256 hash is stored).
+		Version: 4,
+		Name:    "mtls-client-certs",
+		Stmts: []string{
+			`CREATE TABLE IF NOT EXISTS client_certs(serial TEXT PRIMARY KEY, token_id TEXT, label TEXT, fingerprint TEXT, issued_at TEXT, not_after TEXT, revoked_at TEXT)`,
+			`CREATE INDEX IF NOT EXISTS idx_client_certs_token ON client_certs(token_id)`,
+			`CREATE TABLE IF NOT EXISTS mtls_enroll_tokens(id TEXT PRIMARY KEY, token_id TEXT, label TEXT, hash TEXT, created_at TEXT, expires_at TEXT, used_at TEXT)`,
+			`CREATE INDEX IF NOT EXISTS idx_mtls_enroll_tokens_token ON mtls_enroll_tokens(token_id)`,
 		},
 	},
 }
