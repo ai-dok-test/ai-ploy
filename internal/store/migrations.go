@@ -87,6 +87,17 @@ var migrations = []migration{
 			`CREATE TABLE IF NOT EXISTS volume_quotas(environment_id TEXT, volume_key TEXT, docker_name TEXT, quota_bytes INTEGER, last_bytes INTEGER, last_checked_at TEXT, exceeded_at TEXT, PRIMARY KEY(environment_id, volume_key))`,
 		},
 	},
+	{
+		Version: 6,
+		Name:    "credentials",
+		Stmts: []string{
+			// Encrypted credentials of phase C6/C7: scope is a project name or
+			// "platform"; kind is registry, build_secret, github_app or
+			// github_installation; name is the host, the secret name or the
+			// credential field. Only value_enc holds a secret (AES-GCM).
+			`CREATE TABLE IF NOT EXISTS credentials(scope TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, value_enc BLOB NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(scope, kind, name))`,
+		},
+	},
 }
 
 // schemaMigrationsDDL creates the bookkeeping table that records which
