@@ -374,30 +374,27 @@ func runBackupState(args []string) {
 		copyFile(p, dst)
 		return nil
 	})
-	// CA files (root/intermediate incl. keys) — treat confidentially. The
-	// modes and ownership are preserved so the copy is directly restorable
+	// PKI material — treat confidentially. The modes and ownership of the
+	// files are preserved so the copy is directly restorable
 	// (intermediate.key must stay 0640 root:caddy for the caddy user).
-	if entries, err := os.ReadDir(cfg.CADir); err == nil {
-		caDir := filepath.Join(target, "ca")
-		_ = os.MkdirAll(caDir, 0o750)
+	// Both directories are always written, also when ca_dir and pki_dir are
+	// the same (offline mode): a restore then maps ca/ -> ca_dir and pki/ ->
+	// pki_dir without thinking about the mode of the host (found in the
+	// restore drill on test-03).
+	copyDirFlat := func(src, dst string, dirMode os.FileMode) {
+		entries, err := os.ReadDir(src)
+		if err != nil {
+			return
+		}
+		_ = os.MkdirAll(dst, dirMode)
 		for _, en := range entries {
 			if !en.IsDir() {
-				copyPreserving(filepath.Join(cfg.CADir, en.Name()), filepath.Join(caDir, en.Name()))
+				copyPreserving(filepath.Join(src, en.Name()), filepath.Join(dst, en.Name()))
 			}
 		}
 	}
-	// Client CA (pki_dir) — only when it is not the ca_dir itself (offline
-	// mode may share the directory, then everything is already copied).
-	if cfg.PKIDir != cfg.CADir {
-		if entries, err := os.ReadDir(cfg.PKIDir); err == nil {
-			pkiDir := filepath.Join(target, "pki")
-			_ = os.MkdirAll(pkiDir, 0o750)
-			for _, en := range entries {
-				if !en.IsDir() {
-					copyPreserving(filepath.Join(cfg.PKIDir, en.Name()), filepath.Join(pkiDir, en.Name()))
-				}
-			}
-		}
-	}
+	copyDirFlat(cfg.CADir, filepath.Join(target, "ca"), 0o750)
+	// The caddy user must be able to traverse pki_dir after a restore.
+	copyDirFlat(cfg.PKIDir, filepath.Join(target, "pki"), 0o755)
 	fmt.Printf("State-Backup geschrieben nach %s\n", target)
 }

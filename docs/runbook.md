@@ -43,6 +43,14 @@ version 1 (baseline) at the first start.
 - Rollback to the previous binary: `systemctl stop aiployd`, copy
   `aiploy.db.bak-<version>` over `aiploy.db`, remove `aiploy.db-wal` and
   `aiploy.db-shm`, then start the old binary.
+- **Cross-version rollback (drilled on test-03, 2026-12-21):** a state backup
+  taken before the migration holds the previous schema, the previous
+  `config.yaml` and the previous PKI; a rollback is the restoration
+  procedure below with that backup plus the old binary. Restore the
+  database **before** the old binary starts (it refuses a newer schema).
+  Switching back to an offline CA afterwards is the installer run with the
+  `--ca-*` trio and `--mtls` (the CA handover runs after aiployd's first
+  reload).
 
 Agent machine:
 
@@ -346,11 +354,15 @@ Restoration on a new host:
 4. Restore **`pki/`** into `/var/lib/aiploy/pki/` — the offline CA
    (`root.crt`, `intermediate.crt`, `intermediate.key`) **and the client CA**
    (`client-ca.crt`, `client-ca.key`) live there — and restore the rendered
-   **`Caddyfile`** into `/var/lib/aiploy/caddy/Caddyfile`. The backup
-   (`aiployd backup-state`) contains all of them.
-   **Without the client CA aiployd refuses to start** as soon as the restored
-   database holds client certificates — the old procedure (CA under the Caddy
-   storage path only) is no longer sufficient.
+   **`Caddyfile`** into `/var/lib/aiploy/caddy/Caddyfile`. The state backup
+   always contains `pki/` and `ca/` (since the restore drill on 2026-12-21;
+   older backups written in offline mode have only `ca/`, which then holds
+   the same files). **Without the client CA aiployd refuses to start** as
+   soon as the restored database holds client certificates.
+   On an installation with the managed CA (no `--ca-*`), restore `ca/`
+   instead into `/var/lib/caddy/.local/share/caddy/pki/authorities/local/`
+   (create the directory, `chown caddy:caddy`, files 0600) — without it
+   Caddy generates a **new** CA on the next start and every client fails.
 5. Fix modes and ownership **before Caddy starts**:
    ```bash
    chown -R root:root /var/lib/aiploy/pki
