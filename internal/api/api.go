@@ -334,6 +334,12 @@ func (s *Server) projectJSON(p store.Project) map[string]any {
 	if p.DeployKeyPub != "" {
 		m["deploy_key"] = map[string]any{"public_key": p.DeployKeyPub}
 	}
+	// Phase C6: the GitHub App installation of the project (number or null).
+	if inst, ok, _ := s.st.GitHubInstallation(p.Name); ok {
+		m["github_installation"] = inst
+	} else {
+		m["github_installation"] = nil
+	}
 	envs, _ := s.st.ListEnvironments()
 	list := []map[string]any{}
 	for _, e := range envs {
@@ -441,6 +447,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/projects/{p}/environments/{env}/backups", s.auth(s.listBackups, false))
 	mux.HandleFunc("POST /v1/projects/{p}/environments/{env}/backups", s.auth(s.createBackup, true))
 	mux.HandleFunc("POST /v1/projects/{p}/environments/{env}/backups/{id}/restore", s.auth(s.restoreBackup, true))
+	// Phase C6/C7: GitHub App credentials, registry credentials and build
+	// secrets (own files, same conventions: auth, operator rules, audit).
+	s.registerGitHubRoutes(mux)
+	s.registerRegistryRoutes(mux)
 	return mux
 }
 
@@ -651,6 +661,10 @@ func (s *Server) verifyProject(w http.ResponseWriter, r *http.Request) {
 		key := filepath.Join(s.cfg.KeysDir(), name, "id_ed25519")
 		env = append(env, "GIT_SSH_COMMAND=ssh -i "+key+" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15")
 	}
+	// Same credentials as the deployment pipeline (phase C6).
+	if extra, err := deploy.GitCredentialEnv(s.cfg, s.st, name, p.RepoURL); err == nil {
+		env = append(env, extra...)
+	}
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -677,6 +691,12 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.st.SoftDeleteProject(name); err != nil {
+		writeErr(w, 500, "internal", err.Error(), "", nil)
+		return
+	}
+	// Credentials of the project (registry, build secrets, GitHub App
+	// installation) do not survive the project.
+	if err := s.st.DeleteCredentialsOfProject(name); err != nil {
 		writeErr(w, 500, "internal", err.Error(), "", nil)
 		return
 	}

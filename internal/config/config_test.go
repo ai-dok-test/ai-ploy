@@ -845,3 +845,85 @@ func TestConfigVolumeCheckIntervalNormalized(t *testing.T) {
 		t.Errorf("volume_check_interval_sec with a broken env value = %d, want 300", cfg.VolumeCheckIntervalSec)
 	}
 }
+
+// clearGitHubAPIEnv removes the github_api_url environment variable, so
+// that a test does not see the value of the machine.
+func clearGitHubAPIEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("AIPLOY_GITHUB_API_URL", "")
+}
+
+// The GitHub API URL has a default, is read from the file and the
+// environment wins. GitHubAPI() trims the trailing slash and falls back to
+// the default for an unset value.
+func TestConfigGitHubAPIURLFromFileAndEnv(t *testing.T) {
+	clearMonitorEnv(t)
+	clearGitHubAPIEnv(t)
+	cfg := Defaults()
+	if cfg.GitHubAPIURL != "https://api.github.com" {
+		t.Errorf("default github_api_url = %q", cfg.GitHubAPIURL)
+	}
+	if cfg.GitHubAPI() != "https://api.github.com" {
+		t.Errorf("GitHubAPI() = %q", cfg.GitHubAPI())
+	}
+	path := writeConfig(t, "domain: test.local\ngithub_api_url: https://api.github.com/\n")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.GitHubAPIURL != "https://api.github.com/" {
+		t.Errorf("github_api_url = %q, want the value of the file", cfg.GitHubAPIURL)
+	}
+	if cfg.GitHubAPI() != "https://api.github.com" {
+		t.Errorf("GitHubAPI() = %q, want the URL without the trailing slash", cfg.GitHubAPI())
+	}
+	t.Setenv("AIPLOY_GITHUB_API_URL", "http://127.0.0.1:9999")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("load with env: %v", err)
+	}
+	if cfg.GitHubAPI() != "http://127.0.0.1:9999" {
+		t.Errorf("GitHubAPI() with env = %q, want the mock URL", cfg.GitHubAPI())
+	}
+}
+
+// The GitHub API URL is validated: https everywhere, plain http only for
+// loopback hosts (the mock of the tests), garbage is a start-up error.
+func TestConfigGitHubAPIURLValidation(t *testing.T) {
+	clearMonitorEnv(t)
+	clearGitHubAPIEnv(t)
+	// Valid values.
+	for _, ok := range []string{
+		"https://api.github.com",
+		"https://github.example.com/api/v3",
+		"http://127.0.0.1:34567",
+		"http://localhost:8088",
+		"http://[::1]:8088",
+	} {
+		if _, err := Load(writeConfig(t, "domain: test.local\ngithub_api_url: "+ok+"\n")); err != nil {
+			t.Errorf("%q must load: %v", ok, err)
+		}
+	}
+	// Invalid values.
+	for _, bad := range []string{
+		"http://api.github.com", // plain http, public host
+		"http://10.0.0.5:9000",  // plain http, private IP
+		"api.github.com",        // no scheme
+		"ftp://api.github.com",  // wrong scheme
+	} {
+		if _, err := Load(writeConfig(t, "domain: test.local\ngithub_api_url: "+bad+"\n")); err == nil {
+			t.Errorf("%q must be refused", bad)
+		} else if !strings.Contains(err.Error(), "github_api_url") {
+			t.Errorf("error does not name github_api_url: %v", err)
+		}
+	}
+	// Also via the environment (the value there is not trimmed).
+	t.Setenv("AIPLOY_GITHUB_API_URL", "http://api.github.com")
+	if _, err := Load(writeConfig(t, "domain: test.local\n")); err == nil {
+		t.Error("a public plain http AIPLOY_GITHUB_API_URL must be an error")
+	}
+	t.Setenv("AIPLOY_GITHUB_API_URL", "https://api.github.com/x ")
+	if _, err := Load(writeConfig(t, "domain: test.local\n")); err == nil {
+		t.Error("an AIPLOY_GITHUB_API_URL with whitespace must be an error")
+	}
+}

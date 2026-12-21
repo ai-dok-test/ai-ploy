@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -77,6 +78,11 @@ type Config struct {
 	// VolumeCheckIntervalSec is the interval of the quota measurement loop
 	// in seconds (default 300, minimum 30).
 	VolumeCheckIntervalSec int `yaml:"volume_check_interval_sec"`
+	// GitHubAPIURL is the base URL of the GitHub REST API (phase C6, GitHub
+	// App installation tokens). Default https://api.github.com; a mock for
+	// the hermetic tests uses http://127.0.0.1:<port> — plain http is
+	// therefore accepted only for loopback hosts (Validate).
+	GitHubAPIURL string `yaml:"github_api_url"`
 }
 
 // CA modes (ca_mode). Anything else is rejected by Validate.
@@ -144,6 +150,8 @@ func Defaults() Config {
 		VolumeDefaultQuota:     "",
 		VolumeQuotaAction:      VolumeQuotaActionBlock,
 		VolumeCheckIntervalSec: DefaultVolumeCheckIntervalSec,
+
+		GitHubAPIURL: "https://api.github.com",
 	}
 }
 
@@ -295,6 +303,8 @@ func Load(path string) (Config, error) {
 				cfg.VolumeQuotaAction = v
 			case "volume_check_interval_sec":
 				cfg.VolumeCheckIntervalSec = parseIntOrZero(v)
+			case "github_api_url":
+				cfg.GitHubAPIURL = v
 			}
 		}
 	}
@@ -353,6 +363,11 @@ func Load(path string) (Config, error) {
 	}
 	if v := os.Getenv("AIPLOY_VOLUME_CHECK_INTERVAL_SEC"); v != "" {
 		cfg.VolumeCheckIntervalSec = parseIntOrZero(v)
+	}
+	// The GitHub API URL (phase C6): the environment wins over the file.
+	// Validation happens below (https everywhere, plain http only loopback).
+	if v := os.Getenv("AIPLOY_GITHUB_API_URL"); v != "" {
+		cfg.GitHubAPIURL = v
 	}
 	cfg.MonitorIntervalSec = normalizeMonitorInterval(cfg.MonitorIntervalSec)
 	cfg.MonitorFailThreshold = normalizeMonitorThreshold(cfg.MonitorFailThreshold)
@@ -439,6 +454,30 @@ func (c Config) Validate() error {
 		}
 	}
 
+	// --- GitHub API URL (phase C6) ---
+	// https everywhere; plain http only for loopback hosts, so that the
+	// hermetic tests can run a mock on 127.0.0.1. An empty value is
+	// tolerated here (tests build Config{} directly); GitHubAPI() then
+	// returns the default.
+	if strings.TrimSpace(c.GitHubAPIURL) != "" {
+		if strings.ContainsAny(c.GitHubAPIURL, " \t\r\n") {
+			return fmt.Errorf("github_api_url must not contain whitespace, got %q", c.GitHubAPIURL)
+		}
+		u, err := url.Parse(c.GitHubAPIURL)
+		if err != nil || u.Host == "" {
+			return fmt.Errorf("github_api_url must be an absolute URL with a host, got %q", c.GitHubAPIURL)
+		}
+		switch u.Scheme {
+		case "https":
+		case "http":
+			if !isLoopbackHost(u.Hostname()) {
+				return fmt.Errorf("github_api_url must be an https URL (plain http is allowed only for loopback hosts), got %q", c.GitHubAPIURL)
+			}
+		default:
+			return fmt.Errorf("github_api_url must be an https URL, got %q", c.GitHubAPIURL)
+		}
+	}
+
 	// --- Values interpolated into the Caddyfile (no whitespace/newlines) ---
 	if c.Domain != "" && !validHostname(c.Domain) {
 		return fmt.Errorf("domain %q is not a valid hostname (labels of letters, digits and hyphens)", c.Domain)
@@ -478,6 +517,25 @@ func isLoopbackListen(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// isLoopbackHost reports whether a hostname is a loopback IP literal or the
+// name "localhost" (a mock GitHub API in tests binds to such a host).
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// GitHubAPI returns the base URL of the GitHub REST API without a trailing
+// slash. An unset value falls back to https://api.github.com.
+func (c Config) GitHubAPI() string {
+	if strings.TrimSpace(c.GitHubAPIURL) == "" {
+		return "https://api.github.com"
+	}
+	return strings.TrimRight(c.GitHubAPIURL, "/")
 }
 
 // validHostname checks the hostname charset of the domain: labels of
