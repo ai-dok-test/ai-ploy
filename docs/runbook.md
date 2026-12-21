@@ -571,6 +571,90 @@ from `pki_dir` and restart aiployd (it creates a fresh client CA; the old one
 must be removed as a pair). Every agent must **enroll again** — issued
 certificates of the old CA are invalid. Rotation is not automated.
 
+## Egress Allowlists (phase C3)
+
+An environment whose `aiploy.yaml` has `egress.allow` may reach the configured
+DNS resolver and the listed destinations on the listed ports; everything else
+is dropped. The rules follow the manifest of the current deployment — an
+allowlist change is a normal deployment. Enforcement lives in the chain
+`AIPLOY-ENV` (jumped from `DOCKER-USER` before `AIPLOY-FWD`) with one chain
+`AIPLOY-ENV-<hash>` per environment and ipsets `aiploy-egress-<hash>*` for the
+allowed destinations; aiployd reconciles them at startup, after every
+deployment, on destroy and every 60 s. `install/firewall.sh` only creates the
+dispatch chain when it is missing and never flushes it or the environment
+chains, so the timer re-runs do not switch the allowlists off.
+
+```bash
+iptables -S AIPLOY-ENV                 # one jump per environment subnet
+iptables -nL AIPLOY-ENV-<hash>         # conntrack, DNS, ipset matches, DROP
+ipset list aiploy-egress-<hash>        # allowed destinations (600 s timeout)
+```
+
+`<hash>` is the first ten hex digits of `sha256("<project>/<kind>/<branch>")`.
+After a Docker restart, a firewall re-run or a manual change the loop repairs
+the jumps within one interval. `AIPLOY_EGRESS=false` (environment of the
+aiployd unit) disables the enforcement completely and removes nothing. A
+deployment whose allowlist cannot be enforced (hostname entries without
+`ipset`) fails closed with `egress_unavailable`.
+
+Limitations: DNS tunneling through the platform resolver stays possible; the
+build phase is not filtered; hostname entries follow the answers of the
+platform resolver (`dns_addr`), which can differ from what a container gets
+for CDN destinations — use CIDR entries there; port entries are TCP only.
+
+## Volume Quotas (phase C4)
+
+Quotas come from `volumes.<key>.size` in the project's `aiploy.yaml` or from
+the platform default `volume_default_quota` (0/empty = unlimited). Usage is
+measured with `du -sB1` (allocated disk usage) before every build and every
+`volume_check_interval_sec` (default 300, minimum 30).
+
+- Over quota: the deployment fails with `volume_quota_exceeded` before the
+  stack is touched (the message names volume, usage and quota); the loop sets
+  `last_error` on the environment, writes the audit entry
+  `volume.quota_exceeded` and calls `monitor_webhook_url`. Repeat
+  exceedances do not alarm again.
+- `volume_quota_action: stop` additionally stops the stack (base and slots).
+  **A stopped stack is not restarted automatically** — deploy once to bring it
+  back.
+- Back under quota: audit entry `volume.quota_ok`, error cleared. An error
+  written by the monitor or the pipeline in the meantime is kept.
+
+```bash
+sqlite3 /var/lib/aiploy/aiploy.db "select volume_key, quota_bytes, last_bytes, exceeded_at from volume_quotas"
+```
+
+The measurement is not a filesystem cap (the test host is ZFS with overlayfs):
+a volume can exceed its quota by what it writes between two checks, and
+compressed or sparse files count less than their apparent size.
+
+## Private Registry Credentials and Build Secrets (phase C7)
+
+Per project, operator only, stored encrypted, never returned by the API.
+
+```bash
+curl -X PUT …/v1/projects/shop/registry -d '{"host":"registry.example.com:5000","username":"deploy","password":"…"}'
+curl -X PUT …/v1/projects/shop/build-secrets -d '{"NPM_TOKEN":"ghp_…"}'
+```
+
+- The agent references build secrets with `build.secrets` (short or long
+  form); BuildKit mounts them via `RUN --mount=type=secret,id=…`. A missing
+  reference fails with `build_secret_missing` — store the secret or fix the
+  compose file.
+- `registry_login_failed` with "unauthorized": password or token wrong or
+  expired — rotate with the same PUT (upsert per host).
+- Rotation: PUT again; removal: DELETE. Both audited (`registry.set/delete`,
+  `build_secret.set/delete`); deleting a project deletes its credentials.
+- Limits: 20 build secrets per project, 64 KiB per value; the secret files
+  exist only during a deployment (0600 under `<work>/build-secrets/`), the
+  `DOCKER_CONFIG` directory (`<work>/docker-config/`, 0700) likewise.
+- The policy check runs against a name-only stub
+  (`secrets.external.generated.yaml`, `external: true`); it never sees the
+  secret files or values. The stub is removed right after the check.
+- For a private registry over plain HTTP the daemon needs the registry in
+  `insecure-registries` (test setups only); for HTTPS with a private CA put
+  the CA into `/etc/docker/certs.d/<host>/ca.crt`.
+
 ## Token Rotation
 
 ```bash

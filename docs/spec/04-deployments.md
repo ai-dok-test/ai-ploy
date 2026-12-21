@@ -27,9 +27,22 @@ environments:             # optional overrides per environment
   beta:
     health:
       start_period: 60s
+egress:                   # optional (phase C3): outgoing traffic of the whole stack
+  allow:
+    - "1.1.1.1/32"        # IPv4 CIDR or bare IP, any port
+    - "10.20.0.0/16:5432" # CIDR restricted to TCP 5432
+    - "github.com"        # fully qualified hostname, any port
+    - "api.example.com:443"
+volumes:                  # optional (phase C4): size quotas for named volumes
+  db:
+    size: 1G              # per compose volume key; plain bytes need quoting
 ```
 
 Rules: `service` must exist in the resolved compose file, `port` is between 1 and 65535, `path` starts with `/`. If the file is missing or invalid, the deployment ends with `invalid_manifest`.
+
+**`egress.allow`** (absent or empty = unchanged behavior: internet allowed, host/LAN/metadata blocked by the platform firewall). Entries are an IPv4 CIDR or bare IP (any port) or a fully qualified hostname (at least one dot) with an optional TCP port; IPv6, URLs, port 0 or 65536 and duplicates are rejected with `invalid_egress_rule`. The rules follow the manifest of the **current deployment** (`git show <sha>:aiploy.yaml`): the stack may reach the configured DNS resolver and the listed destinations on the listed ports, everything else is dropped (`AIPLOY-ENV` in `DOCKER-USER`, one chain per environment, matched by the subnets of all its networks, hostnames in ipsets that aiployd refreshes every 60 s). A deployment whose allowlist cannot be enforced (no `ipset` for hostname entries) fails closed with `egress_unavailable` before the build. Limitations: DNS tunneling through the platform resolver remains possible, the build phase is not filtered, hostname entries follow DNS (CDN answers can differ between the platform and a container — use CIDR entries for such destinations), port entries are TCP only. `AIPLOY_EGRESS=false` disables the enforcement completely.
+
+**`volumes.<key>.size`** (absent = platform default `volume_default_quota`, 0/empty = unlimited). Before every build and every `volume_check_interval_sec` (default 300) the platform measures the named volumes of the environment (base stack and both slots, allocated disk usage via `du -sB1`). A volume over its quota fails the deployment with `volume_quota_exceeded` before the stack is touched; the loop marks the environment (`last_error`), writes the audit entry `volume.quota_exceeded`, calls the monitor webhook and, with `volume_quota_action: stop`, stops the stack (it is not restarted automatically). Back under the quota the error is cleared (`volume.quota_ok`). The measurement is not a filesystem cap: a volume can exceed its quota by what it writes between two checks, and compressed or sparse files count less than their apparent size.
 
 ## Flow of a Deployment
 
@@ -264,6 +277,28 @@ After `up`, the file is deleted. The values remain in the container configuratio
 
 Platform secrets are available in v1 only at runtime, not in the build. Secrets in `build.args` are an agent error; the platform warns when a `build.args` key matches the name of a secret.
 
+### Build secrets and private registries (phase C7)
+
+The operator stores build secrets per project (`PUT /v1/projects/{p}/build-secrets`). The agent's compose file references them in the `build` section — short or long form:
+
+```yaml
+services:
+  web:
+    build:
+      context: .
+      secrets:
+        - npm_token                      # short form
+        - source: npm_token              # long form
+          target: /run/secrets/npm_token
+          uid: "0"
+          gid: "0"
+          mode: 384
+```
+
+The platform injects a top-level `secrets:` block into the generated override, mapping every stored name onto a 0600 file; BuildKit mounts the content via `RUN --mount=type=secret,id=npm_token`. A reference to a name that is not stored fails the deployment before the build with `build_secret_missing` (the secret is named). The values never reach the env file, the resolved configuration, the build log or the API; the files are removed when the deployment ends. The policy check runs against a name-only stub (`external: true`) and never sees paths or values.
+
+Registry credentials (`PUT /v1/projects/{p}/registry`) are used for every `docker compose build` and `up` of the project: aiployd logs in with `docker login <host> --username … --password-stdin` into a transient `DOCKER_CONFIG` directory (0700) and passes it in the environment of those commands. A failed login fails the deployment with `registry_login_failed` before the build. Without stored credentials the deployment is unchanged.
+
 ## Network
 
 - Each environment has its own compose network `aiploy-<project>-<env>_default`. There is no shared network between environments. A branch environment uses the network of its base stack.
@@ -305,7 +340,7 @@ The last 5 successful image states per service and environment are kept. In `pre
 
 ## Known Limitations in v1
 
-- No build secrets from the platform.
+- Build secrets are mounted with `RUN --mount=type=secret` only; there are no `build.args` secrets (agent error).
 - No automatic restart on runtime health check crash; `restart: unless-stopped` and the reconciler cover the most common cases.
-- Private container registries with credentials are not supported.
+- Volume quotas are measurement-based (`du`), not a filesystem cap.
 - The blue-green deployment covers the web service only: a service with a `build:` section is recreated with every deployment, and a service that depends on the web service makes the deployment run in place.

@@ -150,6 +150,44 @@ Rollback: In `dev`, the agent may roll back to `previous` or any earlier SHA. In
 
 Keys: `^[A-Z][A-Z0-9_]{0,63}$`. Blocked are `AIPLOY_*`, `DOCKER_*`, `COMPOSE_*`, `PATH`, `HOME`, `USER`. Values are never returned and never logged.
 
+### Registry credentials and build secrets (per project, phase C7)
+
+| Method | Path | Purpose |
+|---|---|---|
+| `PUT` | `/projects/{p}/registry` | Body: `{"host": "registry.example.com:5000", "username": "…", "password": "…"}`; upsert per host |
+| `GET` | `/projects/{p}/registry` | `[{"host": …, "username": …}]` — never the passwords |
+| `DELETE` | `/projects/{p}/registry/{host}` | Removes the credentials of one host (idempotent) |
+| `PUT` | `/projects/{p}/build-secrets` | Body is the map itself: `{"NPM_TOKEN": "…"}`; upsert per name |
+| `GET` | `/projects/{p}/build-secrets` | Names only, no values |
+| `DELETE` | `/projects/{p}/build-secrets/{name}` | Removes one secret (idempotent) |
+
+Operator only (agent: `403 forbidden`). Hosts: hostname with optional port, no scheme, no path, no whitespace. Secret names: `^[A-Za-z_][A-Za-z0-9_.]{0,63}$`, values ≤ 64 KiB, at most 20 per project. Values are stored encrypted and never returned. Audit: `registry.set`, `registry.delete`, `build_secret.set`, `build_secret.delete`. Unknown or deleted project: `404`. Deleting a project deletes its credentials.
+
+### Client certificates (mTLS, phase C2)
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/mtls/enroll-tokens` | Operator only. Body: `{"token_id": "tok_…", "label": "…", "ttl_minutes": 60}`; the secret `enr_…` is returned **once** |
+| `POST` | `/mtls/enroll` | Separate listener (`enroll.<domain>`). Body: `{"enroll_token": "enr_…", "csr": "-----BEGIN CERTIFICATE REQUEST-----…", "label": "…"}` → certificate, client CA, serial, expiry |
+| `POST` | `/mtls/renew` | Certificate **and** token required. Body: `{"csr": …, "label": …}` → new certificate |
+| `GET` | `/mtls/certs` | Operator only. Newest 100: serial, token id, label, fingerprint, issued_at, not_after, revoked_at |
+| `DELETE` | `/mtls/certs/{serial}` | Operator only. Immediate effect at the API layer (404 unknown, idempotent 200) |
+
+The certificate is bound to the token of its enrollment credential; with `mtls_mode: required` a request without a valid bound certificate is rejected (`401 client_certificate_required` / `client_certificate_invalid`). With `mtls_mode: off` all five endpoints answer `409 mtls_disabled`. Audit: `mtls.enroll_token.create`, `mtls.enroll`, `mtls.renew`, `mtls.revoke`, `mtls.evict`.
+
+### GitHub App (phase C6)
+
+| Method | Path | Permission | Purpose |
+|---|---|---|---|
+| `PUT` | `/github-app` | `operator` | Body `{"app_id": "123", "private_key": "<PEM>"}`; `app_id` numeric, key RSA (PEM, PKCS#1/PKCS#8). Stored encrypted. |
+| `GET` | `/github-app` | `operator` | `{"github_app": {"app_id": "123", "key_set": true, "key_fingerprint": "SHA256:…"}}` — never the key |
+| `DELETE` | `/github-app` | `operator` | Removes the App credentials (projects fall back to the deploy key) |
+| `PUT` | `/projects/{p}/github` | `operator` | Body `{"installation_id": 456}`; without it the installation is resolved via the App JWT (github.com URLs only, App required) |
+| `GET` | `/projects/{p}/github` | `operator`; `agent` for its own project | `{"installation_id": 456|null, "app_configured": bool}` |
+| `DELETE` | `/projects/{p}/github` | `operator` | Removes the installation |
+
+Audit: `github_app.set/delete`, `github_installation.set/delete`. New error codes: `github_app_missing` (409), `github_unavailable` (502). `GET /projects/{p}` gains `github_installation` (number or null). Projects with an installation fetch through an installation token (RS256 App JWT → `POST /app/installations/{id}/access_tokens`, `contents: read`, cached and refreshed five minutes before expiry); git receives it only through `GIT_CONFIG_COUNT/KEY/VALUE` with `http.<origin>/.extraheader` (`Authorization: Basic base64(x-access-token:…)`) — no token in argv, files or logs. SSH and non-GitHub remotes keep the deploy key. `github_api_url` (default `https://api.github.com`, env `AIPLOY_GITHUB_API_URL`) points at the API; plain http is accepted only for loopback hosts.
+
 ### Backups (beta)
 
 | Method | Path | Permission |

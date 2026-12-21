@@ -165,10 +165,18 @@ The password is available to the agent via the API; it protects against unauthor
 
 ## Hardening Options for Later
 
-1. Root key of the CA offline, only an intermediate on the host.
-2. Rootless Docker, if spike S3 permits.
-3. Signed releases.
-4. Egress filter for containers.
-5. GitHub App instead of individual deploy keys.
-6. mTLS between agent machine and host in addition to the token.
-7. Size limit for volumes (XFS project quotas).
+Implemented in Phase C (`docs/plan/phaseC.md`, results in `docs/plan/verifikation.md`):
+
+- **Offline root key, intermediate on the host** (C1): the host holds the root certificate and a rotatable intermediate; the root key never touches it.
+- **Signed releases** (C2): Minisign signature over a versioned checksum manifest covering all assets, verified by both installers.
+- **Egress filter for containers** (C3): opt-in allowlist per environment (`egress.allow`).
+- **mTLS in addition to the token** (M): a certificate bound to one token, enrollment with a one-time operator-minted credential, renewal with certificate and token.
+- **Size limits for volumes** (C4): measurement-based quotas that block new deployments and raise an alarm.
+
+Still open:
+
+1. Rootless Docker — evaluated in ADR 0002, decision: not now.
+2. GitHub App instead of individual deploy keys (C6, in progress).
+3. Private registry credentials and build secrets (C7, in progress).
+4. A hard filesystem cap for volumes (XFS project quotas).
+5. Client-CA rotation without re-enrollment of every agent.
