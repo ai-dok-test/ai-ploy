@@ -86,7 +86,7 @@ api GET /projects/fulltest3 "$SCOPED"; expect "$CODE" 200 "scoped own project 20
 api POST /tokens "$AGENT" '{"name":"x","role":"agent"}'; expect "$CODE" 403 "agent must not create tokens"
 api GET /tokens "$AGENT"; expect "$CODE" 403 "agent must not list tokens"
 api GET /tokens "$OPER"; expect "$CODE" 200 "operator lists tokens"
-api DELETE "/tokens/$(printf '%s' "$BODY_OUT" | python3 -c "import json,sys; ts=json.load(sys.stdin)['tokens']; print([t['id'] for t in ts if t['name']=='scoped-fulltest3'][0])" 2>/dev/null)" "$OPER"; expect "$CODE" 200 "scoped token revoked"
+api DELETE "/tokens/$(printf '%s' "$BODY_OUT" | python3 -c "import json,sys; ts=json.load(sys.stdin)['tokens']; print([t['id'] for t in ts if t['name']=='scoped-fulltest3'][-1])" 2>/dev/null)" "$OPER"; expect "$CODE" 200 "scoped token revoked"
 api GET /whoami "$SCOPED"; expect "$CODE" 401 "revoked token 401"
 
 echo "== Umgebungen anlegen + URLs"

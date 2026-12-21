@@ -76,6 +76,18 @@ func main() {
 	}
 
 	mgr := deploy.NewManager(cfg, st)
+	// Deployments of a previous process: running ones are marked failed
+	// (interrupted), queued ones are started again. Before the loops.
+	if queuedIDs, rerr := mgr.RecoverOrphanedDeployments(); rerr != nil {
+		log.Printf("warn: recovering orphaned deployments failed: %v", rerr)
+	} else {
+		for _, id := range queuedIDs {
+			go mgr.RunDeployment(id)
+		}
+		if len(queuedIDs) > 0 {
+			log.Printf("startup recovery: %d queued deployment(s) restarted", len(queuedIDs))
+		}
+	}
 	reconcileSecs := 120
 	if v := os.Getenv("AIPLOY_RECONCILE_INTERVAL_SEC"); v != "" {
 		if n, err := fmt.Sscanf(v, "%d", &reconcileSecs); err != nil || n != 1 || reconcileSecs < 5 {
@@ -84,7 +96,6 @@ func main() {
 	}
 	mgr.StartReconciler(time.Duration(reconcileSecs) * time.Second)
 	mgr.StartLoops()
-	// Laufende Deployments als failed markieren (Absturz-Neustart-Verhalten, Phase 1 minimal).
 	srv := api.NewServer(cfg, st, mgr)
 
 	// The published host port changes when a container is restarted (Docker

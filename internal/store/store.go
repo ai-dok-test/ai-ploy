@@ -503,6 +503,36 @@ func (s *Store) ListDeployments(project, env, branch string, limit int) ([]Deplo
 	return out, rows.Err()
 }
 
+// ListDeploymentsByState returns the deployments in the given state,
+// newest first. The startup recovery uses it to find the deployments of a
+// previous process.
+func (s *Store) ListDeploymentsByState(state string) ([]Deployment, error) {
+	rows, err := s.db.Query(`SELECT `+depCols+` FROM deployments WHERE state=? ORDER BY started_at DESC`, state)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Deployment
+	for rows.Next() {
+		if d, ok := scanDeployment(rows); ok {
+			out = append(out, d)
+		}
+	}
+	return out, rows.Err()
+}
+
+// FailInterruptedDeployment marks a running deployment as failed because
+// the process that ran it is gone (restart or crash). The write is
+// conditional on the deployment still being running. It returns the number
+// of affected rows.
+func (s *Store) FailInterruptedDeployment(id, finishedAt string) (int64, error) {
+	res, err := s.db.Exec(`UPDATE deployments SET state='failed', phase='interrupted', error_code='interrupted', error_message='interrupted by an aiployd restart', finished_at=? WHERE id=? AND state='running'`, finishedAt, id)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // LastGoodDeployment returns the last successful deployment of an
 // environment (of its branch).
 //

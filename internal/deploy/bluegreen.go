@@ -1,11 +1,13 @@
 package deploy
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -395,6 +397,18 @@ func verifyRouteWithRetry(cfg config.Config, host, path string) error {
 	return err
 }
 
+// verifyDialAddr is the address of the proxy on this host. The verification
+// dials it directly instead of resolving the host name: the resolver of the
+// host does not have to know the local zone (it may point at a public
+// resolver, which resolves the name to something else entirely, or not at
+// all). The TLS ServerName stays the host name of the URL.
+var verifyDialAddr = "127.0.0.1:443"
+
+func verifyDial(ctx context.Context, network, addr string) (net.Conn, error) {
+	var d net.Dialer
+	return d.DialContext(ctx, "tcp", verifyDialAddr)
+}
+
 // defaultVerifyRoute sends a request to the environment URL with a client
 // that trusts the certificate of the platform. A status below 400 counts as
 // reachable.
@@ -412,8 +426,11 @@ func defaultVerifyRoute(cfg config.Config, host, path string) error {
 		}
 	}
 	client := &http.Client{
-		Timeout:   5 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: tlsCfg},
+		Timeout: 3 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: tlsCfg,
+			DialContext:     verifyDial,
+		},
 	}
 	url := "https://" + host + path
 	req, err := http.NewRequest(http.MethodGet, url, nil)

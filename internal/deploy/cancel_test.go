@@ -430,3 +430,64 @@ func TestDestroyWaitsForRunningDeployment(t *testing.T) {
 		t.Error("destroyed_at is empty")
 	}
 }
+
+// The startup recovery marks the deployments of a previous process that
+// still run as failed (interrupted) and returns the queued ones for a
+// restart. An environment held in "deploying" by an interrupted deployment
+// goes back to ready (it has a current deployment) or failed (it has none).
+func TestRecoverOrphanedDeployments(t *testing.T) {
+	f := setupPipeline(t)
+	f.seedReady("shop", "dev")
+	f.seedGoodDeployment("shop", "dev", "dep_good01", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	e := f.environment("shop", "dev")
+	e.State = "deploying"
+	e.CurrentDeploymentID = "dep_good01"
+	if err := f.st.UpdateEnvironment(e); err != nil {
+		t.Fatal(err)
+	}
+	running := store.Deployment{
+		ID: "dep_run01", Project: "shop", Env: "dev", Ref: "main",
+		Source: "agent", State: stateRunning, Phase: "switching",
+	}
+	if err := f.st.CreateDeployment(running); err != nil {
+		t.Fatal(err)
+	}
+	queued := f.newDeployment("shop", "dev", "main", "agent")
+
+	f.seed("shop2", "preview", "deploying")
+	running2 := store.Deployment{
+		ID: "dep_run02", Project: "shop2", Env: "preview", Ref: "main",
+		Source: "reconciler", State: stateRunning, Phase: "building",
+	}
+	if err := f.st.CreateDeployment(running2); err != nil {
+		t.Fatal(err)
+	}
+
+	ids, err := f.mgr.RecoverOrphanedDeployments()
+	if err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	if len(ids) != 1 || ids[0] != queued.ID {
+		t.Fatalf("restart ids = %v, want [%s]", ids, queued.ID)
+	}
+	for _, id := range []string{"dep_run01", "dep_run02"} {
+		d := f.deployment(id)
+		if d.State != stateFailed || d.Phase != "interrupted" || d.ErrorCode != "interrupted" || d.FinishedAt == "" {
+			t.Errorf("deployment %s = %+v, want failed/interrupted", id, d)
+		}
+	}
+	if d := f.deployment(queued.ID); d.State != stateQueued {
+		t.Errorf("queued deployment state = %q, want queued", d.State)
+	}
+	dev := f.environment("shop", "dev")
+	if dev.State != envStateReady {
+		t.Errorf("dev state = %q, want ready (it has a current deployment)", dev.State)
+	}
+	if dev.LastErrorCode != "interrupted" {
+		t.Errorf("dev last error = %q, want interrupted", dev.LastErrorCode)
+	}
+	prev := f.environment("shop2", "preview")
+	if prev.State != envStateFailed {
+		t.Errorf("preview state = %q, want failed (it has no current deployment)", prev.State)
+	}
+}

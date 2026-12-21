@@ -680,6 +680,39 @@ func TestBlueGreenSlotOverrideExternalVolumesAndNetworks(t *testing.T) {
 	}
 }
 
+// The verification of the switch dials the proxy on this host directly: the
+// resolver of the host must not be consulted for the local zone (it may
+// point at a public resolver that knows nothing about it).
+func TestBlueGreenVerifyDialUsesLoopback(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan struct{}, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err == nil {
+			_ = conn.Close()
+			accepted <- struct{}{}
+		}
+	}()
+	old := verifyDialAddr
+	verifyDialAddr = ln.Addr().String()
+	t.Cleanup(func() { verifyDialAddr = old })
+
+	conn, err := verifyDial(context.Background(), "tcp", "fulltest3.prev.test-03.lan:443")
+	if err != nil {
+		t.Fatalf("verifyDial: %v", err)
+	}
+	_ = conn.Close()
+	select {
+	case <-accepted:
+	default:
+		t.Fatal("the loopback listener did not receive the connection")
+	}
+}
+
 func TestBlueGreenSwitchRetriesRouteVerification(t *testing.T) {
 	f := setupBlueGreen(t)
 	f.verifyFails = 2
