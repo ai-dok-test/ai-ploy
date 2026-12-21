@@ -6,7 +6,8 @@ Base URL: `https://api.<domain>/v1` · Authentication: `Authorization: Bearer ai
 
 ## Basic rules
 
-- Environment names in the API: `dev`, `preview`, `beta`. In URLs: `dev`, `prev`, `beta`.
+- Environment names in the API: `dev`, `preview`, `beta` or `dev-<slug>` (a branch environment). In URLs: `dev`, `prev`, `beta` and `dev-<slug>` for a branch.
+- A branch environment belongs to one branch of the repository. It is created through `POST /projects/{p}/environments/dev` with the body `{"branch": "feature/x"}` and has its own URL: `https://<project>.dev-<slug>.<domain>`. The slug is the branch in lower case, every run of characters outside `[a-z0-9]` becomes a dash, at most 40 characters.
 - Names follow RFC 1123: `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`. Reserved are `ca`, `api`, `www`, `admin`, `auth`, `login`, `sso`, `mail`, `git`, `registry`, `docker`, `aiploy`, `aiploy-selfcheck`.
 - All mutating calls are idempotent or return `409 conflict` with the existing object on repetition.
 - Every call is recorded in the audit log (token, action, resource, time, status).
@@ -51,10 +52,32 @@ Public repositories need no key. The hosting host receives read-only access.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/projects/{p}/environments/{env}` | Create environment; triggers the first reconciliation for preview and beta |
+| `POST` | `/projects/{p}/environments/{env}` | Create environment; triggers the first reconciliation for preview and beta. Body: `{branch?, access_mode?, access_password?}` — `branch` is only allowed for `dev` |
 | `GET` | `/projects/{p}/environments/{env}` | Status |
 | `DELETE` | `/projects/{p}/environments/{env}` | Destroy (beta: `operator`) |
 | `POST` | `/projects/{p}/environments/{env}/reconcile` | Trigger reconciliation immediately (preview and beta only) |
+
+`{env}` is `dev`, `preview`, `beta` or `dev-<slug>` (the slug of a branch).
+An unknown name is a `404 not_found`. A branch environment is created through
+`dev` with the branch: `POST …/environments/dev` with `{"branch": "feature/x"}`.
+`POST …/environments/dev-<slug>` is a `400` with the hint to create it
+through `dev`. A branch that violates the naming rules (empty, more than 200
+characters, whitespace, control characters, a leading `-`, `..`, `~`, `^`,
+`:`, `?`, `*`, `[`, `\`, `@{`, a trailing `/`, `.` or `.lock`) is a
+`400 invalid_branch`; a branch with `preview` or `beta` is a
+`400 branch_not_allowed`; a slug that another branch of the project already
+uses is a `409 branch_conflict`; the same branch again is a `409 conflict`.
+
+The status of a branch environment carries the branch and the slug:
+
+```json
+{
+  "environment": {
+    "project": "shop", "env": "dev", "branch": "feature/x", "slug": "feature-x",
+    "state": "ready", "url": "https://shop.dev-feature-x.example.com"
+  }
+}
+```
 
 Status response:
 
@@ -77,7 +100,7 @@ Status response:
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/projects/{p}/environments/{env}/deployments` | Start deployment. Body: `{ref?}` |
+| `POST` | `/projects/{p}/environments/{env}/deployments` | Start deployment. Body: `{ref?}` — without a ref a branch environment deploys its branch |
 | `GET` | `/deployments/{id}` | Status and errors |
 | `GET` | `/deployments/{id}/logs` | Logs. Query: `stream=build\|run`, `tail=200`, `service=` |
 | `GET` | `/projects/{p}/environments/{env}/deployments` | List of recent deployments |
@@ -92,7 +115,8 @@ unknown deployment is a `404`. The answer is `202` with the deployment.
 
 Rules for `ref`:
 
-- `dev`: `ref` is required (branch, tag, or commit) and must exist in the repository.
+- `dev`: `ref` is a branch, tag, or commit and must exist in the repository. A branch environment without a `ref` deploys its own branch.
+- The deployments of a branch environment belong to the branch: the list of the deployments, the rollback and the cancel stay inside the branch.
 - `preview`: `ref` is ignored or must be `main`. The desired state is the HEAD of `main`.
 - `beta`: `ref` is ignored or must be the newest beta tag. The desired state is the newest tag matching `v*-beta.*`.
 - A deployment to a SHA that is already running healthily is a no-op and returns the existing deployment.
@@ -162,6 +186,9 @@ Uniform format:
 | `reserved_name` | 409 | Name is reserved |
 | `project_exists` | 409 | Project already exists |
 | `conflict` | 409 | State does not allow the action |
+| `invalid_branch` | 400 | The branch violates the naming rules |
+| `branch_not_allowed` | 400 | A branch is only allowed for a dev environment |
+| `branch_conflict` | 409 | The slug of the branch is already used by another branch of the project |
 | `ref_not_allowed` | 409 | Ref is not selectable in this environment |
 | `repo_unreadable` | 424 | Repository not readable; usually the deploy key is missing |
 | `policy_violation` | 422 | Compose file violates the policy; `details.violations` lists service, rule, and value |
@@ -177,7 +204,7 @@ Build, start, and health errors are not HTTP errors of the deployment: the call 
 ## Quotas and rate limits
 
 - Per token: 120 read calls and 20 write calls per minute.
-- Per project: at most 3 environments, 50 deployments per day.
+- Per project: at most 3 environments of a kind without a branch, 50 deployments per day. The branch environments are counted separately.
 - Per token: at most 50 projects.
 - Per stack: at most 10 services, 6 replicas total.
 - Disk: from 92% fill level, new deployments are rejected with `quota_exceeded`.
@@ -191,9 +218,9 @@ The MCP server (`aiploy mcp`, stdio) maps the REST endpoints as tools:
 | `aiploy_project_create` | `name`, `repo_url`, `default_branch?` | `POST /projects` |
 | `aiploy_project_verify` | `project` | `POST /projects/{p}/verify` |
 | `aiploy_project_list` | – | `GET /projects` |
-| `aiploy_env_create` | `project`, `env` | `POST …/environments/{env}` |
+| `aiploy_env_create` | `project`, `env`, `branch?` | `POST …/environments/{env}` (a branch environment: `env` is `dev` and `branch` is set) |
 | `aiploy_env_deploy` | `project`, `env`, `ref?` | `POST …/deployments` |
-| `aiploy_env_status` | `project`, `env` | `GET …/environments/{env}` |
+| `aiploy_env_status` | `project`, `env` | `GET …/environments/{env}` (`env` may be `dev-<slug>`) |
 | `aiploy_deployment_status` | `deployment_id` | `GET /deployments/{id}` |
 | `aiploy_deployment_cancel` | `deployment_id` | `POST /deployments/{id}/cancel` |
 | `aiploy_env_logs` | `project`, `env`, `stream`, `tail?`, `service?` | `GET /deployments/{id}/logs` or last deployment logs |

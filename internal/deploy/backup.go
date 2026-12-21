@@ -258,12 +258,12 @@ func (m *Manager) RestoreBackup(project, snapshotID string) error {
 	// The containers of the blue-green slots go away: the volume belongs to
 	// the base stack and the slots are replaced by the redeployment.
 	for _, slot := range []string{slotA, slotB} {
-		m.removeSlotContainers(project, "beta", slot)
+		m.removeSlotContainers(project, "beta", "", slot)
 	}
 	// Stack anhalten
-	overridePath := baseOverridePath(m.cfg, project, "beta")
-	repoDir := m.checkoutDir(project, "beta")
-	args := []string{"compose", "-p", baseProjectName(project, "beta"), "--project-directory", repoDir, "-f", filepath.Join(repoDir, proj.ComposePath)}
+	overridePath := baseOverridePath(m.cfg, project, "beta", "")
+	repoDir := m.checkoutDir(project, "beta", "")
+	args := []string{"compose", "-p", baseProjectName(project, "beta", ""), "--project-directory", repoDir, "-f", filepath.Join(repoDir, proj.ComposePath)}
 	if _, err := os.Stat(overridePath); err == nil {
 		args = append(args, "-f", overridePath)
 	}
@@ -294,7 +294,7 @@ func (m *Manager) RestoreBackup(project, snapshotID string) error {
 	_ = dump.Wait()
 
 	// Redeploy the environment (target state), source rollback with stored images.
-	good, hasGood := m.st.LastGoodDeployment(project, "beta")
+	good, hasGood := m.st.LastGoodDeployment(project, "beta", "")
 	depRef := env.DesiredRef
 	depSHA := env.DesiredSHA
 	imageRefs := ""
@@ -318,7 +318,7 @@ func (m *Manager) RestoreBackup(project, snapshotID string) error {
 		return err
 	}
 	// The redeployment replaces the deployments that are still active.
-	if err := m.SupersedeOlder(project, "beta", newDep.ID); err != nil {
+	if err := m.SupersedeOlder(project, "beta", "", newDep.ID); err != nil {
 		return err
 	}
 	go m.RunDeployment(newDep.ID)

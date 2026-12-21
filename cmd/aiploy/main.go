@@ -158,7 +158,7 @@ func usage() {
   aiploy project create <name> <repo-url> [branch]
   aiploy project list
   aiploy project verify <name>
-  aiploy env create <projekt> <dev|preview|beta>
+  aiploy env create <projekt> <dev|preview|beta> [branch]
   aiploy env status <projekt> <env>
   aiploy env deploy <projekt> <env> [ref]
   aiploy env logs <projekt> <env> [service] [--build]
@@ -261,9 +261,15 @@ func envCLI(c *Client, args []string) error {
 	switch args[0] {
 	case "create":
 		if len(args) < 3 {
-			return fmt.Errorf("env create <projekt> <env>")
+			return fmt.Errorf("env create <projekt> <env> [branch]")
 		}
-		m, _, err := c.call("POST", "/v1/projects/"+args[1]+"/environments/"+args[2], map[string]any{})
+		body := map[string]any{}
+		if len(args) > 3 {
+			// A branch environment has its own URL: POST .../environments/dev
+			// with {"branch": "feature/x"}.
+			body["branch"] = args[3]
+		}
+		m, _, err := c.call("POST", "/v1/projects/"+args[1]+"/environments/"+args[2], body)
 		if err == nil {
 			printJSON(m)
 		}

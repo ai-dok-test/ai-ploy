@@ -298,7 +298,7 @@ func (f *pipelineFixture) seed(project, kind, state string) store.Environment {
 	}); err != nil {
 		f.t.Fatalf("create project: %v", err)
 	}
-	env, err := f.st.CreateEnvironment(project, kind, "lan")
+	env, err := f.st.CreateEnvironment(project, kind, "", "lan")
 	if err != nil {
 		f.t.Fatalf("create environment: %v", err)
 	}
@@ -306,7 +306,7 @@ func (f *pipelineFixture) seed(project, kind, state string) store.Environment {
 	if err := f.st.UpdateEnvironment(env); err != nil {
 		f.t.Fatalf("update environment: %v", err)
 	}
-	repoDir := f.mgr.checkoutDir(project, kind)
+	repoDir := f.mgr.checkoutDir(project, kind, "")
 	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o750); err != nil {
 		f.t.Fatalf("mkdir checkout: %v", err)
 	}
@@ -352,10 +352,16 @@ func (f *pipelineFixture) environment(project, kind string) store.Environment {
 	return e
 }
 
-// deployments lists the deployments of an environment.
+// deployments lists the deployments of an environment (the default one).
 func (f *pipelineFixture) deployments(project, kind string) []store.Deployment {
 	f.t.Helper()
-	deps, err := f.st.ListDeployments(project, kind, 50)
+	return f.branchDeployments(project, kind, "")
+}
+
+// branchDeployments lists the deployments of a branch environment.
+func (f *pipelineFixture) branchDeployments(project, kind, branch string) []store.Deployment {
+	f.t.Helper()
+	deps, err := f.st.ListDeployments(project, kind, branch, 50)
 	if err != nil {
 		f.t.Fatalf("list deployments: %v", err)
 	}
@@ -659,7 +665,7 @@ func TestSupersedeOlderStopsRunningDeployment(t *testing.T) {
 	<-buildStarted
 
 	depB := f.newDeployment("shop", "dev", "main", "agent")
-	if err := f.mgr.SupersedeOlder("shop", "dev", depB.ID); err != nil {
+	if err := f.mgr.SupersedeOlder("shop", "dev", "", depB.ID); err != nil {
 		t.Fatalf("supersede: %v", err)
 	}
 	<-doneA

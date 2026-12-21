@@ -18,11 +18,12 @@ const testDSN = "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
 // testTokenFull is the plaintext of the token in the v1 fixture.
 const testTokenFull = "aip_abc123_d0odbeef"
 
-// testMigration3 is a test-only migration that really changes the schema.
-// The production migrations are version 1 (the baseline) and version 2 (the
-// active slot of the blue-green deployment).
-var testMigration3 = migration{
-	Version: 3,
+// testMigration4 is a test-only migration that really changes the schema.
+// The production migrations are version 1 (the baseline), version 2 (the
+// active slot of the blue-green deployment) and version 3 (the branch of an
+// environment).
+var testMigration4 = migration{
+	Version: 4,
 	Name:    "test-project-notes",
 	Stmts: []string{
 		`ALTER TABLE projects ADD COLUMN notes TEXT DEFAULT ''`,
@@ -30,9 +31,9 @@ var testMigration3 = migration{
 	},
 }
 
-// extendedMigrations is the production list plus the test-only version 3.
+// extendedMigrations is the production list plus the test-only version 4.
 func extendedMigrations() []migration {
-	return []migration{migrations[0], migrations[1], testMigration3}
+	return []migration{migrations[0], migrations[1], migrations[2], testMigration4}
 }
 
 type versionRow struct {
@@ -230,13 +231,15 @@ func TestMigrationV1ToV2KeepsData(t *testing.T) {
 
 	checkFixtureData(t, st)
 
-	// version 2 and 3 are recorded, version 1 (the legacy stamp) as well
+	// the versions 2, 3 and 4 are recorded, version 1 (the legacy stamp) as well
 	rows := versionRows(t, dbPath)
-	if len(rows) != 3 || rows[0].version != 1 || rows[1].version != 2 || rows[2].version != 3 {
+	if len(rows) != 4 || rows[0].version != 1 || rows[1].version != 2 || rows[2].version != 3 || rows[3].version != 4 {
 		t.Fatalf("unexpected version rows: %+v", rows)
 	}
-	if rows[0].appliedAt == "" || rows[1].appliedAt == "" || rows[2].appliedAt == "" {
-		t.Fatalf("missing applied_at: %+v", rows)
+	for _, r := range rows {
+		if r.appliedAt == "" {
+			t.Fatalf("missing applied_at: %+v", rows)
+		}
 	}
 
 	// the schema change of version 2 is visible
@@ -244,11 +247,15 @@ func TestMigrationV1ToV2KeepsData(t *testing.T) {
 		t.Fatal("column active_slot of migration 2 is missing")
 	}
 	// the schema change of version 3 is visible
+	if !hasColumn(t, dbPath, "environments", "branch") {
+		t.Fatal("column branch of migration 3 is missing")
+	}
+	// the schema change of version 4 is visible
 	if !hasColumn(t, dbPath, "projects", "notes") {
-		t.Fatal("column notes of migration 3 is missing")
+		t.Fatal("column notes of migration 4 is missing")
 	}
 	if !hasTable(t, dbPath, "project_notes") {
-		t.Fatal("table project_notes of migration 3 is missing")
+		t.Fatal("table project_notes of migration 4 is missing")
 	}
 
 	// the backup holds the state before the migration
@@ -264,7 +271,7 @@ func TestMigrationV1ToV2KeepsData(t *testing.T) {
 	}
 	defer bak.Close()
 	bakRows := versionRows(t, copyPath)
-	if len(bakRows) != 2 || bakRows[0].version != 1 || bakRows[1].version != 2 {
+	if len(bakRows) != 3 || bakRows[0].version != 1 || bakRows[1].version != 2 || bakRows[2].version != 3 {
 		t.Fatalf("backup has unexpected version rows: %+v", bakRows)
 	}
 	checkFixtureData(t, bak)
@@ -286,8 +293,8 @@ func TestMigrationSecondStartIsNoop(t *testing.T) {
 
 	before := backups(t, dir)
 	rowsBefore := versionRows(t, dbPath)
-	if len(before) != 2 {
-		t.Fatalf("expected exactly two backups, got %v", before)
+	if len(before) != 3 {
+		t.Fatalf("expected exactly three backups, got %v", before)
 	}
 
 	st2, err := openWith(dbPath, keyPath, extendedMigrations())
@@ -331,7 +338,7 @@ func TestMigrationRefusesNewerSchema(t *testing.T) {
 	if _, err := db.Exec(schemaMigrationsDDL); err != nil {
 		t.Fatal(err)
 	}
-	for v := 1; v <= 4; v++ {
+	for v := 1; v <= 5; v++ {
 		if _, err := db.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)`, v, "2026-01-01T00:00:00Z"); err != nil {
 			t.Fatal(err)
 		}
@@ -346,7 +353,7 @@ func TestMigrationRefusesNewerSchema(t *testing.T) {
 		t.Fatal("expected an error for a newer schema")
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, "version 4") || !strings.Contains(msg, "version 3") {
+	if !strings.Contains(msg, "version 5") || !strings.Contains(msg, "version 4") {
 		t.Fatalf("error does not name both versions: %v", err)
 	}
 	if !strings.Contains(msg, "too old") {
@@ -380,11 +387,13 @@ func TestMigrationFreshDatabase(t *testing.T) {
 	defer st.Close()
 
 	rows := versionRows(t, dbPath)
-	if len(rows) != 2 || rows[0].version != 1 || rows[1].version != 2 {
+	if len(rows) != 3 || rows[0].version != 1 || rows[1].version != 2 || rows[2].version != 3 {
 		t.Fatalf("unexpected version rows: %+v", rows)
 	}
-	if rows[0].appliedAt == "" || rows[1].appliedAt == "" {
-		t.Fatalf("missing applied_at: %+v", rows)
+	for _, r := range rows {
+		if r.appliedAt == "" {
+			t.Fatalf("missing applied_at: %+v", rows)
+		}
 	}
 	if b := backups(t, dir); len(b) != 0 {
 		t.Fatalf("a fresh database must not create a backup: %v", b)
@@ -399,6 +408,147 @@ func TestMigrationFreshDatabase(t *testing.T) {
 	}
 	if ddl != "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)" {
 		t.Fatalf("unexpected schema_migrations DDL: %q", ddl)
+	}
+}
+
+// v2Fixture creates a database as a binary with the migration framework and
+// the version 2 (the active slot) would have left it: the tables of the
+// baseline, the column of the active slot and the bookkeeping table with the
+// versions 1 and 2.
+func v2Fixture(t *testing.T, dbPath, keyPath string) []byte {
+	t.Helper()
+	key := writeMasterKey(t, keyPath)
+
+	db, err := sql.Open("sqlite", dbPath+testDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, q := range migrations[0].Stmts {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("fixture ddl: %v", err)
+		}
+	}
+	if _, err := db.Exec(`ALTER TABLE environments ADD COLUMN active_slot TEXT DEFAULT ''`); err != nil {
+		t.Fatalf("fixture active_slot: %v", err)
+	}
+	ts := "2026-02-01T00:00:00Z"
+	if _, err := db.Exec(`INSERT INTO environments(id,project,kind,state,current_deployment_id,last_good_deployment_id,desired_ref,desired_sha,pinned_sha,port,active_slot,web_service,access_mode,access_hash,created_at,destroyed_at,last_activity_at,last_error_code,last_error_message) VALUES('env_2','shop','dev','ready','dep_2','dep_2','main','sha2','',8080,'a','web','token','',?,'',?,'','')`, ts, ts); err != nil {
+		t.Fatalf("fixture environments: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO deployments(id,project,env,ref,sha,source,state,phase,error_code,error_message,error_details,build_log_path,image_refs,triggered_by,started_at,finished_at) VALUES('dep_2','shop','dev','main','sha2','agent','succeeded','','','','','','','tok_abc123',?,?)`, ts, ts); err != nil {
+		t.Fatalf("fixture deployments: %v", err)
+	}
+	if _, err := db.Exec(schemaMigrationsDDL); err != nil {
+		t.Fatal(err)
+	}
+	for v := 1; v <= 2; v++ {
+		if _, err := db.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)`, v, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return key
+}
+
+// TestMigrationV2ToV3AddsBranch: the migration to version 3 rebuilds the
+// table of the environments with the branch. The data stays intact, two dev
+// environments of a project with different branches are possible and a
+// duplicate is not.
+func TestMigrationV2ToV3AddsBranch(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "aiploy.db")
+	keyPath := filepath.Join(dir, "master.key")
+	v2Fixture(t, dbPath, keyPath)
+
+	st, err := openWith(dbPath, keyPath, migrations)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+
+	// The column exists and the data is intact.
+	if !hasColumn(t, dbPath, "environments", "branch") {
+		t.Fatal("column branch of migration 3 is missing")
+	}
+	e, ok := st.EnvironmentByKind("shop", "dev")
+	if !ok {
+		t.Fatal("the environment of the v2 database is lost")
+	}
+	if e.ID != "env_2" || e.Port != 8080 || e.ActiveSlot != "a" || e.Branch != "" {
+		t.Fatalf("the environment lost a column: %+v", e)
+	}
+	d, ok := st.DeploymentByID("dep_2")
+	if !ok || d.SHA != "sha2" || d.Branch != "" {
+		t.Fatalf("the deployment is lost: %+v ok=%v", d, ok)
+	}
+	// The backup of the state before the migration is there.
+	if _, err := os.Stat(dbPath + ".bak-2"); err != nil {
+		t.Fatalf("backup missing: %v", err)
+	}
+	// The versions 1, 2 and 3 are recorded.
+	rows := versionRows(t, dbPath)
+	if len(rows) != 3 || rows[0].version != 1 || rows[1].version != 2 || rows[2].version != 3 {
+		t.Fatalf("unexpected version rows: %+v", rows)
+	}
+
+	// Two dev environments of the project with different branches are
+	// possible, a duplicate is not.
+	if _, err := st.CreateEnvironment("shop", "dev", "feature/x", "lan"); err != nil {
+		t.Fatalf("create branch environment: %v", err)
+	}
+	if _, err := st.CreateEnvironment("shop", "dev", "feature/y", "lan"); err != nil {
+		t.Fatalf("create second branch environment: %v", err)
+	}
+	// The constraint of the table is (project, kind, branch): a second row
+	// with the same identity is not possible.
+	if _, err := st.db.Exec(`INSERT INTO environments(id,project,kind,branch,state) VALUES('env_dup','shop','dev','feature/x','creating')`); err == nil {
+		t.Error("a duplicate (project, kind, branch) was accepted")
+	}
+	// The default environment is still there.
+	if _, ok := st.EnvironmentByKind("shop", "dev"); !ok {
+		t.Error("the default environment is gone")
+	}
+	// The branch environments are found by their branch and by their slug.
+	br, ok := st.EnvironmentByBranch("shop", "dev", "feature/x")
+	if !ok || br.Branch != "feature/x" {
+		t.Fatalf("the branch environment is not found: %+v ok=%v", br, ok)
+	}
+	sl, ok := st.EnvironmentBySlug("shop", "dev", "feature-y")
+	if !ok || sl.Branch != "feature/y" {
+		t.Fatalf("the branch environment is not found by its slug: %+v ok=%v", sl, ok)
+	}
+	// The deployments of the branches are separate.
+	deps, err := st.ListDeployments("shop", "dev", "feature/x", 10)
+	if err != nil {
+		t.Fatalf("list deployments: %v", err)
+	}
+	if len(deps) != 0 {
+		t.Errorf("the branch environment has %d deployment(s), want none", len(deps))
+	}
+	deps, err = st.ListDeployments("shop", "dev", "", 10)
+	if err != nil {
+		t.Fatalf("list deployments: %v", err)
+	}
+	if len(deps) != 1 {
+		t.Errorf("the default environment has %d deployment(s), want 1", len(deps))
+	}
+
+	// A second start is a no-op.
+	before := backups(t, dir)
+	rowsBefore := versionRows(t, dbPath)
+	st.Close()
+	st2, err := openWith(dbPath, keyPath, migrations)
+	if err != nil {
+		t.Fatalf("second open: %v", err)
+	}
+	defer st2.Close()
+	after := backups(t, dir)
+	if len(after) != len(before) {
+		t.Fatalf("second start created a backup: %v -> %v", before, after)
+	}
+	rowsAfter := versionRows(t, dbPath)
+	if len(rowsAfter) != len(rowsBefore) {
+		t.Fatalf("version rows changed: %+v -> %+v", rowsBefore, rowsAfter)
 	}
 }
 
@@ -439,7 +589,7 @@ func TestMigrationV1ToV2AddsActiveSlot(t *testing.T) {
 		t.Fatalf("active slot = %q, want a", e2.ActiveSlot)
 	}
 	rows := versionRows(t, dbPath)
-	if len(rows) != 2 || rows[0].version != 1 || rows[1].version != 2 {
+	if len(rows) != 3 || rows[0].version != 1 || rows[1].version != 2 || rows[2].version != 3 {
 		t.Fatalf("unexpected version rows: %+v", rows)
 	}
 	// A second start is a no-op: no new backup, same version rows.
@@ -528,10 +678,10 @@ func TestMigrationConcurrentOpen(t *testing.T) {
 		}
 	}
 	rows := versionRows(t, dbPath)
-	if len(rows) != 3 || rows[0].version != 1 || rows[1].version != 2 || rows[2].version != 3 {
+	if len(rows) != 4 || rows[0].version != 1 || rows[1].version != 2 || rows[2].version != 3 || rows[3].version != 4 {
 		t.Fatalf("unexpected version rows: %+v", rows)
 	}
-	if b := backups(t, dir); len(b) != 2 {
+	if b := backups(t, dir); len(b) != 3 {
 		t.Fatalf("unexpected backups: %v", b)
 	}
 }
@@ -553,12 +703,12 @@ func TestLegacyDatabaseStampedWithoutBackup(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 	rows := versionRows(t, dbPath)
-	if len(rows) != 2 || rows[0].version != 1 || rows[1].version != 2 {
+	if len(rows) != 3 || rows[0].version != 1 || rows[1].version != 2 || rows[2].version != 3 {
 		t.Fatalf("legacy database not stamped: %+v", rows)
 	}
-	// The backup of the migration to version 2 is there, the stamp itself
-	// did not create one.
-	if b := backups(t, dir); len(b) != 1 {
+	// The backups of the migrations to version 2 and 3 are there, the stamp
+	// itself did not create one.
+	if b := backups(t, dir); len(b) != 2 {
 		t.Fatalf("unexpected backups: %v", b)
 	}
 	checkFixtureData(t, st)
@@ -573,7 +723,7 @@ func TestLegacyDatabaseStampedWithoutBackup(t *testing.T) {
 	if len(rows2) != len(rows) || rows2[0] != rows[0] {
 		t.Fatalf("second start changed the version rows: %+v -> %+v", rows, rows2)
 	}
-	if b := backups(t, dir); len(b) != 1 {
+	if b := backups(t, dir); len(b) != 2 {
 		t.Fatalf("the second start created a backup: %v", b)
 	}
 }

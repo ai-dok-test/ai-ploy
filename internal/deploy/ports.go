@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"aiploy/internal/proxy"
+	"aiploy/internal/store"
 )
 
 // The web service is published on an ephemeral host port (the generated
@@ -62,9 +63,9 @@ func (m *Manager) RefreshPorts() (int, error) {
 		}
 		// The deployment pipeline holds this lock for a whole deployment and
 		// writes the port itself.
-		lock := m.envLock(e.Project + "/" + e.Kind)
+		lock := m.envLock(e.Project + "/" + e.Kind + "/" + e.Branch)
 		lock.Lock()
-		n, err := m.refreshEnvPort(e.Project, e.Kind)
+		n, err := m.refreshEnvPort(e.Project, e.Kind, e.Branch)
 		lock.Unlock()
 		if err != nil {
 			return updated, err
@@ -82,15 +83,15 @@ func (m *Manager) RefreshPorts() (int, error) {
 // refreshEnvPort updates the stored port of one environment. The environment
 // is read again (it may have changed while we waited for the lock). It returns
 // 1 when the port was changed.
-func (m *Manager) refreshEnvPort(project, kind string) (int, error) {
-	e, ok := m.st.EnvironmentByKind(project, kind)
+func (m *Manager) refreshEnvPort(project, kind, branch string) (int, error) {
+	e, ok := m.st.EnvironmentByBranch(project, kind, branch)
 	if !ok {
 		return 0, nil
 	}
 	if e.WebService == "" || !portRefreshEligible(e.State) {
 		return 0, nil
 	}
-	port, ok := m.publishedPort(project, kind, e.WebService, e.ActiveSlot)
+	port, ok := m.publishedPort(project, kind, branch, e.WebService, e.ActiveSlot)
 	if !ok {
 		// Stack not running or service gone: keep the stored port.
 		return 0, nil
@@ -127,8 +128,8 @@ var containerIDRE = regexp.MustCompile(`^[a-f0-9]{12,}$`)
 //
 // The second return value is false when the port cannot be determined (stack
 // not running, service gone, unparsable output, ambiguous mappings).
-func (m *Manager) publishedPort(project, kind, service, slot string) (int, bool) {
-	id, ok := m.containerID(project, kind, service, slot)
+func (m *Manager) publishedPort(project, kind, branch, service, slot string) (int, bool) {
+	id, ok := m.containerID(project, kind, branch, service, slot)
 	if !ok {
 		return 0, false
 	}
@@ -138,7 +139,7 @@ func (m *Manager) publishedPort(project, kind, service, slot string) (int, bool)
 	}
 	// The manifest knows the container port of the web service. It is only
 	// needed to pick the right mapping when several ports are published.
-	if mf, err := m.loadManifest(m.checkoutDir(project, kind)); err == nil {
+	if mf, err := m.loadManifest(m.checkoutDir(project, kind, branch)); err == nil {
 		for _, mp := range mappings {
 			if mp.containerPort == mf.Port && mp.proto == "tcp" {
 				return mp.hostPort, true
@@ -168,7 +169,7 @@ func (m *Manager) publishedPort(project, kind, service, slot string) (int, bool)
 //
 // A stack that runs in place keeps the old behaviour: the first container of
 // the service is used (the policy allows up to three replicas).
-func (m *Manager) containerID(project, kind, service, slot string) (string, bool) {
+func (m *Manager) containerID(project, kind, branch, service, slot string) (string, bool) {
 	args := []string{"ps", "-q"}
 	if slot != "" {
 		args = append(args,
@@ -176,9 +177,14 @@ func (m *Manager) containerID(project, kind, service, slot string) (string, bool
 			"--filter", "label=aiploy.env="+kind,
 			"--filter", "label=aiploy.slot="+slot,
 			"--filter", "label=com.docker.compose.service="+service)
+		if slug := store.BranchSlug(branch); slug != "" {
+			// The slots of the branches of a project are separate
+			// containers.
+			args = append(args, "--filter", "label=aiploy.branch="+slug)
+		}
 	} else {
 		args = append(args,
-			"--filter", "label=com.docker.compose.project="+baseProjectName(project, kind),
+			"--filter", "label=com.docker.compose.project="+baseProjectName(project, kind, branch),
 			"--filter", "label=com.docker.compose.service="+service)
 	}
 	out, err := runCmd(nil, "", "docker", args...)

@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"aiploy/internal/config"
 	"aiploy/internal/proxy"
 	"aiploy/internal/store"
 )
@@ -137,7 +136,7 @@ func (p *monitorPass) environment(e store.Environment) {
 	}
 	// A deployment that is queued or running owns the environment: the pass
 	// must not race it.
-	if p.mgr.deploymentInFlight(e.Project, e.Kind) {
+	if p.mgr.deploymentInFlight(e.Project, e.Kind, e.Branch) {
 		return
 	}
 	lock := p.mgr.envLock(e.Project + "/" + e.Kind)
@@ -151,13 +150,13 @@ func (p *monitorPass) environment(e store.Environment) {
 	// Docker assigns a new host port on every container start: the stored
 	// port can be stale and the probe would hit a dead port. The proxy
 	// configuration is reloaded when the port changed.
-	if n, err := p.mgr.refreshEnvPort(e.Project, e.Kind); err != nil {
+	if n, err := p.mgr.refreshEnvPort(e.Project, e.Kind, e.Branch); err != nil {
 		log.Printf("monitor: %s/%s: refreshing the port failed: %v", e.Project, e.Kind, err)
 	} else if n > 0 {
 		p.reloadProxy()
 	}
 	// The environment may have changed while the port was refreshed.
-	cur, ok := p.mgr.st.EnvironmentByKind(e.Project, e.Kind)
+	cur, ok := p.mgr.st.EnvironmentByBranch(e.Project, e.Kind, e.Branch)
 	if !ok || cur.State != envStateReady || cur.Port <= 0 || cur.WebService == "" {
 		return
 	}
@@ -187,10 +186,10 @@ func (p *monitorPass) environment(e store.Environment) {
 // root path is used.
 func (p *monitorPass) probe(e store.Environment) (int, error) {
 	path := "/"
-	if mf, err := p.mgr.loadManifest(p.mgr.checkoutDir(e.Project, e.Kind)); err == nil && mf.Health.Path != "" {
+	if mf, err := p.mgr.loadManifest(p.mgr.checkoutDir(e.Project, e.Kind, e.Branch)); err == nil && mf.Health.Path != "" {
 		path = mf.Health.Path
 	}
-	host := config.EnvHost(e.Project, e.Kind, p.mgr.cfg.Domain)
+	host := e.Host(p.mgr.cfg.Domain)
 	client := &http.Client{Timeout: 3 * time.Second}
 	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d%s", e.Port, path), nil)
 	if err != nil {
@@ -246,7 +245,7 @@ func (p *monitorPass) notify(e store.Environment, failures int, message string) 
 		Event:    "env.degraded",
 		Project:  e.Project,
 		Env:      e.Kind,
-		URL:      config.EnvURL(e.Project, e.Kind, p.mgr.cfg.Domain),
+		URL:      e.URL(p.mgr.cfg.Domain),
 		Failures: failures,
 		Error:    message,
 		TS:       time.Now().UTC().Format(time.RFC3339),
@@ -282,11 +281,11 @@ func (p *monitorPass) rollback(e store.Environment) {
 	if e.Kind != "preview" && e.Kind != "beta" {
 		return
 	}
-	good, ok := p.mgr.st.LastGoodDeployment(e.Project, e.Kind)
+	good, ok := p.mgr.st.LastGoodDeployment(e.Project, e.Kind, e.Branch)
 	if !ok || good.ID == e.CurrentDeploymentID {
 		return
 	}
-	id, started := p.mgr.startRollbackToLastGood(e.Project, e.Kind, "monitor")
+	id, started := p.mgr.startRollbackToLastGood(e.Project, e.Kind, e.Branch, "monitor")
 	if !started {
 		log.Printf("monitor: %s/%s: the rollback was not started", e.Project, e.Kind)
 		return
@@ -309,8 +308,8 @@ func (p *monitorPass) reloadProxy() {
 
 // deploymentInFlight reports whether a deployment of the environment is
 // queued or running.
-func (m *Manager) deploymentInFlight(project, kind string) bool {
-	deps, err := m.st.ListDeployments(project, kind, 50)
+func (m *Manager) deploymentInFlight(project, kind, branch string) bool {
+	deps, err := m.st.ListDeployments(project, kind, branch, 50)
 	if err != nil {
 		return false
 	}

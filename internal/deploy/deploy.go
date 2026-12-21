@@ -149,18 +149,18 @@ func projectRepoURL(m *Manager, name string) string {
 	return ""
 }
 
-func (m *Manager) checkoutDir(project, env string) string {
-	return filepath.Join(m.cfg.WorkDir(), project, env, "repo")
+func (m *Manager) checkoutDir(project, kind, branch string) string {
+	return filepath.Join(envWorkDir(m.cfg, project, kind, branch), "repo")
 }
 
-func (m *Manager) ensureCheckout(project, envName, repoURL string) error {
-	return m.ensureCheckoutCtx(context.Background(), project, envName, repoURL)
+func (m *Manager) ensureCheckout(project, kind, branch, repoURL string) error {
+	return m.ensureCheckoutCtx(context.Background(), project, kind, branch, repoURL)
 }
 
 // ensureCheckoutCtx clones or updates the checkout of an environment. The git
 // commands stop when the context is canceled.
-func (m *Manager) ensureCheckoutCtx(ctx context.Context, project, envName, repoURL string) error {
-	dir := m.checkoutDir(project, envName)
+func (m *Manager) ensureCheckoutCtx(ctx context.Context, project, kind, branch, repoURL string) error {
+	dir := m.checkoutDir(project, kind, branch)
 	gitEnv := m.gitEnv(project)
 	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
 		if out, err := runCmdC(ctx, gitEnv, dir, "git", "fetch", "origin", "--tags", "--prune"); err != nil {
@@ -188,17 +188,17 @@ func tailLines(s string, n int) string {
 	return strings.Join(lines, "\n")
 }
 
-func (m *Manager) resolveRef(project, envName, ref string) (string, error) {
-	return m.resolveRefCtx(context.Background(), project, envName, ref)
+func (m *Manager) resolveRef(project, kind, branch, ref string) (string, error) {
+	return m.resolveRefCtx(context.Background(), project, kind, branch, ref)
 }
 
 // resolveRefCtx resolves a ref to a commit. The git command stops when the
 // context is canceled.
-func (m *Manager) resolveRefCtx(ctx context.Context, project, envName, ref string) (string, error) {
+func (m *Manager) resolveRefCtx(ctx context.Context, project, kind, branch, ref string) (string, error) {
 	if strings.HasPrefix(ref, "-") {
 		return "", fmt.Errorf("ref must not start with -")
 	}
-	dir := m.checkoutDir(project, envName)
+	dir := m.checkoutDir(project, kind, branch)
 	gitEnv := m.gitEnv(project)
 	// Remote first: the local branch in the checkout is a stale clone state.
 	for _, cand := range []string{"origin/" + ref, ref, "refs/tags/" + ref, "refs/heads/" + ref} {
@@ -313,7 +313,7 @@ type resolvedService struct {
 // composeArgs builds the compose arguments of the base stack of an
 // environment.
 func (m *Manager) composeArgs(project *store.Project, env *store.Environment, repoDir, overridePath, envFile string, withOverride bool) []string {
-	return composeArgsNamed(baseProjectName(project.Name, env.Kind), project.ComposePath, repoDir, overridePath, envFile, withOverride)
+	return composeArgsNamed(baseProjectName(project.Name, env.Kind, env.Branch), project.ComposePath, repoDir, overridePath, envFile, withOverride)
 }
 
 // composeArgsNamed builds the compose arguments of a project with a given
@@ -332,11 +332,11 @@ func composeArgsNamed(projectName, composePath, repoDir, overridePath, envFile s
 
 // slotComposeArgs builds the compose arguments of a blue-green slot.
 func (m *Manager) slotComposeArgs(project *store.Project, env *store.Environment, slot, repoDir, overridePath, envFile string, withOverride bool) []string {
-	return composeArgsNamed(slotProjectName(project.Name, env.Kind, slot), project.ComposePath, repoDir, overridePath, envFile, withOverride)
+	return composeArgsNamed(slotProjectName(project.Name, env.Kind, env.Branch, slot), project.ComposePath, repoDir, overridePath, envFile, withOverride)
 }
 
 func (m *Manager) writeEnvFile(project *store.Project, env *store.Environment) (string, error) {
-	dir := envWorkDir(m.cfg, project.Name, env.Kind)
+	dir := envWorkDir(m.cfg, project.Name, env.Kind, env.Branch)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return "", err
 	}
@@ -422,7 +422,7 @@ func writeServiceCommon(b *strings.Builder, svc map[string]any, dnsAddr string) 
 // SHA-tagged image and is therefore recreated with every deployment: that
 // is the accepted exception of the plan.
 func (m *Manager) renderBaseOverride(project *store.Project, env *store.Environment, mf Manifest, resolved map[string]map[string]any, sha string, imageRefs map[string]string, dnsAddr string) string {
-	projName := baseProjectName(project.Name, env.Kind)
+	projName := baseProjectName(project.Name, env.Kind, env.Branch)
 	short := shortSHA(sha)
 	var b strings.Builder
 	b.WriteString("name: " + projName + "\nservices:\n")
@@ -439,6 +439,9 @@ func (m *Manager) renderBaseOverride(project *store.Project, env *store.Environm
 		b.WriteString("    labels:\n")
 		b.WriteString("      aiploy.project: " + project.Name + "\n")
 		b.WriteString("      aiploy.env: " + env.Kind + "\n")
+		if slug := env.Slug(); slug != "" {
+			b.WriteString("      aiploy.branch: " + slug + "\n")
+		}
 		if isWeb {
 			b.WriteString("      aiploy.deployment: " + short + "\n")
 		}
@@ -446,7 +449,7 @@ func (m *Manager) renderBaseOverride(project *store.Project, env *store.Environm
 		b.WriteString("    environment:\n")
 		b.WriteString("      AIPLOY_PROJECT: " + project.Name + "\n")
 		b.WriteString("      AIPLOY_ENV: " + env.Kind + "\n")
-		b.WriteString("      AIPLOY_URL: " + config.EnvURL(project.Name, env.Kind, m.cfg.Domain) + "\n")
+		b.WriteString("      AIPLOY_URL: " + env.URL(m.cfg.Domain) + "\n")
 		if isWeb {
 			b.WriteString("      AIPLOY_COMMIT: " + sha + "\n")
 		}
@@ -493,7 +496,7 @@ func (m *Manager) RunDeployment(depID string) {
 		m.cancels.unregister(depID)
 	}()
 
-	lock := m.envLock(dep.Project + "/" + dep.Env)
+	lock := m.envLock(dep.Project + "/" + dep.Env + "/" + dep.Branch)
 	lock.Lock()
 	defer lock.Unlock()
 
@@ -526,7 +529,7 @@ func (m *Manager) RunDeployment(depID string) {
 		failDeployment(m.st, &dep, "project_not_found", "Project not found", "")
 		return
 	}
-	env, ok := m.st.EnvironmentByKind(dep.Project, dep.Env)
+	env, ok := m.st.EnvironmentByBranch(dep.Project, dep.Env, dep.Branch)
 	if !ok {
 		failDeployment(m.st, &dep, "environment_not_found", "Environment not found", "")
 		return
@@ -553,20 +556,20 @@ func (m *Manager) RunDeployment(depID string) {
 			// slot. The new slot keeps running (it is healthy), it is
 			// removed by the next deployment.
 			if bg.switched {
-				m.revertRoute(dep.Project, dep.Env, origEnv.Port, origEnv.ActiveSlot)
+				m.revertRoute(dep.Project, dep.Env, dep.Branch, origEnv.Port, origEnv.ActiveSlot)
 				bg.keepSlot = true
 			}
 			// The old slot keeps serving: the environment stays ready and
 			// the error is recorded. The new slot goes away, unless it is
 			// the slot of a failed switch (both slots keep running then).
 			if bg.started && !bg.keepSlot {
-				m.removeSlotContainers(dep.Project, dep.Env, bg.slot)
+				m.removeSlotContainers(dep.Project, dep.Env, dep.Branch, bg.slot)
 				if bg.ownNetwork {
-					m.removeSlotNetwork(dep.Project, dep.Env, bg.slot)
+					m.removeSlotNetwork(dep.Project, dep.Env, dep.Branch, bg.slot)
 				}
 			}
 			if origEnv.State == envStateReady && origEnv.Port > 0 {
-				cur, ok := m.st.EnvironmentByKind(dep.Project, dep.Env)
+				cur, ok := m.st.EnvironmentByBranch(dep.Project, dep.Env, dep.Branch)
 				if ok {
 					cur.State = envStateReady
 					cur.Port = origEnv.Port
@@ -600,9 +603,9 @@ func (m *Manager) RunDeployment(depID string) {
 			// Auto-rollback to the last good state (phase 2), unless
 			// this deployment itself was a rollback.
 			if dep.Source != "rollback" {
-				good, ok := m.st.LastGoodDeployment(dep.Project, dep.Env)
+				good, ok := m.st.LastGoodDeployment(dep.Project, dep.Env, dep.Branch)
 				if ok && good.SHA != dep.SHA {
-					m.startRollbackToLastGood(dep.Project, dep.Env, "reconciler")
+					m.startRollbackToLastGood(dep.Project, dep.Env, dep.Branch, "reconciler")
 				}
 			}
 		}
@@ -630,16 +633,16 @@ func (m *Manager) RunDeployment(depID string) {
 	if m.checkAbort(&dep, origEnv, stackTouched, bg) {
 		return
 	}
-	if err := m.ensureCheckoutCtx(ctx, dep.Project, dep.Env, proj.RepoURL); err != nil {
+	if err := m.ensureCheckoutCtx(ctx, dep.Project, dep.Env, dep.Branch, proj.RepoURL); err != nil {
 		fail("repo_unreadable", "Repository is not readable", err.Error())
 		return
 	}
-	repoDir := m.checkoutDir(dep.Project, dep.Env)
+	repoDir := m.checkoutDir(dep.Project, dep.Env, dep.Branch)
 	// A rollback targets a stored SHA; ref resolution would take the current
 	// branch tip (e.g. the broken commit) and miss the target.
 	sha := dep.SHA
 	if dep.Source != "rollback" || sha == "" {
-		resolved, rerr := m.resolveRefCtx(ctx, dep.Project, dep.Env, dep.Ref)
+		resolved, rerr := m.resolveRefCtx(ctx, dep.Project, dep.Env, dep.Branch, dep.Ref)
 		if rerr != nil {
 			fail("ref_not_found", rerr.Error(), "")
 			return
@@ -684,7 +687,7 @@ func (m *Manager) RunDeployment(depID string) {
 	}
 	dep.Phase = "validating"
 	_, _ = m.st.UpdateDeploymentIf(dep, stateRunning)
-	resolvedPath := filepath.Join(envWorkDir(m.cfg, dep.Project, dep.Env), "resolved-agent.json")
+	resolvedPath := filepath.Join(envWorkDir(m.cfg, dep.Project, dep.Env, dep.Branch), "resolved-agent.json")
 	agentArgs := m.composeArgs(&proj, &env, repoDir, "", envFile, false)
 	confOut, err := runCmdC(ctx, nil, "", "docker", append(append([]string{}, agentArgs...), "config", "--format", "json")...)
 	if err != nil {
@@ -719,7 +722,7 @@ func (m *Manager) RunDeployment(depID string) {
 
 	// The blue-green decision. It is taken from the resolved configuration,
 	// before the overrides are written: the overrides depend on it.
-	bg.enabled, bg.reason = blueGreenEligible(resolved, mf.Service, baseProjectName(proj.Name, env.Kind))
+	bg.enabled, bg.reason = blueGreenEligible(resolved, mf.Service, baseProjectName(proj.Name, env.Kind, env.Branch))
 	if bg.enabled && !blueGreenEnabled() {
 		bg.enabled, bg.reason = false, "blue-green is disabled (AIPLOY_BLUE_GREEN)"
 	}
@@ -736,7 +739,7 @@ func (m *Manager) RunDeployment(depID string) {
 	imageRefs := map[string]string{}
 	for svcName, svc := range resolved.Services {
 		if _, hasBuild := svc["build"]; hasBuild && svc["build"] != nil {
-			imageRefs[svcName] = baseProjectName(proj.Name, env.Kind) + "-" + svcName + ":" + shortSHA(sha)
+			imageRefs[svcName] = baseProjectName(proj.Name, env.Kind, env.Branch) + "-" + svcName + ":" + shortSHA(sha)
 		} else if img, _ := svc["image"].(string); img != "" {
 			imageRefs[svcName] = img
 		}
@@ -751,7 +754,7 @@ func (m *Manager) RunDeployment(depID string) {
 	}
 
 	// 3. Override erzeugen
-	overridePath := baseOverridePath(m.cfg, dep.Project, dep.Env)
+	overridePath := baseOverridePath(m.cfg, dep.Project, dep.Env, dep.Branch)
 	override := m.renderBaseOverride(&proj, &env, mf, resolved.Services, sha, imageRefs, m.cfg.DNSAddr)
 	if err := os.WriteFile(overridePath, []byte(override), 0o640); err != nil {
 		fail("internal", "Writing the override failed", err.Error(), "Internal error")
@@ -762,7 +765,7 @@ func (m *Manager) RunDeployment(depID string) {
 	// The override of the slot: the web service of the new version.
 	var slotArgs []string
 	if bg.enabled {
-		slotPath := slotOverridePath(m.cfg, dep.Project, dep.Env, bg.slot)
+		slotPath := slotOverridePath(m.cfg, dep.Project, dep.Env, dep.Branch, bg.slot)
 		slotOverride := m.renderSlotOverride(&proj, &env, mf, resolved.Services[mf.Service], sha, bg.slot, imageRefs, m.cfg.DNSAddr, !bg.ownNetwork)
 		if err := os.WriteFile(slotPath, []byte(slotOverride), 0o640); err != nil {
 			fail("internal", "Writing the override failed", err.Error(), "Internal error")
@@ -843,8 +846,8 @@ func (m *Manager) RunDeployment(depID string) {
 		// traffic from now on.
 		if env.ActiveSlot != "" {
 			for _, slot := range []string{slotA, slotB} {
-				m.removeSlotContainers(dep.Project, dep.Env, slot)
-				m.removeSlotNetwork(dep.Project, dep.Env, slot)
+				m.removeSlotContainers(dep.Project, dep.Env, dep.Branch, slot)
+				m.removeSlotNetwork(dep.Project, dep.Env, dep.Branch, slot)
 			}
 			_, _ = m.st.SetEnvironmentSlot(env.ID, "")
 			env.ActiveSlot = ""
@@ -893,7 +896,8 @@ func (m *Manager) RunDeployment(depID string) {
 	if path == "" {
 		path = "/"
 	}
-	host := config.EnvHost(proj.Name, env.Kind, m.cfg.Domain)
+	// The host of the environment: a branch environment has its own host.
+	host := env.Host(m.cfg.Domain)
 	hres := m.healthCheck(ctx, &dep, origEnv, stackTouched, bg, healthParams{
 		port:        portNum,
 		host:        host,
@@ -946,12 +950,12 @@ func (m *Manager) RunDeployment(depID string) {
 		// the proxy is reloaded and the new route is verified.
 		dep.Phase = "switching"
 		_, _ = m.st.UpdateDeploymentIf(dep, stateRunning)
-		reloadDur, switchDur, serr := m.switchRoute(dep.Project, dep.Env, portNum, bg.slot, host, path)
+		reloadDur, switchDur, serr := m.switchRoute(dep.Project, dep.Env, dep.Branch, portNum, bg.slot, host, path)
 		if serr != nil {
 			// The route goes back to the old slot. Both slots keep running:
 			// the new version is healthy, only the route is wrong.
 			bg.keepSlot = true
-			m.revertRoute(dep.Project, dep.Env, origEnv.Port, origEnv.ActiveSlot)
+			m.revertRoute(dep.Project, dep.Env, dep.Branch, origEnv.Port, origEnv.ActiveSlot)
 			fail("proxy_switch_failed", "Switching the route failed",
 				fmt.Sprintf("reload=%s switch=%s error=%v", reloadDur.Round(time.Millisecond), switchDur.Round(time.Millisecond), serr))
 			return
@@ -986,7 +990,7 @@ func (m *Manager) RunDeployment(depID string) {
 	// read again: the switch wrote the port and the slot.
 	target := env
 	if bg.enabled {
-		if cur, ok := m.st.EnvironmentByKind(dep.Project, dep.Env); ok {
+		if cur, ok := m.st.EnvironmentByBranch(dep.Project, dep.Env, dep.Branch); ok {
 			target = cur
 		}
 	}
@@ -1107,15 +1111,15 @@ func (m *Manager) drainAndTearDown(ctx context.Context, dep *store.Deployment, b
 		waitFor(ctx, time.Duration(secs)*time.Second)
 	}
 	if bg.oldSlot != "" {
-		m.removeSlotContainers(dep.Project, dep.Env, bg.oldSlot)
+		m.removeSlotContainers(dep.Project, dep.Env, dep.Branch, bg.oldSlot)
 		if bg.ownNetwork {
-			m.removeSlotNetwork(dep.Project, dep.Env, bg.oldSlot)
+			m.removeSlotNetwork(dep.Project, dep.Env, dep.Branch, bg.oldSlot)
 		}
 		return
 	}
 	// The first blue-green deployment of an environment that ran in place:
 	// the web container of the base stack goes away.
-	m.removeBaseWebContainer(dep.Project, dep.Env, mf.Service)
+	m.removeBaseWebContainer(dep.Project, dep.Env, dep.Branch, mf.Service)
 }
 
 // waitFor waits for the given duration. It reports false when the context was
@@ -1146,11 +1150,11 @@ func readTail(path string, n int) string {
 // selects the base stack: the logs of a slot come from the project and the
 // override of that slot.
 func (m *Manager) runLogs(proj *store.Project, env *store.Environment, mf Manifest, slot, service string, tail int) string {
-	repoDir := m.checkoutDir(proj.Name, env.Kind)
-	overridePath := baseOverridePath(m.cfg, proj.Name, env.Kind)
+	repoDir := m.checkoutDir(proj.Name, env.Kind, env.Branch)
+	overridePath := baseOverridePath(m.cfg, proj.Name, env.Kind, env.Branch)
 	var args []string
 	if slot != "" {
-		overridePath = slotOverridePath(m.cfg, proj.Name, env.Kind, slot)
+		overridePath = slotOverridePath(m.cfg, proj.Name, env.Kind, env.Branch, slot)
 		args = m.slotComposeArgs(proj, env, slot, repoDir, overridePath, "", true)
 	} else {
 		args = m.composeArgs(proj, env, repoDir, overridePath, "", true)
@@ -1167,16 +1171,16 @@ func (m *Manager) runLogs(proj *store.Project, env *store.Environment, mf Manife
 }
 
 // Logs returns runtime logs of an environment.
-func (m *Manager) Logs(project, envKind, service string, tail int) (string, error) {
+func (m *Manager) Logs(project, envKind, branch, service string, tail int) (string, error) {
 	proj, ok := m.st.ProjectByName(project)
 	if !ok {
 		return "", fmt.Errorf("project not found")
 	}
-	env, ok := m.st.EnvironmentByKind(project, envKind)
+	env, ok := m.st.EnvironmentByBranch(project, envKind, branch)
 	if !ok {
 		return "", fmt.Errorf("environment not found")
 	}
-	mf, err := m.loadManifest(m.checkoutDir(project, envKind))
+	mf, err := m.loadManifest(m.checkoutDir(project, envKind, branch))
 	if err != nil {
 		mf.Service = env.WebService
 	}

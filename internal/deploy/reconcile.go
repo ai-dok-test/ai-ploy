@@ -28,7 +28,7 @@ func globPattern(pat string) *regexp.Regexp {
 }
 
 func (m *Manager) betaPattern(project, kind string) string {
-	dir := m.checkoutDir(project, kind)
+	dir := m.checkoutDir(project, kind, "")
 	if mf, err := m.loadManifest(dir); err == nil && mf.BetaTagPattern != "" {
 		return mf.BetaTagPattern
 	}
@@ -41,15 +41,15 @@ func (m *Manager) DesiredFor(project, kind string) (string, string, error) {
 	if !ok {
 		return "", "", fmt.Errorf("project not found")
 	}
-	if err := m.ensureCheckout(project, kind, proj.RepoURL); err != nil {
+	if err := m.ensureCheckout(project, kind, "", proj.RepoURL); err != nil {
 		return "", "", err
 	}
-	dir := m.checkoutDir(project, kind)
+	dir := m.checkoutDir(project, kind, "")
 	env := m.gitEnv(project)
 	switch kind {
 	case "preview":
 		ref := proj.DefaultBranch
-		sha, err := m.resolveRef(project, kind, ref)
+		sha, err := m.resolveRef(project, kind, "", ref)
 		if err != nil {
 			// resolveRef probiert origin/<ref> selbst; hier kommt der Fehler vom Repo.
 			return "", "", err
@@ -155,7 +155,7 @@ func (m *Manager) ReconcileEnv(project, kind string) (string, bool, error) {
 	}
 	// An active deployment for this environment: it is kept when it already
 	// targets the desired state, otherwise the new job replaces it.
-	deps, _ := m.st.ListDeployments(project, kind, 100)
+	deps, _ := m.st.ListDeployments(project, kind, "", 100)
 	active := false
 	sameTarget := false
 	for _, d := range deps {
@@ -178,7 +178,7 @@ func (m *Manager) ReconcileEnv(project, kind string) (string, bool, error) {
 		return "", false, err
 	}
 	// The new job replaces the deployments that are still active.
-	if err := m.SupersedeOlder(project, kind, dep.ID); err != nil {
+	if err := m.SupersedeOlder(project, kind, "", dep.ID); err != nil {
 		return "", false, err
 	}
 	go m.RunDeployment(dep.ID)

@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -21,6 +22,21 @@ type testEnv struct {
 	st     *store.Store
 }
 
+// startFakeCaddy starts the admin socket of a fake Caddy: it answers the
+// "load" request of the proxy reload. Without it every reload fails.
+func startFakeCaddy(t *testing.T, sockPath string) {
+	t.Helper()
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen on %s: %v", sockPath, err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+}
+
 func setup(t *testing.T) testEnv {
 	t.Helper()
 	dir := t.TempDir()
@@ -28,6 +44,9 @@ func setup(t *testing.T) testEnv {
 	cfg.Domain = "test-03.lan"
 	cfg.StateDir = dir
 	cfg.AllowLocalRepos = true // Tests nutzen lokale Pfade als Repo-URLs
+	cfg.CaddyAdminSock = filepath.Join(dir, "caddy.sock")
+	cfg.CaddyConfigPath = filepath.Join(dir, "caddy", "Caddyfile")
+	startFakeCaddy(t, cfg.CaddyAdminSock)
 	st, err := store.Open(filepath.Join(dir, "db.sqlite"), filepath.Join(dir, "master.key"))
 	if err != nil {
 		t.Fatal(err)
@@ -325,5 +344,169 @@ func TestPreviewDeployPhase2(t *testing.T) {
 	code, _ = e.do(t, "POST", "/v1/projects/shop/environments/preview/reconcile", e.agent, map[string]any{})
 	if code != 200 && code != 424 {
 		t.Fatalf("preview reconcile code=%d, erwartet 200 oder 424", code)
+	}
+}
+
+// A branch environment has its own URL, its own slug and its own identity.
+// The errors of a branch that cannot be created are reported.
+func TestBranchEnvironmentCreate(t *testing.T) {
+	e := setup(t)
+	if code, _ := e.do(t, "POST", "/v1/projects", e.agent, map[string]any{"name": "shop", "repo_url": "/tmp/shop"}); code != 201 {
+		t.Fatalf("create project code=%d", code)
+	}
+	// A branch environment is created through dev with the branch.
+	code, m := e.do(t, "POST", "/v1/projects/shop/environments/dev", e.agent, map[string]any{"branch": "feature/x"})
+	if code != 201 {
+		t.Fatalf("create branch environment code=%d m=%v", code, m)
+	}
+	env, _ := m["environment"].(map[string]any)
+	if env["branch"] != "feature/x" {
+		t.Errorf("branch = %v, want feature/x", env["branch"])
+	}
+	if env["slug"] != "feature-x" {
+		t.Errorf("slug = %v, want feature-x", env["slug"])
+	}
+	if env["url"] != "https://shop.dev-feature-x.test-03.lan" {
+		t.Errorf("url = %v, want the branch URL", env["url"])
+	}
+	// The default environment has neither a branch nor a slug.
+	code, m = e.do(t, "POST", "/v1/projects/shop/environments/dev", e.agent, map[string]any{})
+	if code != 201 {
+		t.Fatalf("create default environment code=%d m=%v", code, m)
+	}
+	env, _ = m["environment"].(map[string]any)
+	if _, ok := env["branch"]; ok {
+		t.Errorf("the default environment has a branch: %v", env)
+	}
+	if _, ok := env["slug"]; ok {
+		t.Errorf("the default environment has a slug: %v", env)
+	}
+	// The same branch again is a conflict.
+	code, _ = e.do(t, "POST", "/v1/projects/shop/environments/dev", e.agent, map[string]any{"branch": "feature/x"})
+	if code != 409 {
+		t.Fatalf("the same branch again code=%d, want 409", code)
+	}
+	// Another branch with the same slug is a conflict of the slug.
+	code, m = e.do(t, "POST", "/v1/projects/shop/environments/dev", e.agent, map[string]any{"branch": "feature-x"})
+	if code != 409 {
+		t.Fatalf("a colliding slug code=%d, want 409", code)
+	}
+	if errObj, ok := m["error"].(map[string]any); ok && errObj["code"] != "branch_conflict" {
+		t.Errorf("error code = %v, want branch_conflict", errObj["code"])
+	}
+	// An invalid branch is refused.
+	code, m = e.do(t, "POST", "/v1/projects/shop/environments/dev", e.agent, map[string]any{"branch": "bad branch"})
+	if code != 400 {
+		t.Fatalf("an invalid branch code=%d, want 400", code)
+	}
+	if errObj, ok := m["error"].(map[string]any); ok && errObj["code"] != "invalid_branch" {
+		t.Errorf("error code = %v, want invalid_branch", errObj["code"])
+	}
+	// A branch with preview or beta is refused.
+	for _, kind := range []string{"preview", "beta"} {
+		code, m = e.do(t, "POST", "/v1/projects/shop/environments/"+kind, e.agent, map[string]any{"branch": "feature/y"})
+		if code != 400 {
+			t.Fatalf("a branch with %s code=%d, want 400", kind, code)
+		}
+		if errObj, ok := m["error"].(map[string]any); ok && errObj["code"] != "branch_not_allowed" {
+			t.Errorf("error code = %v, want branch_not_allowed", errObj["code"])
+		}
+	}
+	// A branch environment is not created through its slug.
+	code, m = e.do(t, "POST", "/v1/projects/shop/environments/dev-feature-x", e.agent, map[string]any{})
+	if code != 400 {
+		t.Fatalf("create through the slug code=%d, want 400", code)
+	}
+	if errObj, ok := m["error"].(map[string]any); ok && errObj["hint"] == "" {
+		t.Error("the error has no hint to create through dev with the branch")
+	}
+	// Both dev environments are listed.
+	code, m = e.do(t, "GET", "/v1/projects/shop", e.agent, nil)
+	if code != 200 {
+		t.Fatalf("get project code=%d", code)
+	}
+	proj, _ := m["project"].(map[string]any)
+	envs, _ := proj["environments"].([]any)
+	if len(envs) != 2 {
+		t.Fatalf("the project has %d environments, want 2", len(envs))
+	}
+	branches := map[string]bool{}
+	for _, x := range envs {
+		obj, _ := x.(map[string]any)
+		b, _ := obj["branch"].(string)
+		branches[b] = true
+	}
+	if !branches[""] || !branches["feature/x"] {
+		t.Errorf("the environments of the project = %v, want the default and the branch", branches)
+	}
+}
+
+// The handlers of a branch environment address the branch environment and
+// never the default one.
+func TestBranchEnvironmentHandlers(t *testing.T) {
+	e := setup(t)
+	e.do(t, "POST", "/v1/projects", e.agent, map[string]any{"name": "shop", "repo_url": "/tmp/shop"})
+	e.do(t, "POST", "/v1/projects/shop/environments/dev", e.agent, map[string]any{})
+	code, m := e.do(t, "POST", "/v1/projects/shop/environments/dev", e.agent, map[string]any{"branch": "feature/x"})
+	if code != 201 {
+		t.Fatalf("create branch environment code=%d m=%v", code, m)
+	}
+	// The status of the branch environment.
+	code, m = e.do(t, "GET", "/v1/projects/shop/environments/dev-feature-x", e.agent, nil)
+	if code != 200 {
+		t.Fatalf("status of the branch environment code=%d", code)
+	}
+	env, _ := m["environment"].(map[string]any)
+	if env["branch"] != "feature/x" {
+		t.Errorf("branch = %v, want feature/x", env["branch"])
+	}
+	// An unknown slug is not found.
+	code, _ = e.do(t, "GET", "/v1/projects/shop/environments/dev-unknown", e.agent, nil)
+	if code != 404 {
+		t.Fatalf("an unknown slug code=%d, want 404", code)
+	}
+	// The secrets of the branch environment are its own.
+	code, _ = e.do(t, "PUT", "/v1/projects/shop/environments/dev-feature-x/secrets", e.agent, map[string]any{"secrets": map[string]any{"BRANCH_ONLY": "x"}})
+	if code != 200 {
+		t.Fatalf("set the secrets of the branch environment code=%d", code)
+	}
+	def, _ := e.st.EnvironmentByKind("shop", "dev")
+	names, _ := e.st.SecretNames(def.ID)
+	if len(names) != 0 {
+		t.Errorf("the default environment has the secrets of the branch environment: %v", names)
+	}
+	br, ok := e.st.EnvironmentByBranch("shop", "dev", "feature/x")
+	if !ok {
+		t.Fatal("the branch environment is gone")
+	}
+	names, _ = e.st.SecretNames(br.ID)
+	if len(names) != 1 || names[0] != "BRANCH_ONLY" {
+		t.Errorf("the secrets of the branch environment = %v", names)
+	}
+	// A deployment of the branch environment without a ref uses the branch.
+	code, m = e.do(t, "POST", "/v1/projects/shop/environments/dev-feature-x/deployments", e.agent, map[string]any{})
+	if code != 202 && code != 200 {
+		t.Fatalf("deploy the branch environment code=%d m=%v", code, m)
+	}
+	dep, _ := m["deployment"].(map[string]any)
+	if dep == nil {
+		t.Fatalf("the deployment is missing: %v", m)
+	}
+	if dep["ref"] != "feature/x" {
+		t.Errorf("the ref of the deployment = %v, want feature/x", dep["ref"])
+	}
+	if dep["branch"] != "feature/x" {
+		t.Errorf("the branch of the deployment = %v, want feature/x", dep["branch"])
+	}
+	// The destroy of the branch environment leaves the default one.
+	code, _ = e.do(t, "DELETE", "/v1/projects/shop/environments/dev-feature-x", e.agent, nil)
+	if code != 200 {
+		t.Fatalf("destroy the branch environment code=%d", code)
+	}
+	if _, ok := e.st.EnvironmentByBranch("shop", "dev", "feature/x"); ok {
+		t.Error("the branch environment still exists")
+	}
+	if _, ok := e.st.EnvironmentByKind("shop", "dev"); !ok {
+		t.Error("the default environment is gone")
 	}
 }

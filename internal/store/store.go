@@ -47,9 +47,12 @@ type Project struct {
 }
 
 type Environment struct {
-	ID                   string
-	Project              string
-	Kind                 string // dev | preview | beta
+	ID      string
+	Project string
+	Kind    string // dev | preview | beta
+	// Branch is the branch of a branch environment. The empty string is the
+	// default environment of the kind.
+	Branch               string
 	State                string
 	CurrentDeploymentID  string
 	LastGoodDeploymentID string
@@ -71,9 +74,12 @@ type Environment struct {
 }
 
 type Deployment struct {
-	ID           string
-	Project      string
-	Env          string
+	ID      string
+	Project string
+	Env     string
+	// Branch is the branch of the environment the deployment belongs to.
+	// The empty string is the default environment of the kind.
+	Branch       string
 	Ref          string
 	SHA          string
 	Source       string // agent | reconciler | rollback | selfcheck
@@ -284,7 +290,7 @@ func (s *Store) SoftDeleteProject(name string) error {
 
 func scanEnv(row interface{ Scan(...any) error }) (Environment, bool) {
 	var e Environment
-	if err := row.Scan(&e.ID, &e.Project, &e.Kind, &e.State, &e.CurrentDeploymentID, &e.LastGoodDeploymentID,
+	if err := row.Scan(&e.ID, &e.Project, &e.Kind, &e.Branch, &e.State, &e.CurrentDeploymentID, &e.LastGoodDeploymentID,
 		&e.DesiredRef, &e.DesiredSHA, &e.PinnedSHA, &e.Port, &e.ActiveSlot, &e.WebService, &e.AccessMode, &e.AccessHash,
 		&e.CreatedAt, &e.DestroyedAt, &e.LastActivityAt, &e.LastErrorCode, &e.LastErrorMessage); err != nil {
 		return Environment{}, false
@@ -292,30 +298,63 @@ func scanEnv(row interface{ Scan(...any) error }) (Environment, bool) {
 	return e, true
 }
 
-const envCols = `id,project,kind,state,current_deployment_id,last_good_deployment_id,desired_ref,desired_sha,pinned_sha,port,active_slot,web_service,access_mode,access_hash,created_at,destroyed_at,last_activity_at,last_error_code,last_error_message`
+const envCols = `id,project,kind,branch,state,current_deployment_id,last_good_deployment_id,desired_ref,desired_sha,pinned_sha,port,active_slot,web_service,access_mode,access_hash,created_at,destroyed_at,last_activity_at,last_error_code,last_error_message`
 
-func (s *Store) CreateEnvironment(project, kind, accessMode string) (Environment, error) {
+// CreateEnvironment creates an environment of a project. The branch is part
+// of the identity of an environment: the row of a branch environment is
+// separate from the row of the default environment.
+//
+// A destroyed environment with the same identity is revived (secrets and
+// history stay associated); the UNIQUE(project,kind,branch) constraint
+// applies across all rows.
+func (s *Store) CreateEnvironment(project, kind, branch, accessMode string) (Environment, error) {
 	if accessMode == "" {
 		accessMode = "lan"
 	}
 	// Revive a destroyed environment with the same ID (secrets and history stay associated);
-	// the UNIQUE(project,kind) constraint applies across all rows.
+	// the UNIQUE(project,kind,branch) constraint applies across all rows.
 	var existingID string
-	err := s.db.QueryRow(`SELECT id FROM environments WHERE project=? AND kind=?`, project, kind).Scan(&existingID)
+	err := s.db.QueryRow(`SELECT id FROM environments WHERE project=? AND kind=? AND branch=?`, project, kind, branch).Scan(&existingID)
 	if err == nil && existingID != "" {
-		e := Environment{ID: existingID, Project: project, Kind: kind, State: "creating", AccessMode: accessMode, CreatedAt: now(), LastActivityAt: now()}
+		e := Environment{ID: existingID, Project: project, Kind: kind, Branch: branch, State: "creating", AccessMode: accessMode, CreatedAt: now(), LastActivityAt: now()}
 		_, uerr := s.db.Exec(`UPDATE environments SET state='creating', destroyed_at='', current_deployment_id='', last_good_deployment_id='', desired_ref='', desired_sha='', pinned_sha='', port=0, active_slot='', web_service='', access_mode=?, access_hash='', created_at=?, last_activity_at=?, last_error_code='', last_error_message='' WHERE id=?`,
 			accessMode, e.CreatedAt, e.LastActivityAt, existingID)
 		return e, uerr
 	}
-	e := Environment{ID: RandID("env_"), Project: project, Kind: kind, State: "creating", AccessMode: accessMode, CreatedAt: now(), LastActivityAt: now()}
-	_, err = s.db.Exec(`INSERT INTO environments(id,project,kind,state,access_mode,created_at,last_activity_at) VALUES(?,?,?,?,?,?,?)`,
-		e.ID, e.Project, e.Kind, e.State, e.AccessMode, e.CreatedAt, e.LastActivityAt)
+	e := Environment{ID: RandID("env_"), Project: project, Kind: kind, Branch: branch, State: "creating", AccessMode: accessMode, CreatedAt: now(), LastActivityAt: now()}
+	_, err = s.db.Exec(`INSERT INTO environments(id,project,kind,branch,state,access_mode,created_at,last_activity_at) VALUES(?,?,?,?,?,?,?,?)`,
+		e.ID, e.Project, e.Kind, e.Branch, e.State, e.AccessMode, e.CreatedAt, e.LastActivityAt)
 	return e, err
 }
 
+// EnvironmentByKind returns the default environment of a kind (the
+// environment without a branch).
 func (s *Store) EnvironmentByKind(project, kind string) (Environment, bool) {
-	return scanEnv(s.db.QueryRow(`SELECT `+envCols+` FROM environments WHERE project=? AND kind=? AND destroyed_at=''`, project, kind))
+	return s.EnvironmentByBranch(project, kind, "")
+}
+
+// EnvironmentByBranch returns the environment of a project with the given
+// branch.
+func (s *Store) EnvironmentByBranch(project, kind, branch string) (Environment, bool) {
+	return scanEnv(s.db.QueryRow(`SELECT `+envCols+` FROM environments WHERE project=? AND kind=? AND branch=? AND destroyed_at=''`, project, kind, branch))
+}
+
+// EnvironmentBySlug returns the branch environment of a project with the
+// given slug (the name of the branch in the URL).
+func (s *Store) EnvironmentBySlug(project, kind, slug string) (Environment, bool) {
+	if slug == "" {
+		return Environment{}, false
+	}
+	envs, err := s.ListEnvironments()
+	if err != nil {
+		return Environment{}, false
+	}
+	for _, e := range envs {
+		if e.Project == project && e.Kind == kind && e.Branch != "" && e.Slug() == slug {
+			return e, true
+		}
+	}
+	return Environment{}, false
 }
 
 func (s *Store) ListEnvironments() ([]Environment, error) {
@@ -420,22 +459,22 @@ func (s *Store) SetEnvironmentLastError(envID, code, message string) (int64, err
 
 func scanDeployment(row interface{ Scan(...any) error }) (Deployment, bool) {
 	var d Deployment
-	if err := row.Scan(&d.ID, &d.Project, &d.Env, &d.Ref, &d.SHA, &d.Source, &d.State, &d.Phase,
+	if err := row.Scan(&d.ID, &d.Project, &d.Env, &d.Branch, &d.Ref, &d.SHA, &d.Source, &d.State, &d.Phase,
 		&d.ErrorCode, &d.ErrorMessage, &d.ErrorDetails, &d.BuildLogPath, &d.ImageRefs, &d.TriggeredBy, &d.StartedAt, &d.FinishedAt); err != nil {
 		return Deployment{}, false
 	}
 	return d, true
 }
 
-const depCols = `id,project,env,ref,sha,source,state,phase,error_code,error_message,error_details,build_log_path,image_refs,triggered_by,started_at,finished_at`
+const depCols = `id,project,env,branch,ref,sha,source,state,phase,error_code,error_message,error_details,build_log_path,image_refs,triggered_by,started_at,finished_at`
 
 func (s *Store) CreateDeployment(d Deployment) error {
 	if d.State == "" {
 		d.State = "queued"
 	}
 	d.StartedAt = now()
-	_, err := s.db.Exec(`INSERT INTO deployments(id,project,env,ref,sha,source,state,phase,error_code,error_message,error_details,build_log_path,image_refs,triggered_by,started_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		d.ID, d.Project, d.Env, d.Ref, d.SHA, d.Source, d.State, d.Phase, d.ErrorCode, d.ErrorMessage, d.ErrorDetails, d.BuildLogPath, d.ImageRefs, d.TriggeredBy, d.StartedAt)
+	_, err := s.db.Exec(`INSERT INTO deployments(id,project,env,branch,ref,sha,source,state,phase,error_code,error_message,error_details,build_log_path,image_refs,triggered_by,started_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		d.ID, d.Project, d.Env, d.Branch, d.Ref, d.SHA, d.Source, d.State, d.Phase, d.ErrorCode, d.ErrorMessage, d.ErrorDetails, d.BuildLogPath, d.ImageRefs, d.TriggeredBy, d.StartedAt)
 	return err
 }
 
@@ -443,11 +482,14 @@ func (s *Store) DeploymentByID(id string) (Deployment, bool) {
 	return scanDeployment(s.db.QueryRow(`SELECT `+depCols+` FROM deployments WHERE id=?`, id))
 }
 
-func (s *Store) ListDeployments(project, env string, limit int) ([]Deployment, error) {
+// ListDeployments returns the deployments of an environment. The branch is
+// part of the identity of an environment: the deployments of the branch
+// environments are separate.
+func (s *Store) ListDeployments(project, env, branch string, limit int) ([]Deployment, error) {
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := s.db.Query(`SELECT `+depCols+` FROM deployments WHERE project=? AND env=? ORDER BY started_at DESC LIMIT ?`, project, env, limit)
+	rows, err := s.db.Query(`SELECT `+depCols+` FROM deployments WHERE project=? AND env=? AND branch=? ORDER BY started_at DESC LIMIT ?`, project, env, branch, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -461,8 +503,10 @@ func (s *Store) ListDeployments(project, env string, limit int) ([]Deployment, e
 	return out, rows.Err()
 }
 
-func (s *Store) LastGoodDeployment(project, env string) (Deployment, bool) {
-	return scanDeployment(s.db.QueryRow(`SELECT `+depCols+` FROM deployments WHERE project=? AND env=? AND state='succeeded' ORDER BY finished_at DESC LIMIT 1`, project, env))
+// LastGoodDeployment returns the last successful deployment of an
+// environment (of its branch).
+func (s *Store) LastGoodDeployment(project, env, branch string) (Deployment, bool) {
+	return scanDeployment(s.db.QueryRow(`SELECT `+depCols+` FROM deployments WHERE project=? AND env=? AND branch=? AND state='succeeded' ORDER BY finished_at DESC LIMIT 1`, project, env, branch))
 }
 
 func (s *Store) UpdateDeployment(d Deployment) error {

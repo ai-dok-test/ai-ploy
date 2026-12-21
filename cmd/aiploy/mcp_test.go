@@ -211,3 +211,52 @@ func TestMCPUnknownTool(t *testing.T) {
 		t.Errorf("unknown tool made %d requests, want 0", len(rec))
 	}
 }
+
+// TestMCPEnvCreateWithBranch: the tool aiploy_env_create takes the optional
+// branch: a branch environment is created through dev with the branch.
+func TestMCPEnvCreateWithBranch(t *testing.T) {
+	var rec []recordedRequest
+	ts := newRecordingServer(t, &rec)
+	c := testClient(t, ts)
+
+	// Without a branch the body stays empty.
+	rec = rec[:0]
+	if _, _, err := c.callTool("aiploy_env_create", map[string]any{"project": "shop", "env": "dev"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(rec) != 1 {
+		t.Fatalf("got %d requests, want exactly 1", len(rec))
+	}
+	if rec[0].method != "POST" || rec[0].path != "/v1/projects/shop/environments/dev" {
+		t.Errorf("request = %s %s", rec[0].method, rec[0].path)
+	}
+	if strings.TrimSpace(rec[0].body) != "{}" {
+		t.Errorf("body = %q, want %q", rec[0].body, "{}")
+	}
+
+	// With a branch the branch is in the body.
+	rec = rec[:0]
+	if _, _, err := c.callTool("aiploy_env_create", map[string]any{"project": "shop", "env": "dev", "branch": "feature/x"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(rec) != 1 {
+		t.Fatalf("got %d requests, want exactly 1", len(rec))
+	}
+	if !strings.Contains(rec[0].body, "feature/x") {
+		t.Errorf("body = %q, want the branch", rec[0].body)
+	}
+
+	// The tool has the branch as an optional argument.
+	tool := toolByName(t, "aiploy_env_create")
+	schema, _ := tool.InputSchema.(map[string]any)
+	props, _ := schema["properties"].(map[string]any)
+	if _, ok := props["branch"]; !ok {
+		t.Error("the tool aiploy_env_create has no branch argument")
+	}
+	required, _ := schema["required"].([]string)
+	for _, r := range required {
+		if r == "branch" {
+			t.Error("the branch must not be required")
+		}
+	}
+}

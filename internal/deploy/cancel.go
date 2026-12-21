@@ -106,8 +106,8 @@ func (m *Manager) CancelDeployment(depID string) (store.Deployment, error) {
 // SupersedeOlder marks every queued or running deployment of an environment
 // except exceptID as "superseded" and stops their commands. The newer job
 // takes over the environment.
-func (m *Manager) SupersedeOlder(project, env, exceptID string) error {
-	deps, err := m.st.ListDeployments(project, env, 100)
+func (m *Manager) SupersedeOlder(project, env, branch, exceptID string) error {
+	deps, err := m.st.ListDeployments(project, env, branch, 100)
 	if err != nil {
 		return err
 	}
@@ -200,13 +200,13 @@ func (m *Manager) abortDeployment(dep *store.Deployment, origEnv store.Environme
 func (m *Manager) abortBlueGreen(dep *store.Deployment, origEnv store.Environment, bg *bgContext) {
 	// A route that was already switched goes back to the old slot.
 	if bg.switched {
-		m.revertRoute(dep.Project, dep.Env, origEnv.Port, origEnv.ActiveSlot)
+		m.revertRoute(dep.Project, dep.Env, dep.Branch, origEnv.Port, origEnv.ActiveSlot)
 	}
 	// The new slot goes away.
 	if bg.started {
-		m.removeSlotContainers(dep.Project, dep.Env, bg.slot)
+		m.removeSlotContainers(dep.Project, dep.Env, dep.Branch, bg.slot)
 		if bg.ownNetwork {
-			m.removeSlotNetwork(dep.Project, dep.Env, bg.slot)
+			m.removeSlotNetwork(dep.Project, dep.Env, dep.Branch, bg.slot)
 		}
 	}
 	if origEnv.ID == "" {
@@ -220,11 +220,11 @@ func (m *Manager) abortBlueGreen(dep *store.Deployment, origEnv store.Environmen
 // queueRollbackAfterCancel starts a rollback to the last good state after a
 // canceled deployment that already changed the stack.
 func (m *Manager) queueRollbackAfterCancel(dep *store.Deployment) {
-	good, ok := m.st.LastGoodDeployment(dep.Project, dep.Env)
+	good, ok := m.st.LastGoodDeployment(dep.Project, dep.Env, dep.Branch)
 	if !ok || good.ID == dep.ID {
 		return
 	}
-	m.startRollbackToLastGood(dep.Project, dep.Env, "cancel")
+	m.startRollbackToLastGood(dep.Project, dep.Env, dep.Branch, "cancel")
 }
 
 // startRollbackToLastGood starts a rollback to the last good state of an
@@ -239,13 +239,13 @@ func (m *Manager) queueRollbackAfterCancel(dep *store.Deployment) {
 // reconciler path and the runtime monitor use it. The caller keeps the
 // conditions of its own path (the kind of the environment, the deployment
 // that failed, ...).
-func (m *Manager) startRollbackToLastGood(project, kind, triggeredBy string) (string, bool) {
-	good, ok := m.st.LastGoodDeployment(project, kind)
+func (m *Manager) startRollbackToLastGood(project, kind, branch, triggeredBy string) (string, bool) {
+	good, ok := m.st.LastGoodDeployment(project, kind, branch)
 	if !ok {
 		return "", false
 	}
 	rb := store.Deployment{
-		ID: store.RandID("dep_"), Project: project, Env: kind,
+		ID: store.RandID("dep_"), Project: project, Env: kind, Branch: branch,
 		Ref: good.Ref, SHA: good.SHA, Source: "rollback",
 		State: stateQueued, Phase: stateQueued, ImageRefs: good.ImageRefs,
 		TriggeredBy: triggeredBy,

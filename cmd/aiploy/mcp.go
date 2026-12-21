@@ -44,30 +44,30 @@ func toolsList() []toolDef {
 		}, "name", "repo_url")},
 		{"aiploy_project_verify", "Check whether the repository is readable.", objSchema(map[string]any{"project": strProp("Project")}, "project")},
 		{"aiploy_project_list", "List projects.", objSchema(map[string]any{})},
-		{"aiploy_env_create", "Create an environment (dev, preview or beta).", objSchema(map[string]any{
-			"project": strProp("Project"), "env": strProp("dev|preview|beta"),
+		{"aiploy_env_create", "Create an environment (dev, preview or beta). With env=dev and a branch, a branch environment with its own URL is created.", objSchema(map[string]any{
+			"project": strProp("Project"), "env": strProp("dev|preview|beta"), "branch": strProp("optional branch (dev only)"),
 		}, "project", "env")},
 		{"aiploy_env_status", "Status of an environment (URL, SHA, errors).", objSchema(map[string]any{
-			"project": strProp("Project"), "env": strProp("dev|preview|beta"),
+			"project": strProp("Project"), "env": strProp("dev|preview|beta|dev-<slug>"),
 		}, "project", "env")},
 		{"aiploy_env_deploy", "Start a deployment. In dev with ref (branch).", objSchema(map[string]any{
-			"project": strProp("Project"), "env": strProp("dev|preview|beta"), "ref": strProp("Branch/tag (dev only)"),
+			"project": strProp("Project"), "env": strProp("dev|preview|beta|dev-<slug>"), "ref": strProp("Branch/tag (dev only)"),
 		}, "project", "env")},
 		{"aiploy_deployment_status", "Status of a deployment.", objSchema(map[string]any{"deployment_id": strProp("Deployment ID")}, "deployment_id")},
 		{"aiploy_deployment_cancel", "Cancel a queued or running deployment.", objSchema(map[string]any{
 			"deployment_id": strProp("Deployment ID"),
 		}, "deployment_id")},
 		{"aiploy_env_logs", "Logs of an environment (stream=build|run).", objSchema(map[string]any{
-			"project": strProp("Project"), "env": strProp("Environment"), "stream": strProp("build|run"), "tail": map[string]any{"type": "integer"}, "service": strProp("optional Service"),
+			"project": strProp("Project"), "env": strProp("dev|preview|beta|dev-<slug>"), "stream": strProp("build|run"), "tail": map[string]any{"type": "integer"}, "service": strProp("optional Service"),
 		}, "project", "env")},
 		{"aiploy_env_rollback", "Roll back to previous or a SHA.", objSchema(map[string]any{
-			"project": strProp("Project"), "env": strProp("Environment"), "to": strProp("previous or SHA"),
+			"project": strProp("Project"), "env": strProp("dev|preview|beta|dev-<slug>"), "to": strProp("previous or SHA"),
 		}, "project", "env")},
 		{"aiploy_env_destroy", "Destroy an environment.", objSchema(map[string]any{
-			"project": strProp("Project"), "env": strProp("Environment"),
+			"project": strProp("Project"), "env": strProp("dev|preview|beta|dev-<slug>"),
 		}, "project", "env")},
 		{"aiploy_secret_set", "Set secrets (values are never returned).", objSchema(map[string]any{
-			"project": strProp("Project"), "env": strProp("Environment"), "secrets": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+			"project": strProp("Project"), "env": strProp("dev|preview|beta|dev-<slug>"), "secrets": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
 		}, "project", "env", "secrets")},
 		{"aiploy_health", "Reports the platform health (Docker, Caddy, disk).", objSchema(map[string]any{})},
 		{"aiploy_backup_list", "Lists the restic volume backups of an environment; backups exist only for beta.", objSchema(map[string]any{
@@ -104,7 +104,11 @@ func (c *Client) callTool(name string, args map[string]any) (map[string]any, int
 	case "aiploy_project_list":
 		return c.call("GET", "/v1/projects", nil)
 	case "aiploy_env_create":
-		return c.call("POST", "/v1/projects/"+argString(args, "project")+"/environments/"+argString(args, "env"), map[string]any{})
+		body := map[string]any{}
+		if v := argString(args, "branch"); v != "" {
+			body["branch"] = v
+		}
+		return c.call("POST", "/v1/projects/"+argString(args, "project")+"/environments/"+argString(args, "env"), body)
 	case "aiploy_env_status":
 		return c.call("GET", "/v1/projects/"+argString(args, "project")+"/environments/"+argString(args, "env"), nil)
 	case "aiploy_env_deploy":

@@ -10,8 +10,8 @@ Reference: `docs/spec/01-systemarchitektur.md`, `docs/spec/02-agenten-api.md`
 | `tokens` | `id`, `name`, `hash`, `role` (`operator`/`agent`), `scope_project`, `created_at`, `expires_at`, `revoked_at`, `last_used_at` |
 | `projects` | `id`, `name`, `repo_url`, `default_branch`, `compose_path`, `deploy_key_id`, `state`, `created_at`, `deleted_at` |
 | `deploy_keys` | `id`, `project_id`, `public_key`, `private_key_path`, `created_at`, `rotated_at` |
-| `environments` | `id`, `project_id`, `kind`, `state`, `desired_ref`, `desired_sha`, `current_deployment_id`, `last_good_deployment_id`, `pinned_sha`, `port`, `active_slot`, `access_mode`, `access_secret_hash`, `last_activity_at`, `created_at`, `destroyed_at` |
-| `deployments` | `id`, `environment_id`, `ref`, `sha`, `source`, `state`, `phase`, `error_code`, `error_message`, `error_details`, `build_log_path`, `image_refs`, `triggered_by`, `attempt`, `started_at`, `finished_at` |
+| `environments` | `id`, `project_id`, `kind`, `branch`, `state`, `desired_ref`, `desired_sha`, `current_deployment_id`, `last_good_deployment_id`, `pinned_sha`, `port`, `active_slot`, `access_mode`, `access_secret_hash`, `last_activity_at`, `created_at`, `destroyed_at` |
+| `deployments` | `id`, `environment_id`, `branch`, `ref`, `sha`, `source`, `state`, `phase`, `error_code`, `error_message`, `error_details`, `build_log_path`, `image_refs`, `triggered_by`, `attempt`, `started_at`, `finished_at` |
 | `secrets` | `id`, `environment_id`, `key`, `value_enc`, `created_at`, `updated_at` |
 | `volumes` | `id`, `environment_id`, `name`, `state` (`active`/`retained`/`purged`), `purge_after` |
 | `backups` | `id`, `environment_id`, `volume_name`, `snapshot_id`, `size_bytes`, `kind`, `created_at` |
@@ -52,6 +52,25 @@ Additionally: `pinned_sha` (environment intentionally runs an older state), `las
 or the empty string (the environment runs in place, the containers are
 replaced in the base compose project). The column was added with schema
 version 2.
+
+`branch` names the branch of a branch environment: the empty string is the
+default environment of a kind and every preview and beta environment. The
+constraint of the table is `UNIQUE(project, kind, branch)`: a project can
+have several dev environments at the same time, one per branch. The column
+was added with schema version 3 (the table was rebuilt, SQLite cannot change
+a constraint).
+
+The branch of an environment is part of its identity:
+
+- the work directory, the compose project and the labels of a branch
+  environment carry the slug of the branch (lower case, only `[a-z0-9]`,
+  at most 40 characters);
+- the URL of a branch environment is `https://<project>.dev-<slug>.<domain>`;
+- the deployments of an environment belong to its branch: the list of the
+  deployments, the rollback, the cancel and the supersede stay inside the
+  branch;
+- the lock of an environment contains the branch: two branch environments of
+  a project deploy at the same time.
 
 ## States of a deployment
 

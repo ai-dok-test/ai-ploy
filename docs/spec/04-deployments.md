@@ -221,6 +221,29 @@ When the web service is the only service of the stack, the base stack is
 never started and the slot has its own network
 (`networks: !override {default: {name: aiploy-shop-preview-a_default}}`).
 
+## Branch Environments
+
+A dev environment can belong to a branch. The branch is part of the identity
+of the environment: its work directory, its compose project, its labels and
+its URL carry the slug of the branch.
+
+| | Default environment | Branch environment (slug `feature-x`) |
+|---|---|---|
+| Work directory | `/var/lib/aiploy/work/<project>/dev` | `/var/lib/aiploy/work/<project>/dev/feature-x` |
+| Checkout | `…/dev/repo` | `…/dev/feature-x/repo` |
+| Compose project | `aiploy-<project>-dev` | `aiploy-<project>-dev-br-feature-x` |
+| Blue-green slot | `aiploy-<project>-dev-a` | `aiploy-<project>-dev-br-feature-x-a` |
+| Network | `aiploy-<project>-dev_default` | `aiploy-<project>-dev_default` (the base stack) |
+| URL | `https://<project>.dev.<domain>` | `https://<project>.dev-feature-x.<domain>` |
+
+The marker `br-` keeps the branch projects and the slot projects apart: the
+branch `a` must not collide with the slot `a`. Both override files carry the
+label `aiploy.branch: <slug>` in addition to the labels of the platform, so
+the containers of the branches can be found and removed separately.
+
+Only the web service of the branch environment is started in the slot; the
+other services stay in the base stack of the branch.
+
 ## Secrets
 
 Secrets are provided as env file `/var/lib/aiploy/work/<project>/<env>/.aiploy.env` (mode 0600) and passed to compose with `--env-file`. The agent references them in its compose file with `${NAME}`:
@@ -243,7 +266,7 @@ Platform secrets are available in v1 only at runtime, not in the build. Secrets 
 
 ## Network
 
-- Each environment has its own compose network `aiploy-<project>-<env>_default`. There is no shared network between environments.
+- Each environment has its own compose network `aiploy-<project>-<env>_default`. There is no shared network between environments. A branch environment uses the network of its base stack.
 - The blue-green slot of an environment joins that network as an external network (the slot is a second compose project of the same environment). When the web service is the only service of the stack, the slot has its own network `aiploy-<project>-<env>-<slot>_default`.
 - The web service is published on `127.0.0.1`; Caddy forwards to it. Other services are not reachable from outside.
 - **Host firewall** (set by the installer, in `DOCKER-USER` and `INPUT`):

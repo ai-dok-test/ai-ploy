@@ -101,7 +101,7 @@ func (p *portTest) seedEnv(t *testing.T, project, kind, state string, port int) 
 // seedEnvironment creates only the environment (without a checkout).
 func (p *portTest) seedEnvironment(t *testing.T, project, kind, state string, port int) {
 	t.Helper()
-	env, err := p.st.CreateEnvironment(project, kind, "lan")
+	env, err := p.st.CreateEnvironment(project, kind, "", "lan")
 	if err != nil {
 		t.Fatalf("create environment: %v", err)
 	}
@@ -117,7 +117,7 @@ func (p *portTest) seedEnvironment(t *testing.T, project, kind, state string, po
 // checkout.
 func (p *portTest) seedCheckout(t *testing.T, project, kind string, containerPort int) {
 	t.Helper()
-	repoDir := p.mgr.checkoutDir(project, kind)
+	repoDir := p.mgr.checkoutDir(project, kind, "")
 	if err := os.MkdirAll(repoDir, 0o750); err != nil {
 		t.Fatalf("mkdir checkout: %v", err)
 	}

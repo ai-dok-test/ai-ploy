@@ -133,7 +133,7 @@ func RoutesFromStore(cfg config.Config, st *store.Store) ([]Route, error) {
 			}
 		}
 		r := Route{
-			Host:     config.EnvHost(e.Project, e.Kind, cfg.Domain),
+			Host:     e.Host(cfg.Domain),
 			Upstream: fmt.Sprintf("127.0.0.1:%d", e.Port),
 		}
 		if e.AccessMode == "token" && e.AccessHash != "" {

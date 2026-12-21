@@ -154,6 +154,63 @@ func requireOperator(w http.ResponseWriter, r *http.Request) bool {
 
 func envKindFromPath(r *http.Request) string { return r.PathValue("env") }
 
+// envName is the name of an environment in the API path: "dev", "preview",
+// "beta" or "dev-<slug>" (a branch environment).
+type envName struct {
+	kind string
+	slug string
+}
+
+// parseEnvName parses the {env} path segment.
+func parseEnvName(name string) (envName, bool) {
+	switch name {
+	case "dev", "preview", "beta":
+		return envName{kind: name}, true
+	}
+	if rest, ok := strings.CutPrefix(name, "dev-"); ok && rest != "" {
+		return envName{kind: "dev", slug: rest}, true
+	}
+	return envName{}, false
+}
+
+// resolveEnv reads the environment of the path: the default environment of
+// the kind or the branch environment with the slug.
+func (s *Server) resolveEnv(project, name string) (store.Environment, bool) {
+	en, ok := parseEnvName(name)
+	if !ok {
+		return store.Environment{}, false
+	}
+	if en.slug != "" {
+		return s.st.EnvironmentBySlug(project, en.kind, en.slug)
+	}
+	return s.st.EnvironmentByKind(project, en.kind)
+}
+
+// slugOwner returns the environment of a project that uses a slug. The slug
+// is the name of a branch environment in the URL, in the work directory and
+// in the compose project: it must be unique in the project.
+func (s *Server) slugOwner(project, slug string) (store.Environment, bool) {
+	if slug == "" {
+		return store.Environment{}, false
+	}
+	envs, _ := s.st.ListEnvironments()
+	for _, e := range envs {
+		if e.Project == project && e.Branch != "" && e.Slug() == slug {
+			return e, true
+		}
+	}
+	return store.Environment{}, false
+}
+
+// envResource is the name of an environment in the audit log: the branch is
+// part of it.
+func envResource(project, kind, branch string) string {
+	if branch == "" {
+		return project + "/" + kind
+	}
+	return project + "/" + kind + "@" + branch
+}
+
 func (s *Server) projectJSON(p store.Project) map[string]any {
 	m := map[string]any{
 		"name": p.Name, "repo_url": p.RepoURL, "default_branch": p.DefaultBranch,
@@ -176,10 +233,15 @@ func (s *Server) projectJSON(p store.Project) map[string]any {
 func (s *Server) envJSON(e store.Environment) map[string]any {
 	m := map[string]any{
 		"project": e.Project, "env": e.Kind, "state": e.State,
-		"url":    config.EnvURL(e.Project, e.Kind, s.cfg.Domain),
+		"url":    e.URL(s.cfg.Domain),
 		"access": map[string]any{"mode": e.AccessMode},
 		"pinned": e.PinnedSHA != "",
 		"drift":  false,
+	}
+	if e.Branch != "" {
+		// A branch environment has its own URL and its own branch.
+		m["branch"] = e.Branch
+		m["slug"] = e.Slug()
 	}
 	if e.DesiredSHA != "" {
 		m["desired"] = map[string]any{"sha": e.DesiredSHA, "ref": e.DesiredRef}
@@ -216,6 +278,9 @@ func (s *Server) depJSON(d store.Deployment) map[string]any {
 		"id": d.ID, "project": d.Project, "env": d.Env, "ref": d.Ref, "sha": d.SHA,
 		"source": d.Source, "state": d.State, "phase": d.Phase,
 		"started_at": d.StartedAt, "finished_at": d.FinishedAt,
+	}
+	if d.Branch != "" {
+		m["branch"] = d.Branch
 	}
 	if d.ErrorCode != "" {
 		m["error"] = map[string]any{"code": d.ErrorCode, "message": d.ErrorMessage, "details": d.ErrorDetails}
@@ -464,36 +529,58 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-var validEnvKinds = map[string]bool{"dev": true, "preview": true, "beta": true}
-
 func (s *Server) createEnv(w http.ResponseWriter, r *http.Request) {
 	tok, _ := tokenFrom(r)
 	projName := r.PathValue("p")
-	kind := envKindFromPath(r)
+	name := envKindFromPath(r)
 	if !scopeOK(w, r, projName) {
 		return
 	}
-	if !validEnvKinds[kind] {
+	if strings.HasPrefix(name, "dev-") {
+		// A branch environment is created through dev with the branch.
+		writeErr(w, 400, "invalid_env", "A branch environment is created through dev with the branch parameter",
+			"POST /v1/projects/{p}/environments/dev with {\"branch\": \"feature/x\"}", nil)
+		return
+	}
+	en, ok := parseEnvName(name)
+	if !ok {
 		writeErr(w, 400, "invalid_env", "Environment must be dev, preview or beta", "", nil)
 		return
 	}
+	kind := en.kind
 	if _, ok := s.st.ProjectByName(projName); !ok {
 		writeErr(w, 404, "not_found", "Project not found", "", nil)
-		return
-	}
-	if kind == "beta" && tok.Role != "operator" {
-		// Agents may create a beta environment? Spec: beta is not freely managed —
-		// creating is allowed, destroying/secrets are operator-only. Creating only sets the target.
-	}
-	if _, exists := s.st.EnvironmentByKind(projName, kind); exists {
-		writeErr(w, 409, "conflict", "Environment already exists", "", nil)
 		return
 	}
 	var body struct {
 		AccessMode     string `json:"access_mode"`
 		AccessPassword string `json:"access_password"`
+		Branch         string `json:"branch"`
 	}
 	_ = readJSON(r, &body)
+	branch := strings.TrimSpace(body.Branch)
+	if branch != "" {
+		if kind != "dev" {
+			writeErr(w, 400, "branch_not_allowed", "Only a dev environment can have a branch", "", nil)
+			return
+		}
+		if err := store.ValidBranch(branch); err != nil {
+			writeErr(w, 400, "invalid_branch", err.Error(), "", nil)
+			return
+		}
+		// The slug of the branch is the name of the environment in the URL,
+		// in the work directory and in the compose project: it must be free
+		// in the project.
+		if other, found := s.slugOwner(projName, store.BranchSlug(branch)); found && other.Branch != branch {
+			writeErr(w, 409, "branch_conflict", "The slug of the branch is already used by another branch",
+				"choose another branch", nil)
+			return
+		}
+	}
+	if _, exists := s.st.EnvironmentByBranch(projName, kind, branch); exists {
+		writeErr(w, 409, "conflict", "Environment already exists", "", nil)
+		return
+	}
 	accessMode := body.AccessMode
 	if accessMode != "" && accessMode != "lan" && accessMode != "token" {
 		writeErr(w, 400, "invalid_request", "access_mode must be lan or token", "", nil)
@@ -509,7 +596,7 @@ func (s *Server) createEnv(w http.ResponseWriter, r *http.Request) {
 	} else if accessMode == "" {
 		accessMode = "lan"
 	}
-	env, err := s.st.CreateEnvironment(projName, kind, accessMode)
+	env, err := s.st.CreateEnvironment(projName, kind, branch, accessMode)
 	if err != nil {
 		writeErr(w, 500, "internal", err.Error(), "", nil)
 		return
@@ -531,11 +618,11 @@ func (s *Server) createEnv(w http.ResponseWriter, r *http.Request) {
 		env.AccessHash = string(hash)
 		_ = s.st.UpdateEnvironment(env)
 		resp := map[string]any{"environment": s.envJSON(env), "access_password": pw}
-		s.audit(r, tok, "env.create", projName+"/"+kind, 201)
+		s.audit(r, tok, "env.create", envResource(projName, kind, branch), 201)
 		writeJSON(w, 201, resp)
 		return
 	}
-	s.audit(r, tok, "env.create", projName+"/"+kind, 201)
+	s.audit(r, tok, "env.create", envResource(projName, kind, branch), 201)
 	writeJSON(w, 201, map[string]any{"environment": s.envJSON(env)})
 }
 
@@ -544,7 +631,7 @@ func (s *Server) getEnv(w http.ResponseWriter, r *http.Request) {
 	if !scopeOK(w, r, projName) {
 		return
 	}
-	env, ok := s.st.EnvironmentByKind(projName, envKindFromPath(r))
+	env, ok := s.resolveEnv(projName, envKindFromPath(r))
 	if !ok {
 		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return
@@ -559,21 +646,20 @@ func (s *Server) deleteEnv(w http.ResponseWriter, r *http.Request) {
 	if !scopeOK(w, r, projName) {
 		return
 	}
-	env, ok := s.st.EnvironmentByKind(projName, kind)
+	env, ok := s.resolveEnv(projName, kind)
 	if !ok {
 		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return
 	}
-	if kind == "beta" && tok.Role != "operator" {
+	if env.Kind == "beta" && tok.Role != "operator" {
 		writeErr(w, 403, "forbidden", "Only the operator may destroy beta", "", nil)
 		return
 	}
-	if err := s.mgr.DestroyEnvironment(projName, kind); err != nil {
+	if err := s.mgr.DestroyEnvironment(projName, env.Kind, env.Branch); err != nil {
 		writeErr(w, 500, "internal", err.Error(), "", nil)
 		return
 	}
-	_ = env
-	s.audit(r, tok, "env.destroy", projName+"/"+kind, 200)
+	s.audit(r, tok, "env.destroy", envResource(projName, env.Kind, env.Branch), 200)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -605,7 +691,7 @@ func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 	if !scopeOK(w, r, projName) {
 		return
 	}
-	env, ok := s.st.EnvironmentByKind(projName, kind)
+	env, ok := s.resolveEnv(projName, envKindFromPath(r))
 	if !ok {
 		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return
@@ -617,7 +703,7 @@ func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 		Ref string `json:"ref"`
 	}
 	_ = readJSON(r, &body)
-	if kind != "dev" {
+	if env.Kind != "dev" {
 		// preview/beta: the agent only triggers; the ref comes from the reconciler.
 		if body.Ref != "" {
 			if desiredRef, _, derr := s.mgr.DesiredFor(projName, kind); derr == nil && body.Ref != desiredRef {
@@ -625,13 +711,13 @@ func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		depID, created, rerr := s.mgr.ReconcileEnv(projName, kind)
+		depID, created, rerr := s.mgr.ReconcileEnv(projName, env.Kind)
 		if rerr != nil {
 			writeErr(w, 424, "repo_unreadable", "Target state could not be determined", rerr.Error(), nil)
 			return
 		}
 		if !created {
-			cur, _ := s.st.EnvironmentByKind(projName, kind)
+			cur, _ := s.st.EnvironmentByKind(projName, env.Kind)
 			resp := map[string]any{"environment": s.envJSON(cur), "drift": false}
 			if cur.CurrentDeploymentID != "" {
 				if d, ok := s.st.DeploymentByID(cur.CurrentDeploymentID); ok {
@@ -650,9 +736,13 @@ func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 	ref := body.Ref
 	if ref == "" {
 		ref = proj.DefaultBranch
+		if env.Branch != "" {
+			// A branch environment deploys its branch.
+			ref = env.Branch
+		}
 	}
 	dep := store.Deployment{
-		ID: store.RandID("dep_"), Project: projName, Env: kind, Ref: ref,
+		ID: store.RandID("dep_"), Project: projName, Env: env.Kind, Branch: env.Branch, Ref: ref,
 		Source: "agent", State: "queued", Phase: "queued", TriggeredBy: tok.ID,
 	}
 	if err := s.st.CreateDeployment(dep); err != nil {
@@ -660,7 +750,7 @@ func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The new deployment replaces the deployment that is still running.
-	_ = s.mgr.SupersedeOlder(projName, kind, dep.ID)
+	_ = s.mgr.SupersedeOlder(projName, env.Kind, env.Branch, dep.ID)
 	env.DesiredRef = ref
 	_ = s.st.UpdateEnvironment(env)
 	go s.mgr.RunDeployment(dep.ID)
@@ -674,31 +764,31 @@ func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 func (s *Server) reconcile(w http.ResponseWriter, r *http.Request) {
 	tok, _ := tokenFrom(r)
 	projName := r.PathValue("p")
-	kind := envKindFromPath(r)
 	if !scopeOK(w, r, projName) {
 		return
 	}
-	if kind == "dev" {
-		writeErr(w, 409, "ref_not_allowed", "dev is not reconciled (the agent deploys explicitly)", "", nil)
-		return
-	}
-	if _, ok := s.st.EnvironmentByKind(projName, kind); !ok {
+	env, ok := s.resolveEnv(projName, envKindFromPath(r))
+	if !ok {
 		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return
 	}
-	depID, created, err := s.mgr.ReconcileEnv(projName, kind)
+	if env.Kind == "dev" {
+		writeErr(w, 409, "ref_not_allowed", "dev is not reconciled (the agent deploys explicitly)", "", nil)
+		return
+	}
+	depID, created, err := s.mgr.ReconcileEnv(projName, env.Kind)
 	if err != nil {
 		writeErr(w, 424, "repo_unreadable", "Target state could not be determined", err.Error(), nil)
 		return
 	}
-	cur, _ := s.st.EnvironmentByKind(projName, kind)
+	cur, _ := s.st.EnvironmentByKind(projName, env.Kind)
 	resp := map[string]any{"environment": s.envJSON(cur), "created": created}
 	if depID != "" {
 		if d, ok := s.st.DeploymentByID(depID); ok {
 			resp["deployment"] = s.depJSON(d)
 		}
 	}
-	s.audit(r, tok, "env.reconcile", projName+"/"+kind, 200)
+	s.audit(r, tok, "env.reconcile", envResource(projName, env.Kind, env.Branch), 200)
 	writeJSON(w, 200, resp)
 }
 
@@ -707,7 +797,12 @@ func (s *Server) listDeployments(w http.ResponseWriter, r *http.Request) {
 	if !scopeOK(w, r, projName) {
 		return
 	}
-	deps, _ := s.st.ListDeployments(projName, envKindFromPath(r), 20)
+	env, ok := s.resolveEnv(projName, envKindFromPath(r))
+	if !ok {
+		writeErr(w, 404, "not_found", "Environment not found", "", nil)
+		return
+	}
+	deps, _ := s.st.ListDeployments(projName, env.Kind, env.Branch, 20)
 	var out []map[string]any
 	for _, d := range deps {
 		out = append(out, s.depJSON(d))
@@ -792,7 +887,7 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
 		text = tailStr(string(data), tail)
 	} else {
 		svc := service
-		out, err := s.mgr.Logs(d.Project, d.Env, svc, tail)
+		out, err := s.mgr.Logs(d.Project, d.Env, d.Branch, svc, tail)
 		if err != nil {
 			writeErr(w, 404, "not_found", err.Error(), "", nil)
 			return
@@ -800,7 +895,7 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
 		text = out
 	}
 	// Secret-Werte in Logs maskieren (Defense-in-depth gegen versehentliche Ausgabe).
-	if env2, ok2 := s.st.EnvironmentByKind(d.Project, d.Env); ok2 {
+	if env2, ok2 := s.st.EnvironmentByBranch(d.Project, d.Env, d.Branch); ok2 {
 		if sm, err := s.st.SecretsMap(env2.ID); err == nil {
 			for _, v := range sm {
 				if len(v) >= 4 {
@@ -823,11 +918,10 @@ func tailStr(s string, n int) string {
 func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 	tok, _ := tokenFrom(r)
 	projName := r.PathValue("p")
-	kind := envKindFromPath(r)
 	if !scopeOK(w, r, projName) {
 		return
 	}
-	env, ok := s.st.EnvironmentByKind(projName, kind)
+	env, ok := s.resolveEnv(projName, envKindFromPath(r))
 	if !ok {
 		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return
@@ -840,7 +934,7 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 	var prev store.Deployment
 	var found bool
 	if target == "" || target == "previous" {
-		deps, _ := s.st.ListDeployments(projName, kind, 10)
+		deps, _ := s.st.ListDeployments(projName, env.Kind, env.Branch, 10)
 		for _, d := range deps {
 			if d.State == "succeeded" && d.ID != env.CurrentDeploymentID {
 				prev, found = d, true
@@ -855,7 +949,7 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 		d, ok2 := s.st.DeploymentByID(target)
 		if ok2 && d.State == "succeeded" {
 			// Ein fremdes Deployment darf nie als Rollback-Ziel dienen.
-			if d.Project != projName || d.Env != kind {
+			if d.Project != projName || d.Env != env.Kind || d.Branch != env.Branch {
 				writeErr(w, 404, "not_found", "Deployment does not belong to this environment", "", nil)
 				return
 			}
@@ -867,12 +961,12 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, 400, "invalid_sha", "Target must be a deployment ID or a hex SHA", "", nil)
 				return
 			}
-			prev = store.Deployment{Project: projName, Env: kind, Ref: target, SHA: target, ImageRefs: envImageRefsFallback(s.st, projName, kind, target)}
+			prev = store.Deployment{Project: projName, Env: env.Kind, Branch: env.Branch, Ref: target, SHA: target, ImageRefs: envImageRefsFallback(s.st, projName, env.Kind, env.Branch, target)}
 			found = true
 		}
 	}
 	dep := store.Deployment{
-		ID: store.RandID("dep_"), Project: projName, Env: kind, Ref: prev.Ref,
+		ID: store.RandID("dep_"), Project: projName, Env: env.Kind, Branch: env.Branch, Ref: prev.Ref,
 		SHA: prev.SHA, Source: "rollback", State: "queued", Phase: "queued",
 		TriggeredBy: tok.ID, ImageRefs: prev.ImageRefs,
 	}
@@ -881,12 +975,12 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The rollback replaces the deployment that is still running.
-	_ = s.mgr.SupersedeOlder(projName, kind, dep.ID)
+	_ = s.mgr.SupersedeOlder(projName, env.Kind, env.Branch, dep.ID)
 	// Pinning: In preview/beta bleibt die Environment auf dem Zielstand, bis sich
 	// the target state changes (phase 2).
-	if kind == "preview" || kind == "beta" {
+	if env.Kind == "preview" || env.Kind == "beta" {
 		env.PinnedSHA = prev.SHA
-		if dRef, dSHA, derr := s.mgr.DesiredFor(projName, kind); derr == nil {
+		if dRef, dSHA, derr := s.mgr.DesiredFor(projName, env.Kind); derr == nil {
 			env.DesiredRef = dRef
 			env.DesiredSHA = dSHA
 		}
@@ -898,8 +992,8 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 202, map[string]any{"deployment": s.depJSON(stored)})
 }
 
-func envImageRefsFallback(st *store.Store, project, env, sha string) string {
-	deps, _ := st.ListDeployments(project, env, 50)
+func envImageRefsFallback(st *store.Store, project, env, branch, sha string) string {
+	deps, _ := st.ListDeployments(project, env, branch, 50)
 	for _, d := range deps {
 		if d.SHA == sha && d.ImageRefs != "" {
 			return d.ImageRefs
@@ -921,17 +1015,16 @@ func IsScpLikeURL(raw string) bool { return scpLikeRE.MatchString(raw) }
 func (s *Server) putSecrets(w http.ResponseWriter, r *http.Request) {
 	tok, _ := tokenFrom(r)
 	projName := r.PathValue("p")
-	kind := envKindFromPath(r)
 	if !scopeOK(w, r, projName) {
 		return
 	}
-	if kind == "beta" && tok.Role != "operator" {
-		writeErr(w, 403, "forbidden", "Only the operator may set beta secrets", "", nil)
-		return
-	}
-	env, ok := s.st.EnvironmentByKind(projName, kind)
+	env, ok := s.resolveEnv(projName, envKindFromPath(r))
 	if !ok {
 		writeErr(w, 404, "not_found", "Environment not found", "", nil)
+		return
+	}
+	if env.Kind == "beta" && tok.Role != "operator" {
+		writeErr(w, 403, "forbidden", "Only the operator may set beta secrets", "", nil)
 		return
 	}
 	var body struct {
@@ -959,7 +1052,7 @@ func (s *Server) putSecrets(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	s.audit(r, tok, "secret.set", projName+"/"+kind, 200)
+	s.audit(r, tok, "secret.set", envResource(projName, env.Kind, env.Branch), 200)
 	names, _ := s.st.SecretNames(env.ID)
 	writeJSON(w, 200, map[string]any{"ok": true, "keys": names})
 }
@@ -969,7 +1062,7 @@ func (s *Server) listSecrets(w http.ResponseWriter, r *http.Request) {
 	if !scopeOK(w, r, projName) {
 		return
 	}
-	env, ok := s.st.EnvironmentByKind(projName, envKindFromPath(r))
+	env, ok := s.resolveEnv(projName, envKindFromPath(r))
 	if !ok {
 		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return
@@ -1043,15 +1136,16 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) backupProject(w http.ResponseWriter, r *http.Request) (string, bool) {
 	projName := r.PathValue("p")
-	kind := envKindFromPath(r)
+	name := envKindFromPath(r)
 	if !scopeOK(w, r, projName) {
 		return "", false
 	}
-	if kind != "beta" {
+	en, ok := parseEnvName(name)
+	if !ok || en.kind != "beta" {
 		writeErr(w, 404, "not_found", "Backups exist only for beta", "", nil)
 		return "", false
 	}
-	if _, ok := s.st.EnvironmentByKind(projName, kind); !ok {
+	if _, ok := s.st.EnvironmentByKind(projName, "beta"); !ok {
 		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return "", false
 	}

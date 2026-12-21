@@ -208,8 +208,8 @@ func nonWebServices(services map[string]map[string]any, webService string) []str
 // external network (the base stack is not started at all when the web
 // service is the only service: then the slot has its own network).
 func (m *Manager) renderSlotOverride(project *store.Project, env *store.Environment, mf Manifest, webSvc map[string]any, sha, slot string, imageRefs map[string]string, dnsAddr string, otherServices bool) string {
-	base := baseProjectName(project.Name, env.Kind)
-	projName := slotProjectName(project.Name, env.Kind, slot)
+	base := baseProjectName(project.Name, env.Kind, env.Branch)
+	projName := slotProjectName(project.Name, env.Kind, env.Branch, slot)
 	short := shortSHA(sha)
 	var b strings.Builder
 	b.WriteString("name: " + projName + "\nservices:\n")
@@ -222,12 +222,15 @@ func (m *Manager) renderSlotOverride(project *store.Project, env *store.Environm
 	b.WriteString("      aiploy.project: " + project.Name + "\n")
 	b.WriteString("      aiploy.env: " + env.Kind + "\n")
 	b.WriteString("      aiploy.slot: " + slot + "\n")
+	if slug := env.Slug(); slug != "" {
+		b.WriteString("      aiploy.branch: " + slug + "\n")
+	}
 	b.WriteString("      aiploy.deployment: " + short + "\n")
 	writeServiceCommon(&b, webSvc, dnsAddr)
 	b.WriteString("    environment:\n")
 	b.WriteString("      AIPLOY_PROJECT: " + project.Name + "\n")
 	b.WriteString("      AIPLOY_ENV: " + env.Kind + "\n")
-	b.WriteString("      AIPLOY_URL: " + config.EnvURL(project.Name, env.Kind, m.cfg.Domain) + "\n")
+	b.WriteString("      AIPLOY_URL: " + env.URL(m.cfg.Domain) + "\n")
 	b.WriteString("      AIPLOY_COMMIT: " + sha + "\n")
 	if otherServices {
 		// The default network of the base stack: the slot reaches the other
@@ -263,8 +266,12 @@ func (m *Manager) containersByLabel(labels ...string) []string {
 }
 
 // removeSlotContainers removes the containers of a blue-green slot.
-func (m *Manager) removeSlotContainers(project, kind, slot string) {
-	ids := m.containersByLabel("aiploy.project="+project, "aiploy.env="+kind, "aiploy.slot="+slot)
+func (m *Manager) removeSlotContainers(project, kind, branch, slot string) {
+	labels := []string{"aiploy.project=" + project, "aiploy.env=" + kind, "aiploy.slot=" + slot}
+	if slug := store.BranchSlug(branch); slug != "" {
+		labels = append(labels, "aiploy.branch="+slug)
+	}
+	ids := m.containersByLabel(labels...)
 	if len(ids) == 0 {
 		return
 	}
@@ -273,15 +280,15 @@ func (m *Manager) removeSlotContainers(project, kind, slot string) {
 
 // removeSlotNetwork removes the own network of a slot. It is best effort:
 // the network may still be in use.
-func (m *Manager) removeSlotNetwork(project, kind, slot string) {
-	_, _ = runCmd(nil, "", "docker", "network", "rm", slotProjectName(project, kind, slot)+"_default")
+func (m *Manager) removeSlotNetwork(project, kind, branch, slot string) {
+	_, _ = runCmd(nil, "", "docker", "network", "rm", slotProjectName(project, kind, branch, slot)+"_default")
 }
 
 // removeBaseWebContainer removes the web container of the base stack. It is
 // the container of the first blue-green deployment of an environment that
 // ran in place before.
-func (m *Manager) removeBaseWebContainer(project, kind, service string) {
-	ids := m.containersByLabel("com.docker.compose.project="+baseProjectName(project, kind),
+func (m *Manager) removeBaseWebContainer(project, kind, branch, service string) {
+	ids := m.containersByLabel("com.docker.compose.project="+baseProjectName(project, kind, branch),
 		"com.docker.compose.service="+service)
 	if len(ids) == 0 {
 		return
@@ -366,9 +373,9 @@ func caCertPool(caDir string) (*x509.CertPool, error) {
 //
 // It returns the duration of the reload and the duration of the whole
 // switch. An error means that the route was switched back.
-func (m *Manager) switchRoute(project, kind string, portNum int, slot string, host, path string) (time.Duration, time.Duration, error) {
+func (m *Manager) switchRoute(project, kind, branch string, portNum int, slot string, host, path string) (time.Duration, time.Duration, error) {
 	start := time.Now()
-	env, ok := m.st.EnvironmentByKind(project, kind)
+	env, ok := m.st.EnvironmentByBranch(project, kind, branch)
 	if !ok {
 		return 0, 0, fmt.Errorf("environment not found")
 	}
@@ -388,8 +395,8 @@ func (m *Manager) switchRoute(project, kind string, portNum int, slot string, ho
 }
 
 // revertRoute points the route of the environment back to the old slot.
-func (m *Manager) revertRoute(project, kind string, portNum int, slot string) {
-	env, ok := m.st.EnvironmentByKind(project, kind)
+func (m *Manager) revertRoute(project, kind, branch string, portNum int, slot string) {
+	env, ok := m.st.EnvironmentByBranch(project, kind, branch)
 	if !ok {
 		return
 	}

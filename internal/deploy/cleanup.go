@@ -15,8 +15,8 @@ import (
 
 // DestroyEnvironment stops an environment (volumes are kept) and
 // entfernt ihre Route.
-func (m *Manager) DestroyEnvironment(project, kind string) error {
-	env, ok := m.st.EnvironmentByKind(project, kind)
+func (m *Manager) DestroyEnvironment(project, kind, branch string) error {
+	env, ok := m.st.EnvironmentByBranch(project, kind, branch)
 	if !ok {
 		return fmt.Errorf("environment not found")
 	}
@@ -25,12 +25,12 @@ func (m *Manager) DestroyEnvironment(project, kind string) error {
 	// the compose project of the base stack and "down" would not remove
 	// them.
 	for _, slot := range []string{slotA, slotB} {
-		m.removeSlotContainers(project, kind, slot)
-		m.removeSlotNetwork(project, kind, slot)
+		m.removeSlotContainers(project, kind, branch, slot)
+		m.removeSlotNetwork(project, kind, branch, slot)
 	}
-	overridePath := baseOverridePath(m.cfg, project, kind)
-	repoDir := m.checkoutDir(project, kind)
-	args := []string{"compose", "-p", baseProjectName(project, kind), "--project-directory", repoDir, "-f", filepath.Join(repoDir, proj.ComposePath)}
+	overridePath := baseOverridePath(m.cfg, project, kind, branch)
+	repoDir := m.checkoutDir(project, kind, branch)
+	args := []string{"compose", "-p", baseProjectName(project, kind, branch), "--project-directory", repoDir, "-f", filepath.Join(repoDir, proj.ComposePath)}
 	if _, err := os.Stat(overridePath); err == nil {
 		args = append(args, "-f", overridePath)
 	}
@@ -75,7 +75,7 @@ func (m *Manager) CleanupOnce() {
 		}
 		if now.Sub(last) > ttl {
 			log.Printf("cleanup: destroying %s/%s (inactive since %s)", e.Project, e.Kind, e.LastActivityAt)
-			if err := m.DestroyEnvironment(e.Project, e.Kind); err != nil {
+			if err := m.DestroyEnvironment(e.Project, e.Kind, e.Branch); err != nil {
 				log.Printf("cleanup destroy %s/%s: %v", e.Project, e.Kind, err)
 			}
 		}

@@ -48,7 +48,7 @@ func TestSecretsRoundTrip(t *testing.T) {
 	if err := st.CreateProject(Project{Name: "shop", RepoURL: "/tmp/shop"}); err != nil {
 		t.Fatal(err)
 	}
-	env, err := st.CreateEnvironment("shop", "dev", "lan")
+	env, err := st.CreateEnvironment("shop", "dev", "", "lan")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestEnvironmentReviveAfterDestroy(t *testing.T) {
 	if err := st.CreateProject(Project{Name: "shop", RepoURL: "/tmp/shop"}); err != nil {
 		t.Fatal(err)
 	}
-	env1, err := st.CreateEnvironment("shop", "dev", "lan")
+	env1, err := st.CreateEnvironment("shop", "dev", "", "lan")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,7 @@ func TestEnvironmentReviveAfterDestroy(t *testing.T) {
 	if err := st.UpdateEnvironment(env1); err != nil {
 		t.Fatal(err)
 	}
-	env2, err := st.CreateEnvironment("shop", "dev", "lan")
+	env2, err := st.CreateEnvironment("shop", "dev", "", "lan")
 	if err != nil {
 		t.Fatalf("revive failed: %v", err)
 	}
@@ -119,7 +119,7 @@ func TestProjectEnvDeploymentCRUD(t *testing.T) {
 	if err := st.CreateProject(Project{Name: "a", RepoURL: "https://example.invalid/a.git"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.CreateEnvironment("a", "dev", "lan"); err != nil {
+	if _, err := st.CreateEnvironment("a", "dev", "", "lan"); err != nil {
 		t.Fatal(err)
 	}
 	env, ok := st.EnvironmentByKind("a", "dev")
@@ -136,7 +136,7 @@ func TestProjectEnvDeploymentCRUD(t *testing.T) {
 	if err := st.UpdateEnvironment(env); err != nil {
 		t.Fatal(err)
 	}
-	good, ok := st.LastGoodDeployment("a", "dev")
+	good, ok := st.LastGoodDeployment("a", "dev", "")
 	if !ok || good.ID != "dep_1" {
 		t.Fatalf("last good: %+v ok=%v", good, ok)
 	}

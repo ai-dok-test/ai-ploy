@@ -715,7 +715,7 @@ func TestBlueGreenSupersedeRemovesSlot(t *testing.T) {
 	other := f.newDeployment("shop", "dev", "main", "agent")
 
 	var once sync.Once
-	f.health.setHook(func() { once.Do(func() { _ = f.mgr.SupersedeOlder("shop", "dev", other.ID) }) })
+	f.health.setHook(func() { once.Do(func() { _ = f.mgr.SupersedeOlder("shop", "dev", "", other.ID) }) })
 	f.mgr.RunDeployment(depA.ID)
 
 	if d := f.deployment(depA.ID); d.State != stateSuperseded {
@@ -913,7 +913,7 @@ func TestBlueGreenDestroyRemovesSlotContainersFirst(t *testing.T) {
 	f.slotB = "bbbbbbbbbbbb"
 	f.seedReady("shop", "dev")
 
-	if err := f.mgr.DestroyEnvironment("shop", "dev"); err != nil {
+	if err := f.mgr.DestroyEnvironment("shop", "dev", ""); err != nil {
 		t.Fatalf("destroy environment: %v", err)
 	}
 

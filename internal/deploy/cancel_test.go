@@ -74,7 +74,7 @@ func TestSupersedeOlderKeepsTheExceptedDeployment(t *testing.T) {
 	other := f.newDeployment("shop", "beta", "main", "agent")
 	keep := f.newDeployment("shop", "dev", "main", "agent")
 
-	if err := f.mgr.SupersedeOlder("shop", "dev", keep.ID); err != nil {
+	if err := f.mgr.SupersedeOlder("shop", "dev", "", keep.ID); err != nil {
 		t.Fatalf("supersede: %v", err)
 	}
 	if got := f.deployment(queued.ID); got.State != stateSuperseded {
@@ -115,7 +115,7 @@ func TestSupersedeOlderIsProjectScoped(t *testing.T) {
 	f.seed("shop", "dev", "creating")
 	f.seed("blog", "dev", "creating")
 	dep := f.newDeployment("blog", "dev", "main", "agent")
-	if err := f.mgr.SupersedeOlder("shop", "dev", ""); err != nil {
+	if err := f.mgr.SupersedeOlder("shop", "dev", "", ""); err != nil {
 		t.Fatalf("supersede: %v", err)
 	}
 	got, ok := f.st.DeploymentByID(dep.ID)
@@ -247,7 +247,7 @@ func TestSupersedeDuringHealthCheckKeepsEnvironment(t *testing.T) {
 		}
 		// The pipeline collects the runtime logs right before it writes the
 		// failure: the deployment is replaced in that moment.
-		once.Do(func() { _ = f.mgr.SupersedeOlder("shop", "dev", other.ID) })
+		once.Do(func() { _ = f.mgr.SupersedeOlder("shop", "dev", "", other.ID) })
 		return "", nil, false
 	})
 
@@ -302,7 +302,7 @@ func TestAbortKeepsConcurrentDesiredState(t *testing.T) {
 	if err := f.st.UpdateEnvironment(e); err != nil {
 		t.Fatalf("update environment: %v", err)
 	}
-	if err := f.mgr.SupersedeOlder("shop", "preview", ""); err != nil {
+	if err := f.mgr.SupersedeOlder("shop", "preview", "", ""); err != nil {
 		t.Fatalf("supersede: %v", err)
 	}
 	<-done

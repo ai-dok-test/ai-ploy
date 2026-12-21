@@ -97,6 +97,48 @@ Docker currently publishes and corrects database and Caddy routes when they diff
 Docker assigns a new host port on every container start, so after a host reboot or a
 single container restart the stored port is stale without this refresh.
 
+## Branch Environments (dev per branch)
+
+A project can have several dev environments at the same time, one per branch.
+Every branch environment has its own URL, its own stack and its own
+deployments.
+
+```bash
+# Create the environment of a branch (the API and the CLI)
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"branch":"feature/x"}' https://api.<domain>/v1/projects/shop/environments/dev
+aiploy env create shop dev feature/x
+
+# Inspect: the branch, the slug and the URL are in the status
+curl -H "Authorization: Bearer $TOKEN" https://api.<domain>/v1/projects/shop/environments/dev-feature-x
+aiploy env status shop dev-feature-x
+
+# Deploy (without a ref the branch of the environment is deployed)
+aiploy env deploy shop dev-feature-x
+aiploy env deploy shop dev-feature-x feature/x
+
+# Destroy
+aiploy env destroy shop dev-feature-x
+```
+
+| Task | Command / Path |
+|---|---|
+| URL of a branch environment | `https://<project>.dev-<slug>.<domain>` (the slug is the branch in lower case: `feature/x` → `feature-x`) |
+| Work directory | `/var/lib/aiploy/work/<project>/dev/<slug>` |
+| Compose project | `aiploy-<project>-dev-br-<slug>` (the blue-green slot: `…-br-<slug>-a`) |
+| Containers | `docker ps -q --filter label=aiploy.project=<project> --filter label=aiploy.env=dev --filter label=aiploy.branch=<slug>` |
+| All environments of a project | `GET /v1/projects/{p}` → `environments` |
+
+Rules:
+
+- The branch is part of the identity of the environment: the deployments, the
+  rollback, the cancel and the supersede stay inside the branch.
+- A branch environment is destroyed automatically after 7 days without
+  activity (the TTL of dev). The cleanup evaluates every environment on its
+  own: an expired branch environment goes away, the fresh ones stay.
+- The slug must be unique in the project: two branches with the same slug
+  are refused with `409 branch_conflict`.
+
 ## Blue-Green Deployments
 
 A deployment of a stack whose web service is eligible runs blue-green: the new

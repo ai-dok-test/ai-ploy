@@ -8,8 +8,15 @@ aiploy_deployment_status, aiploy_deployment_cancel, aiploy_env_logs,
 aiploy_env_status, aiploy_env_rollback, aiploy_secret_set, aiploy_health,
 aiploy_backup_list, aiploy_backup_create, aiploy_backup_restore).
 
-- URL scheme: dev = `https://<project>.dev.<domain>`, preview = `.prev.`,
+- URL scheme: dev = `https://<project>.dev.<domain>`, a dev environment of a
+  branch = `https://<project>.dev-<slug>.<domain>`, preview = `.prev.`,
   beta = `.beta.` (domain + CA file are in `~/.config/aiploy/config.json`).
+- Several dev environments of a project are possible, one per branch:
+  `aiploy_env_create {project, env: "dev", branch: "feature/x"}` creates the
+  environment of that branch with its own URL; the other tools address it
+  with `env: "dev-<slug>"`. A branch environment deploys its branch when no
+  `ref` is given and is destroyed automatically after 7 days without
+  activity.
 - Repo contract: `compose.yaml` (no `ports`, no `privileged`/host network,
   no bind mounts outside the repo) plus `aiploy.yaml` in the root with
   `service: web`, `port: 80` and a `health:` block. Details are in the

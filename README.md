@@ -72,6 +72,7 @@ AIPLOY_BINARY=dist-release/aiployd-amd64 bash install/install-host.sh --domain t
 | Environment | URL | Source |
 |---|---|---|
 | development | `https://<project>.dev.<domain>` | branch of choice (agent) |
+| development of a branch | `https://<project>.dev-<slug>.<domain>` | branch of the environment (agent) |
 | preview | `https://<project>.prev.<domain>` | HEAD of `main` (reconciler) |
 | beta | `https://<project>.beta.<domain>` | newest `v*-beta.*` tag (reconciler) |
 | CA | `https://ca.<domain>/root.crt` | root CA of the platform |

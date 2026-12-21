@@ -24,7 +24,7 @@ type migration struct {
 
 // migrations is the ordered list of schema migrations contained in this
 // binary. Version 1 is the baseline schema (the tables of the first release),
-// the next schema change must be appended as version 3.
+// the next schema change must be appended as version 4.
 var migrations = []migration{
 	{
 		Version: 1,
@@ -46,6 +46,21 @@ var migrations = []migration{
 		Name:    "environment-active-slot",
 		Stmts: []string{
 			`ALTER TABLE environments ADD COLUMN active_slot TEXT DEFAULT ''`,
+		},
+	},
+	{
+		// The branch of an environment. The constraint of the table
+		// becomes (project, kind, branch): a project can have several dev
+		// environments at the same time, one per branch. SQLite cannot
+		// change a constraint, so the table is rebuilt.
+		Version: 3,
+		Name:    "environment-branch",
+		Stmts: []string{
+			`CREATE TABLE environments_branch(id TEXT PRIMARY KEY, project TEXT, kind TEXT, branch TEXT DEFAULT '', state TEXT, current_deployment_id TEXT DEFAULT '', last_good_deployment_id TEXT DEFAULT '', desired_ref TEXT DEFAULT '', desired_sha TEXT DEFAULT '', pinned_sha TEXT DEFAULT '', port INTEGER DEFAULT 0, active_slot TEXT DEFAULT '', web_service TEXT DEFAULT '', access_mode TEXT DEFAULT 'lan', access_hash TEXT DEFAULT '', created_at TEXT, destroyed_at TEXT DEFAULT '', last_activity_at TEXT DEFAULT '', last_error_code TEXT DEFAULT '', last_error_message TEXT DEFAULT '', UNIQUE(project, kind, branch))`,
+			`INSERT INTO environments_branch(id,project,kind,branch,state,current_deployment_id,last_good_deployment_id,desired_ref,desired_sha,pinned_sha,port,active_slot,web_service,access_mode,access_hash,created_at,destroyed_at,last_activity_at,last_error_code,last_error_message) SELECT id,project,kind,'',state,current_deployment_id,last_good_deployment_id,desired_ref,desired_sha,pinned_sha,port,active_slot,web_service,access_mode,access_hash,created_at,destroyed_at,last_activity_at,last_error_code,last_error_message FROM environments`,
+			`DROP TABLE environments`,
+			`ALTER TABLE environments_branch RENAME TO environments`,
+			`ALTER TABLE deployments ADD COLUMN branch TEXT DEFAULT ''`,
 		},
 	},
 }
