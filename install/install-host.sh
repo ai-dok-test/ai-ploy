@@ -1181,7 +1181,14 @@ EOF
   # The Caddyfile must be readable by the caddy user (aiployd rewrites it later with group caddy).
   chgrp caddy /var/lib/aiploy/caddy/Caddyfile 2>/dev/null || chmod 644 /var/lib/aiploy/caddy/Caddyfile
   systemctl daemon-reload
-  systemctl enable --now caddy
+  systemctl enable caddy >/dev/null 2>&1 || true
+  # Restart, not enable --now: the Debian package starts Caddy itself with
+  # /etc/caddy/Caddyfile during installation, and enable --now would leave
+  # that process (no admin socket, no platform config) running. A restart
+  # picks up the drop-in and our Caddyfile. The CA handover below still runs
+  # after aiployd's first reload and clears any leaves issued meanwhile.
+  systemctl restart caddy
+  for _ in $(seq 1 75); do [ -S /run/caddy/admin.sock ] && break; sleep 0.2; done
   # No Caddy restart here on purpose: Caddy still runs the old configuration
   # at this point, so a restart (or a leaf-cache clearing alone) would make
   # it issue leaves from the old CA again, and Caddy keeps cached leaves
@@ -1189,7 +1196,7 @@ EOF
   # aiployd has started and loaded the new Caddyfile.
   systemctl enable aiployd
   systemctl restart aiployd
-  for _ in $(seq 1 50); do curl -fsS -o /dev/null http://127.0.0.1:8080/v1/ping 2>/dev/null && break; sleep 0.2; done
+  for _ in $(seq 1 150); do curl -fsS -o /dev/null http://127.0.0.1:8080/v1/ping 2>/dev/null && break; sleep 0.2; done
   curl -fsS http://127.0.0.1:8080/v1/ping >/dev/null || die "aiployd does not answer on /v1/ping (see journalctl -u aiployd)"
   # --- Caddy CA handover (offline CA installed or intermediate changed) ---
   # aiployd has answered /v1/ping, so its first reload has loaded the new
