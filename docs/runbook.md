@@ -571,6 +571,29 @@ from `pki_dir` and restart aiployd (it creates a fresh client CA; the old one
 must be removed as a pair). Every agent must **enroll again** — issued
 certificates of the old CA are invalid. Rotation is not automated.
 
+## GitHub App Instead of Deploy Keys (phase C6)
+
+One App for the platform, installations per repository. Deploy keys stay for
+SSH remotes and other hosts.
+
+1. Create the GitHub App (GitHub → Settings → Developer settings → GitHub
+   Apps): permission *Contents: Read-only*, no webhook; download the private
+   key PEM and note the numeric App ID. Install the App on the repositories.
+2. Store it: `curl -X POST …/v1/github-app -d '{"app_id":"123","private_key":"-----BEGIN RSA PRIVATE KEY-----\n…"}'`
+   with an operator token; check with `GET /v1/github-app` (fingerprint only).
+3. Assign per project: `PUT /v1/projects/{p}/github {"installation_id": 456}`;
+   for `https://github.com/…` URLs without an id the platform resolves the
+   installation itself (the App must be installed on the repository).
+4. Rotation: new key in GitHub, repeat step 2; the token cache follows.
+   `DELETE /v1/github-app` drops every project back to the deploy-key path.
+
+Tokens are minted per deployment (RS256 App JWT → installation token,
+`contents: read`, one hour, refreshed five minutes before expiry) and reach
+git only through the environment; they never appear in argv, files or logs.
+`github_api_url` in the config points at the API (default
+`https://api.github.com`). Verified against a mock only so far — the live
+check with a real App is pending.
+
 ## Egress Allowlists (phase C3)
 
 An environment whose `aiploy.yaml` has `egress.allow` may reach the configured

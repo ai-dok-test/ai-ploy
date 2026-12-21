@@ -9,6 +9,11 @@ Live systems: `test-03` (hosting host, `test-03.lan`), `test-04` (agent machine)
 Everything in this phase is verified hermetically first and then live on these two
 machines. No release is published without the operator's go-ahead.
 
+**Status 2026-12-21: implemented and verified live** — every item below is done
+except the two operator steps (signing key, GitHub App). Results per
+verification id are in `docs/plan/verifikation.md`; the live findings that
+changed the design are marked "live finding" in §2 and listed in §6.
+
 ## 0. Scope
 
 | Item | Deliverable |
@@ -342,6 +347,26 @@ Publishing a release is an operator decision.
 4. Decide on the release: tag and publish only after the signed-release path is verified.
 
 ## 6. Known limitations
+
+Live findings of this phase (all fixed, kept here because they shaped the design):
+
+- Docker 29 allocates bridge networks from `192.168.0.0/16` once the
+  172.17–172.31 pools are exhausted; a source match on `172.16.0.0/12` alone
+  leaves those stacks unprotected (seven of 24 networks on test-03). The
+  firewall matches the bridge interfaces as well; the pools are pinned.
+- A Caddy reload keeps cached leaves: a CA change needs the handover after
+  aiployd's first reload (leaf cache cleared, Caddy restarted), and the chain
+  self-test must probe `ca.<domain>` — the API host rejects the probe
+  without a client certificate.
+- The runtime monitor reloaded Caddy at the first port change of a pass;
+  after a Docker restart the routes of the other environments stayed dead
+  until aiployd was restarted. One reload after the pass now.
+- `firewall.sh` must never flush `AIPLOY-ENV` (the timer runs it every ten
+  minutes); hostname entries must resolve through `dns_addr`.
+- Quota rows are pruned when an environment is destroyed; quota measurements
+  are allocated disk usage (compression makes zero-filled files nearly free).
+- `update-ca-certificates --refresh` is not an option; the agent installer
+  uses `--fresh` and verifies the bundle.
 
 - mTLS: a revoked certificate can still complete a TLS handshake until it expires (≤
   `mtls_cert_ttl_hours`) or Caddy is restarted; the API rejects it immediately through the

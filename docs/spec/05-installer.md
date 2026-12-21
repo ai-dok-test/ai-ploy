@@ -99,6 +99,25 @@ host: the policy validator is Go since phase V.
 `root.crt` from `ca_dir` itself; the `ca.<domain>` site serves exactly
 `/root.crt` and nothing else).
 
+**Other keys of phase C** in `/etc/aiploy/config.yaml` (each with an
+`AIPLOY_*` environment override for the aiployd unit):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `volume_default_quota` | empty (unlimited) | Quota for every named volume without its own `volumes.<key>.size` |
+| `volume_quota_action` | `block` | `block`: refuse new deployments of an environment over quota; `stop`: additionally stop the stack |
+| `volume_check_interval_sec` | `300` (minimum 30) | Interval of the usage measurement |
+| `github_api_url` | `https://api.github.com` | GitHub API for installation tokens (plain http only for loopback hosts, tests) |
+
+`AIPLOY_EGRESS=false` on the aiployd unit disables the enforcement of
+egress allowlists (kill switch, nothing is removed). The Docker daemon
+configuration is managed on every run: `default-address-pools` in
+`172.16.0.0/12` (/20) and `live-restore` are merged into
+`/etc/docker/daemon.json`; a change needs `systemctl restart docker`, which
+the installer announces (with live-restore already active the containers
+keep running). `ipset` belongs to the base packages (hostname entries of
+egress allowlists).
+
 ### Steps
 
 1. **Precheck.** root; operating system Debian 12/13 or Ubuntu 22.04/24.04/26.04; architecture amd64 or arm64; ports 80 and 443 free (with `--dns install` also 53); at least 20 GB free disk space; at least 2 GB RAM; reachable package sources. Otherwise abort with a clear message, without changes.

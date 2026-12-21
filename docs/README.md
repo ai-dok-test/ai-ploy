@@ -13,6 +13,8 @@
 | [`plan/umsetzungsplan.md`](plan/umsetzungsplan.md) | Phases, spikes, dependencies, exit criteria |
 | [`plan/verifikation.md`](plan/verifikation.md) | Evidence for feasibility, security and operations |
 | [`plan/fehlende-features.md`](plan/fehlende-features.md) | Plan of still missing features (priorities P0–P3, acceptance criteria) |
+| [`plan/phaseC.md`](plan/phaseC.md) | Phase C: hardening, validator in Go, mTLS — spikes, decisions, results |
+| [`adr/0002-rootless-docker.md`](adr/0002-rootless-docker.md) | Decision: rootless Docker evaluated, not adopted |
 | [`plan/phase0.md`](plan/phase0.md) | Spikes S1, S1b and S2: commands, expected output, logs on failure |
 | [`research/dokploy.md`](research/dokploy.md) | Research on Dokploy |
 | [`research/paas-alternativen.md`](research/paas-alternativen.md) | Comparison with Coolify, CapRover, Portainer, Dokku, Kamal |

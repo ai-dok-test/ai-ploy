@@ -121,8 +121,17 @@ Each environment is a docker-compose stack from the repository (`compose.yaml` p
   manifest of all assets against pinned public keys; unsigned releases are
   refused (legacy exception: `--allow-unsigned --release-version <tag>`).
 - Agents have no SSH/Docker access to the hosting host.
+- Offline root CA (phase C): the host holds only a rotatable intermediate;
+  the root key never touches it.
+- mTLS as a second factor: every agent needs a client certificate bound to
+  its token, issued with a one-time enrollment credential.
+- Signed releases: both installers verify a Minisign signature over a
+  versioned checksum manifest that covers every asset.
+- Optional egress allowlist per stack (`egress.allow` in `aiploy.yaml`) and
+  volume quotas (`volumes.<key>.size`) that block deployments of an
+  environment whose volume is over its quota.
 
-Details: `docs/spec/06-sicherheit.md`.
+Details: `docs/spec/06-sicherheit.md`, `docs/plan/phaseC.md`.
 
 ## Documentation
 
@@ -135,6 +144,9 @@ Details: `docs/spec/06-sicherheit.md`.
 | [`docs/plan/phase0.md`](docs/plan/phase0.md) | Spike results (S1/S1b/S2) |
 | [`docs/plan/phase1-fortschritt.md`](docs/plan/phase1-fortschritt.md) | Build progress phases 1–5 with evidence |
 | [`docs/plan/verifikation.md`](docs/plan/verifikation.md) | Verification matrix with results |
+| [`docs/plan/fehlende-features.md`](docs/plan/fehlende-features.md) | Still missing features and their status (P0–P3) |
+| [`docs/plan/phaseC.md`](docs/plan/phaseC.md) | Phase C: hardening, validator in Go, mTLS — spikes, decisions, results |
+| [`docs/adr/0002-rootless-docker.md`](docs/adr/0002-rootless-docker.md) | Decision: rootless Docker evaluated, not adopted |
 | [`docs/runbook.md`](docs/runbook.md) | Operations: backup, rotation, incident response |
 | [`docs/research/`](docs/research/) | Research on Dokploy, alternatives, building blocks, agent machine |
 

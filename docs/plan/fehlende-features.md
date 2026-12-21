@@ -27,6 +27,12 @@ A1–A3 are deferred.
 Hermetic tests plus a live smoke run on test-03/test-04 (2026-12-21, evidence under the
 items) — including the full-function regression suite (88/88). A1–A3 and B6 remain deferred.
 
+**Status 2026-12-21 (afternoon): Phase C is implemented** — C1–C4, C6, C7, the
+validator in Go and mTLS are done and verified live on test-03/test-04; C5 is
+decided (not now, ADR 0002). Open operator steps: the signing key for the first
+signed release and the GitHub App for the live check of C6. Not yet released;
+nothing of Phase C is pushed.
+
 ---
 
 ## Phase A — Production Preparation (P0)
@@ -285,46 +291,108 @@ items) — including the full-function regression suite (88/88). A1–A3 and B6 
 
 ## Phase C — Hardening (P2)
 
-### C1. Offline Root CA with Intermediate (M)
+Plan, spikes and decisions: `docs/plan/phaseC.md`; results per id:
+`docs/plan/verifikation.md`. Live on test-03/test-04 unless noted.
 
-- Generate root key offline (stored separately), only a
-  rotatable intermediate on the host (Caddy PKI options `root`/`intermediate`).
-  Rotation of a compromised intermediate without CA change on all clients.
-- **Acceptance:** Host without root key continues to issue certificates; after intermediate change
-  clients (with old root) accept new leaf certificates.
+### C1. Offline Root CA with Intermediate (M) — DONE
 
-### C2. Signed Releases (S)
+- **Implemented (2026-12-21):** `aiploy ca init-root / issue-intermediate /
+  verify / fingerprint`; the host installer takes `--ca-root-cert`,
+  `--ca-intermediate-cert`, `--ca-intermediate-key`, verifies them with
+  openssl before copying, installs them into `/var/lib/aiploy/pki`
+  (`intermediate.key` 0640 root:caddy) and keeps the CA id `local` (a custom
+  id makes Caddy provision its default CA and install it into the trust
+  store). `ca_dir` is served by `ca.<domain>` with the exact `/root.crt`
+  matcher. Rotation = new intermediate of the same root, installer re-run;
+  the Caddy handover runs **after aiployd's first reload** (leaf cache
+  cleared, stale managed CA removed) and a self-test verifies the served
+  chain and its issuer. `backup-state` keeps modes and ownership and includes
+  the Caddyfile.
+- **Verified (SEC-11):** host without root key issues certificates; rotation
+  measured three times (Intermediate 1→2→3→4), the agent that trusts only the
+  root kept working.
 
-- Sign binaries and installer with Minisign/Cosign; installer verifies signature
-  in addition to the SHA-256 checksum (which remains mandatory).
+### C2. Signed Releases (S) — DONE (operator key pending)
 
-### C3. Egress Filter for Containers (M)
+- **Implemented (2026-12-21):** Minisign over a versioned `SHA256SUMS` that
+  covers every asset; both installers verify the signature against a pinned
+  key list, compare the version with the requested tag, refuse assets that
+  are not listed and check every download (side assets included). Legacy
+  releases need `--allow-unsigned --release-version`; `--verify-only`; the
+  release workflow signs and fails without the secret. Drill: 30 cases.
+- **Open (operator):** create the key pair, pin the public key
+  (`install/release-keys.pub` and the installers), store the secret in the
+  repository; the first signed release has not been published.
 
-- By default only allowed destinations (e.g. only DNS + configured upstreams or
-  denylist for metadata/LAN is already active — additionally egress allowlist per
-  environment configurable). Compromised apps cannot exfiltrate to arbitrary destinations.
+### C3. Egress Filter for Containers (M) — DONE
 
-### C4. Volume and Resource Quotas (M)
+- **Implemented (2026-12-21):** opt-in `egress.allow` in `aiploy.yaml`
+  (IPv4 CIDR, hostname, optional TCP port); aiployd owns `AIPLOY-ENV` with
+  one chain per environment (conntrack, DNS, ipsets refreshed every 60 s,
+  DROP), reconciled at startup, after deployments, on destroy and in a loop;
+  `firewall.sh` never flushes it. `AIPLOY_EGRESS=false` is the kill switch.
+- **Verified (SEC-14)** including two live findings (flush in the firewall
+  script, resolver of hostname entries). Limitations: DNS tunneling, build
+  phase unfiltered, CDN hostnames need CIDR entries.
 
-- XFS project quotas or size limits per named volume; exceeding ⇒
-  deployment error with clear message instead of full disk. Currently only the
-  host disk guard protects (no new deployments from 92 %).
+### C4. Volume and Resource Quotas (M) — DONE (measurement-based)
 
-### C5. Evaluate Rootless Docker (L, optional)
+- **Implemented (2026-12-21):** `volumes.<key>.size` in `aiploy.yaml` or
+  `volume_default_quota`; `du` before every build and every
+  `volume_check_interval_sec`; over quota → `volume_quota_exceeded`,
+  `last_error`, audit `volume.quota_exceeded`, webhook, optional
+  `volume_quota_action: stop`; recovery → `volume.quota_ok`.
+- **Verified (OPS-08).** No XFS project quotas (test host ZFS/overlayfs);
+  the measurement is allocated disk usage, not a cap.
 
-- Catch up on spike S3: rootless with Caddy on the host (ports 80/443 via sysctl/CAP),
-  BuildKit without root. Decision only after measured effort/benefit; not a must.
+### C5. Evaluate Rootless Docker (L, optional) — DECIDED: NOT NOW
 
-### C6. GitHub App Instead of Deploy Keys (M)
+- `docs/adr/0002-rootless-docker.md` with measurements from test-03: the
+  daemon does not start in an unprivileged LXC (no `/dev/net/tun`, subuid
+  window), the only mode without it has no networking and breaks
+  `docker build`, and where it runs its traffic bypasses the host chains that
+  SEC-02 verifies. Reproducible via `spikes/s3-rootless/`.
 
-- Fine-grained installation per repo instead of individual deploy keys;
-  limits the host's rights and simplifies rotation.
+### C6. GitHub App Instead of Deploy Keys (M) — DONE (live pending)
 
-### C7. Private Registry + Build Secrets (M)
+- **Implemented (2026-12-21):** `PUT /v1/github-app`, `PUT /v1/projects/{p}/github`;
+  RS256 App JWT, installation tokens (contents: read, cached, refreshed),
+  git receives the token only through `GIT_CONFIG_*` with an
+  `http.<origin>/.extraheader`; deploy keys stay for SSH and other hosts.
+- **Verified (FEAS-10) against a mock** including a real `git clone` that
+  requires the token. **Open (operator):** create the GitHub App and install
+  it on the repositories, then verify live.
 
-- Registry credentials per project (stored like secrets) for `pull` of private images,
-  BuildKit secrets for builds that need private sources. Currently: public
-  registries and public packages without credentials.
+### C7. Private Registry + Build Secrets (M) — DONE
+
+- **Implemented (2026-12-21):** operator-only, encrypted registry
+  credentials and build secrets per project; `docker login --password-stdin`
+  into a transient `DOCKER_CONFIG` before build and up; build secrets as
+  0600 files through a top-level `secrets:` block of the override
+  (`build_secret_missing` for unknown names; the policy check sees a
+  name-only stub). Values never reach env file, resolved config, logs, image
+  or API.
+- **Verified (SEC-15)** live against a local authenticated registry and with
+  a `RUN --mount=type=secret` build.
+
+### V. Policy Validator in Go — DONE
+
+- **Implemented (2026-12-21):** pure Go port with identical rule ids, order
+  and value semantics; `test/policy-parity.sh` feeds the real resolver output
+  of all 75 corpus files to both implementations. The host installer no
+  longer needs python3-yaml.
+- **Verified (SEC-16):** 75 cases, 0 differences.
+
+### M. mTLS Between Agent Machine and Host — DONE
+
+- **Implemented (2026-12-21):** a second factor, not a second copy of the
+  token: one-time enrollment credential minted by the operator, certificate
+  bound to exactly one token and enforced through the serial Caddy stamps,
+  renewal with certificate and token, immediate revocation at the API layer,
+  separate `enroll.<domain>` listener with one route, start-up verification
+  that the persisted Caddyfile enforces `client_auth`.
+- **Verified (SEC-12)** live on test-03/test-04; `full-function.sh` 88/88
+  with mTLS `required`.
 
 ---
 
@@ -349,6 +417,8 @@ items) — including the full-function regression suite (88/88). A1–A3 and B6 
 4. **B2 → B1 → B3** — cancel, **blue-green for local operation**,
    runtime monitoring (everyday experience of the agents).
 5. **B4/B5/B6**, then **Phase C** according to threat assumptions.
+
+**Phase C (2026-12-21):** C1 → M (design review turned mTLS into a second factor) → V → C2 → C3 → C4 → C6 → C7; C5 evaluated and decided.
 
 Deferred (not in the active order per operator decision of 20.12.2026): **A2**
 (ACME live/DNS-01, public domains). The feature remains in the plan as a concept
