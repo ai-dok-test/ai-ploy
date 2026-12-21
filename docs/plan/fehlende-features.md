@@ -23,9 +23,9 @@ Effort in AI working days (human+AI), rough magnitude: S ≤ 0.5 · M 1–2 · L
 **Status 2026-12-20: A4, A5, A6 and A7 are implemented** (evidence under the items).
 A1–A3 are deferred.
 
-**Status 2026-12-21: B5, B2 and B3 are implemented** (evidence under the items).
+**Status 2026-12-21: B5, B2, B3, B1 and B4 are implemented** (evidence under the items).
 The evidence is hermetic (Go tests without Docker); a live run against a host with the
-new binary is still outstanding for all three. B1 and B4 follow.
+new binary is still outstanding for all five. A1–A3 and B6 remain deferred.
 
 ---
 
@@ -130,7 +130,7 @@ new binary is still outstanding for all three. B1 and B4 follow.
 
 ## Phase B — Deployment and Operations Improvement (P1)
 
-### B1. Blue-Green Deployments (L) — active for local operation (local domain)
+### B1. Blue-Green Deployments (L) — DONE (hermetic evidence; live run outstanding)
 
 - **Goal:** Roll out a new version without downtime: first start new stack on replacement port,
   health check, then switch route in the proxy atomically, shut down old stack.
@@ -140,6 +140,25 @@ new binary is still outstanding for all three. B1 and B4 follow.
   with 200 throughout; switch time measurable in log < 1 s.
 - **Note:** Stateful services (DB in the same stack) need volume sharing or
   count as an exception (only web service blue/green, rest is restarted).
+- **Implemented (2026-12-21):** Only the web service runs in two color slots (`a`/`b`; new
+  column `environments.active_slot`, migration v2). All other services stay in the base
+  compose project and are no longer recreated when their configuration is unchanged (the
+  override carries no per-deploy values for them), so an image-based database keeps running;
+  a non-web service with a `build:` section is still recreated on every deployment.
+  Pipeline: build → base `up` for the other services (no `--remove-orphans`) → web service
+  in the inactive slot (`--no-deps`) → health check → route switch (port and slot, Caddy
+  reload, verification through Caddy, switch time in the log) → drain (`AIPLOY_BG_DRAIN_SEC`,
+  default 3 s) → old slot removed by label. Eligible: web service without volumes, only the
+  default network, one replica, no other service depends on it; otherwise the previous
+  in-place path (`AIPLOY_BLUE_GREEN=false` forces it everywhere). Failure, cancel and
+  supersede remove only the new slot: old slot and route stay untouched, no rollback job is
+  queued; a failed switch (`proxy_switch_failed`) reverts the route and keeps both slots.
+  16 tests in `internal/deploy/bluegreen_test.go` plus the migration test; `go vet ./...`
+  and `go test ./...` exit 0. **Open:** nothing of this ran on a Docker host — the Compose
+  semantics (slot on the external default network, `!override` on top-level
+  `networks`/`volumes`, slot start with `--no-deps`), the measured switch time (< 1 s) and
+  the reachability during a deployment still need the live smoke test (commands in the
+  implementation report).
 
 ### B2. Deployment Cancel + Queue Semantics (M) — DONE
 
@@ -185,7 +204,7 @@ new binary is still outstanding for all three. B1 and B4 follow.
   `internal/deploy/monitor_test.go`, 9 in `internal/config/config_test.go`;
   `go test ./...` exit 0. Not yet run live against a host.
 
-### B4. Per-Branch Dev Environments with TTL (M)
+### B4. Per-Branch Dev Environments with TTL (M) — DONE
 
 - **Goal:** `aiploy_env_create {env:"dev", branch:"feature/x"}` ⇒ own URL
   `https://<project>.dev-<branch-slug>.<domain>`, multiple simultaneously existing
@@ -194,6 +213,24 @@ new binary is still outstanding for all three. B1 and B4 follow.
   use migration from A6.
 - **Acceptance:** Two branches deployed simultaneously and reachable via separate URLs;
   TTL cleanup destroys only expired branch environments.
+- **Implemented (2026-12-21):** `environments.branch` and `deployments.branch` (migration v3:
+  `environments` rebuilt with `UNIQUE(project, kind, branch)`).
+  `aiploy_env_create {env:"dev", branch:"feature/x"}` creates an environment with its own
+  URL `https://<project>.dev-<slug>.<domain>` (slug = branch in lower case, runs of
+  characters outside `[a-z0-9]` become `-`, at most 40 characters), its own work directory
+  `work/<project>/dev/<slug>`, compose project `aiploy-<project>-dev-br-<slug>` and label
+  `aiploy.branch`; the other tools address it with `env: "dev-<slug>"`. A branch environment
+  deploys its branch when no `ref` is given. Deployments, rollback, cancel, supersede,
+  secrets, port refresh, monitor and blue-green slots stay inside the branch; two branches of
+  a project deploy at the same time (own environment lock). New errors: `invalid_branch`,
+  `branch_not_allowed`, `branch_conflict`. TTL: the existing dev rule (7 days without
+  activity) applies per environment row. Behavior change: `GET …/environments/{env}/deployments`
+  and `POST …/reconcile` answer 404 for an unknown environment name (before: empty list, and
+  409 for dev). Tests: `internal/store/envname_test.go`, `TestMigrationV2ToV3AddsBranch`,
+  `TestBranchEnvironmentCreate`/`TestBranchEnvironmentHandlers`, 7 tests in
+  `internal/deploy/branch_test.go`, `TestMCPEnvCreateWithBranch`; `go vet ./...` and
+  `go test ./...` exit 0. Not yet run live: compose project names and labels, the branch hosts
+  in DNS and Caddy, the TTL destruction on a real host.
 
 ### B5. MCP Tools for Backups + Health (S) — DONE
 
@@ -276,7 +313,7 @@ new binary is still outstanding for all three. B1 and B4 follow.
 ## Recommended Order
 
 **Done (2026-12-20):** A4, A5, A6, A7 (released as v0.1.1). **Deferred:** A1, A2, A3.
-**Done (2026-12-21):** B5, B2, B3 (hermetic evidence; live run outstanding).
+**Done (2026-12-21):** B5, B2, B3, B1, B4 (hermetic evidence; live run outstanding).
 
 1. **A5 (CI)** + **A6 (migrations)** — foundation, small and immediately doable.
 2. **A1 (Production)** on a separate machine — largest remaining feature block.
