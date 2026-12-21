@@ -2,7 +2,9 @@ package deploy
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -303,8 +305,22 @@ func (s *egressState) mutateFree(t *testing.T, where string) {
 }
 
 // setupEgress wires the egress fakes into the pipeline fixture: the state
-// machine as the runner hook, iptables/ipset found, hostnames resolved.
+// machine as the runner hook, iptables/ipset found, hostnames resolved from
+// st.hosts (a stub resolver — the real resolution path through dns_addr is
+// covered by TestEgressResolveHostsUsesDNSAddr).
 func setupEgress(t *testing.T, f *pipelineFixture, st *egressState) {
+	t.Helper()
+	setupEgressTools(t, f, st)
+	oldResolver := egressResolverFor
+	egressResolverFor = func(string) egressResolver {
+		return stateResolver{st: st}
+	}
+	t.Cleanup(func() { egressResolverFor = oldResolver })
+}
+
+// setupEgressTools wires the runner hook and the binary lookup only; the
+// resolver stays the production one (used by the fake-DNS test).
+func setupEgressTools(t *testing.T, f *pipelineFixture, st *egressState) {
 	t.Helper()
 	f.runner.setHook(st.hook)
 	oldLook := egressLookPath
@@ -315,16 +331,18 @@ func setupEgress(t *testing.T, f *pipelineFixture, st *egressState) {
 		return oldLook(bin)
 	}
 	t.Cleanup(func() { egressLookPath = oldLook })
-	oldLookup := egressLookupHost
-	egressLookupHost = func(host string) ([]string, error) {
-		st.mu.Lock()
-		defer st.mu.Unlock()
-		if addrs, ok := st.hosts[host]; ok {
-			return addrs, nil
-		}
-		return nil, fmt.Errorf("no such host %s", host)
+}
+
+// stateResolver resolves through the answers of the egress state.
+type stateResolver struct{ st *egressState }
+
+func (r stateResolver) LookupHost(ctx context.Context, host string) ([]string, error) {
+	r.st.mu.Lock()
+	defer r.st.mu.Unlock()
+	if addrs, ok := r.st.hosts[host]; ok {
+		return addrs, nil
 	}
-	t.Cleanup(func() { egressLookupHost = oldLookup })
+	return nil, fmt.Errorf("no such host %s", host)
 }
 
 // sampleNetworks wires the sample network discovery: the base project has
@@ -817,5 +835,167 @@ func TestPipelineEgressReconcilesAfterSuccess(t *testing.T) {
 	}
 	if got := len(st.jumps[egress.BaseChain]); got != 2 {
 		t.Errorf("jumps = %d, want 2", got)
+	}
+}
+
+// fakeDNS is a minimal UDP DNS server: A questions for a known name are
+// answered with all configured records, an AAAA question for a known name
+// with no records (NODATA), everything else with NXDOMAIN. It records every
+// question as "name/type" — the only way a test can prove WHERE the resolver
+// went: the addresses below are from TEST-NET-2, no public resolver returns
+// them for a real name.
+type fakeDNS struct {
+	pc        net.PacketConn
+	mu        sync.Mutex
+	questions []string
+}
+
+func newFakeDNS(t *testing.T, aRecords map[string][]string) *fakeDNS {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("fake dns listen: %v", err)
+	}
+	s := &fakeDNS{pc: pc}
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return // closed by the cleanup
+			}
+			resp := s.response(buf[:n], aRecords)
+			if resp == nil {
+				continue
+			}
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+	t.Cleanup(func() { pc.Close() })
+	return s
+}
+
+// addr is the "dns_addr" of the fake ("127.0.0.1:<port>").
+func (s *fakeDNS) addr() string {
+	return s.pc.LocalAddr().(*net.UDPAddr).String()
+}
+
+// asked returns the recorded questions.
+func (s *fakeDNS) asked() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string{}, s.questions...)
+}
+
+func (s *fakeDNS) response(query []byte, aRecords map[string][]string) []byte {
+	if len(query) < 12 {
+		return nil
+	}
+	name, off := dnsQuestionName(query, 12)
+	if off+4 > len(query) {
+		return nil
+	}
+	qtype := int(query[off])<<8 | int(query[off+1])
+	s.mu.Lock()
+	s.questions = append(s.questions, fmt.Sprintf("%s/%d", name, qtype))
+	s.mu.Unlock()
+
+	ips, known := aRecords[name]
+	records := []string{}
+	if known && qtype == 1 { // A
+		records = ips
+	}
+	// Header: id echoed, QR=1, RD=1 (echoed), RA=1, rcode 0 or 3 (NXDOMAIN).
+	resp := make([]byte, 12)
+	copy(resp[0:2], query[0:2])
+	if known {
+		binary.BigEndian.PutUint16(resp[2:], 0x8180)
+	} else {
+		binary.BigEndian.PutUint16(resp[2:], 0x8183)
+	}
+	binary.BigEndian.PutUint16(resp[4:], 1)                    // qdcount
+	binary.BigEndian.PutUint16(resp[6:], uint16(len(records))) // ancount
+	resp = append(resp, query[12:off+4]...)                    // question echo
+	for _, ip := range records {
+		parsed := net.ParseIP(ip)
+		if parsed == nil || parsed.To4() == nil {
+			continue
+		}
+		// Answer: name pointer to the question, type A, class IN, ttl 60,
+		// rdlength 4, the address.
+		resp = append(resp, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 60, 0x00, 0x04)
+		resp = append(resp, parsed.To4()...)
+	}
+	return resp
+}
+
+// dnsQuestionName parses the QNAME starting at off and returns the name and
+// the offset after it (before QTYPE/QCLASS).
+func dnsQuestionName(buf []byte, off int) (string, int) {
+	var b strings.Builder
+	for {
+		if off >= len(buf) {
+			return strings.TrimSuffix(b.String(), "."), len(buf)
+		}
+		l := int(buf[off])
+		if l == 0 {
+			off++
+			break
+		}
+		off++
+		if off+l > len(buf) {
+			break
+		}
+		b.Write(buf[off : off+l])
+		b.WriteByte('.')
+		off += l
+	}
+	return strings.TrimSuffix(b.String(), "."), off
+}
+
+// The reconciliation resolves hostname entries through the resolver the
+// containers use: a Go resolver dialing <dns_addr>:53. The fake DNS server
+// proves the queries reach dns_addr, and every A record of the answer lands
+// in the environment's ipset.
+func TestEgressResolveHostsUsesDNSAddr(t *testing.T) {
+	dns := newFakeDNS(t, map[string][]string{
+		"github.com": {"192.0.2.10", "192.0.2.11"},
+	})
+	f := setupEgressPipeline(t, dns.addr()) // the manager resolves through dns_addr
+	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	env := f.seedEgress("shop", "dev", sha)
+	st := newEgressState(egressManifestHosts) // 10.20.0.0/16 + github.com
+	st.sampleNetworks(baseProjectName("shop", "dev", ""))
+	setupEgressTools(t, f, st) // no resolver stub: the real resolver against the fake
+
+	changed, err := f.mgr.egressReconcileEnvCount(&env)
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if changed == 0 {
+		t.Fatal("the first reconciliation must report a change")
+	}
+
+	// The A query for github.com went to dns_addr (the fake; the addresses
+	// are from TEST-NET-2 and cannot come from any other resolver).
+	asked := dns.asked()
+	foundA := false
+	for _, q := range asked {
+		if q == "github.com/1" {
+			foundA = true
+		}
+	}
+	if !foundA {
+		t.Errorf("no A query for github.com reached dns_addr; questions: %v", asked)
+	}
+	// Every A record of the answer is in the base set (all records, /32).
+	base := egress.SetBase("shop", "dev", "")
+	for _, ip := range []string{"192.0.2.10/32", "192.0.2.11/32"} {
+		if !st.sets[base][ip] {
+			t.Errorf("the set does not contain the resolved address %s: %v", ip, st.sets[base])
+		}
+	}
+	if len(st.sets[base]) != 3 {
+		t.Errorf("the set holds %d members, want 3 (CIDR + both A records): %v", len(st.sets[base]), st.sets[base])
 	}
 }

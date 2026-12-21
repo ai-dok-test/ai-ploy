@@ -143,8 +143,10 @@ type EnvPlan struct {
 	Project string
 	Kind    string
 	Branch  string
-	// DNSAddr is the resolver the DNS exception accepts (UDP and TCP 53).
-	// Empty means: no DNS exception inside the chain.
+	// DNSAddr is the resolver the DNS exception accepts (UDP and TCP 53)
+	// and — as <dns_addr>:53 — the resolver the hostname entries are
+	// resolved through, so the sets hold what the containers can actually
+	// resolve. Empty means: no DNS exception inside the chain.
 	DNSAddr string
 	Rules   []Rule
 	Subnets []string

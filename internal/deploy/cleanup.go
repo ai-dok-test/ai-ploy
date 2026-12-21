@@ -155,8 +155,9 @@ func (m *Manager) StartLoops() {
 	}()
 	go func() {
 		// Egress allowlist (phase C3): the rules are reconciled from the
-		// actual networks, so a Docker restart or a firewall re-run that
-		// dropped them is repaired. First run only after one interval.
+		// actual networks, so a Docker restart that dropped or moved them is
+		// repaired (the firewall script never flushes them). First run only
+		// after one interval.
 		for {
 			time.Sleep(egressRefreshInterval())
 			if n, err := m.EgressReconcileAll(); err != nil {

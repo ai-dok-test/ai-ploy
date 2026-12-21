@@ -16,6 +16,12 @@
 // hostname entries follow DNS with up to 60 s delay (entries carry an ipset
 // timeout, so stale resolutions expire by themselves). Port entries are TCP
 // only; DNS needs UDP and TCP 53 and is covered by the dns_addr exception.
+// aiployd resolves hostname entries through dns_addr — the same resolver the
+// containers use (a Go resolver dialing <dns_addr>:53; the system resolver
+// when no dns_addr is configured) — but answers can still differ between
+// resolves for CDN hostnames (DNS variance, short TTLs): a container may get
+// an address other than the last one aiployd put into the set. For such
+// destinations CIDR entries are the reliable form.
 package egress
 
 import (

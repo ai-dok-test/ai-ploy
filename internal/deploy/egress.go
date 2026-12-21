@@ -48,26 +48,66 @@ import (
 //
 // Ownership: aiployd only ever touches AIPLOY-ENV (jumps for its own
 // subnets), its own AIPLOY-ENV-<hash> sub-chains and its own
-// aiploy-egress-<hash>* sets. install/firewall.sh bootstraps AIPLOY-ENV and
-// never flushes AIPLOY-ENV-* chains or destroys aiploy-egress-* sets — a
-// firewall re-run (or a Docker restart) that drops the jumps is repaired by
-// the reconciliation loop within one interval.
+// aiploy-egress-<hash>* sets. install/firewall.sh creates AIPLOY-ENV only
+// when it is missing and never flushes it (AIPLOY-ENV itself or any
+// AIPLOY-ENV-* chain) and never destroys aiploy-egress-* sets — the jumps
+// survive re-runs of the firewall script and restarts of the firewall unit
+// (the timer runs it every ten minutes). The reconciliation loop repairs
+// what Docker actually changes within one interval: moved or removed
+// networks, changed subnets.
 //
 // Known limitations (docs/plan/phaseC.md §2.4): DNS tunneling through the
 // platform resolver remains possible, the build phase is not filtered,
 // hostname entries follow DNS with up to 60 s delay (the ipset timeout of
 // 600 s keeps stale resolutions at most ten minutes), and port entries are
 // TCP only (DNS needs UDP+TCP 53 and is covered by the dns_addr exception).
+// Hostname entries are resolved through dns_addr — the same resolver the
+// containers use — but answers can still differ between resolves for CDN
+// hostnames (DNS variance, short TTLs): the container may get a different
+// address than the last resolution aiployd put into the set. For such
+// destinations CIDR entries are the reliable form.
 
 // egressEnabled reports whether the kill switch is off.
 func egressEnabled() bool { return os.Getenv("AIPLOY_EGRESS") != "false" }
 
-// Seams for hermetic tests: the binary lookup of the preflight and the
-// hostname resolution of the reconciliation.
-var (
-	egressLookPath   = exec.LookPath
-	egressLookupHost = net.LookupHost
-)
+// egressResolver is the hostname-resolution seam of the reconciliation.
+type egressResolver interface {
+	LookupHost(ctx context.Context, host string) ([]string, error)
+}
+
+// egressLookupTimeout bounds a single hostname lookup: a resolver that does
+// not answer must not hang the reconciliation loop.
+const egressLookupTimeout = 5 * time.Second
+
+// egressResolverFor returns the resolver the containers use: a Go resolver
+// (PreferGo) whose Dial speaks to <dns_addr>:53 — the same resolver the
+// containers reach through their `dns:` setting, so the ipset holds what the
+// containers can actually resolve. Without a configured dns_addr the system
+// resolver is used. Injectable for the tests.
+var egressResolverFor = func(dnsAddr string) egressResolver {
+	if dnsAddr == "" {
+		return net.DefaultResolver
+	}
+	// An explicit port in dns_addr is kept (tests point the resolver at a
+	// fake DNS server); a bare address gets port 53.
+	server := dnsAddr
+	if _, _, err := net.SplitHostPort(dnsAddr); err != nil {
+		server = net.JoinHostPort(dnsAddr, "53")
+	}
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			// The address argument is the system resolver from
+			// /etc/resolv.conf — ignored: the containers resolve through
+			// dns_addr, so the allowlist must too.
+			var d net.Dialer
+			return d.DialContext(ctx, network, server)
+		},
+	}
+}
+
+// Seams for hermetic tests: the binary lookup of the preflight.
+var egressLookPath = exec.LookPath
 
 // egressToolsAvailable checks that the enforcement tools exist.
 func egressToolsAvailable() error {
@@ -210,16 +250,22 @@ func (m *Manager) egressSubnets(env *store.Environment) ([]string, error) {
 }
 
 // egressResolveHosts fills the resolved IPv4 addresses of the hostname
-// rules. The errors of single names are collected and returned together;
-// only the caller decides how to proceed (see egressReconcileEnvCount).
+// rules, through the resolver the containers use (dns_addr, see
+// egressResolverFor). Every A record is kept — the set holds all addresses
+// the resolver returns. The errors of single names are collected and
+// returned together; only the caller decides how to proceed (see
+// egressReconcileEnvCount).
 func (m *Manager) egressResolveHosts(rules []egress.Rule) error {
+	resolver := egressResolverFor(m.cfg.DNSAddr)
 	var errs []error
 	for i := range rules {
 		r := &rules[i]
 		if r.Kind != egress.KindHost {
 			continue
 		}
-		addrs, err := egressLookupHost(r.Host)
+		ctx, cancel := context.WithTimeout(context.Background(), egressLookupTimeout)
+		addrs, err := resolver.LookupHost(ctx, r.Host)
+		cancel()
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", r.Host, err))
 			continue
