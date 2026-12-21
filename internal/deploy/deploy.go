@@ -72,6 +72,18 @@ type Manifest struct {
 		StartPeriod string `yaml:"start_period"`
 	} `yaml:"health"`
 	BetaTagPattern string `yaml:"beta_tag_pattern"`
+	// Egress (phase C3): an optional allowlist for the outgoing traffic of
+	// the whole stack. Without it the behavior is unchanged (internet allowed,
+	// host/LAN/metadata blocked by the platform firewall).
+	Egress struct {
+		Allow []string `yaml:"allow"`
+	} `yaml:"egress"`
+	// Volumes (phase C4): size quotas per named volume of the compose file
+	// (key = the volume key in the compose file, e.g. "db"). A volume over
+	// its quota blocks new deployments of the environment.
+	Volumes map[string]struct {
+		Size string `yaml:"size"`
+	} `yaml:"volumes"`
 }
 
 func parseDurationDefault(s string, def time.Duration) time.Duration {
@@ -777,6 +789,19 @@ func (m *Manager) RunDeployment(depID string) {
 		slotArgs = m.slotComposeArgs(&proj, &env, bg.slot, repoDir, slotPath, envFile, true)
 	}
 
+	// Host resource guards (phase C): both run before anything touches the
+	// stack. An environment whose named volume is over its quota gets no new
+	// deployment (C4); an egress allowlist that cannot be enforced (missing
+	// ipset for hostname entries) fails the deployment closed (C3).
+	if qerr := m.checkVolumeQuotas(ctx, &proj, &env, &mf, repoDir); qerr != nil {
+		fail("volume_quota_exceeded", qerr.Error(), "")
+		return
+	}
+	if eerr := m.egressPreflight(&mf); eerr != nil {
+		fail("egress_unavailable", eerr.Error(), "")
+		return
+	}
+
 	// 4. Build (phase "building")
 	if m.checkAbort(&dep, origEnv, stackTouched, bg) {
 		return
@@ -1019,6 +1044,12 @@ func (m *Manager) RunDeployment(depID string) {
 		// Stack is running; record the Caddy reload error on the deployment, do not count it as failure.
 		dep.ErrorDetails = fmt.Sprintf("proxy reload failed: %v", rerr)
 		_, _ = m.st.FinishDeployment(dep, stateSucceeded)
+	}
+	// Egress allowlist (phase C3): the rules follow the networks of the new
+	// stack. The preflight ran before the build, so a failure here is logged
+	// and retried by the reconciliation loop.
+	if eerr := m.egressReconcileEnv(&target); eerr != nil {
+		log.Printf("deployment %s: egress rules for %s/%s: %v", dep.ID, dep.Project, dep.Env, eerr)
 	}
 
 	// 9. Drain and teardown of the old slot

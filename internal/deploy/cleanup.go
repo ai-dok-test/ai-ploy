@@ -45,6 +45,11 @@ func (m *Manager) DestroyEnvironment(project, kind, branch string) error {
 	}
 	args = append(args, "down", "--remove-orphans")
 	_, _ = runCmd(nil, "", "docker", args...)
+	// Egress allowlist (phase C3): the chains of the environment go with
+	// its networks.
+	if eerr := m.egressRemoveEnv(&env); eerr != nil {
+		log.Printf("egress rules for %s/%s: %v", project, kind, eerr)
+	}
 	env.State = "destroyed"
 	env.DestroyedAt = time.Now().UTC().Format(time.RFC3339)
 	env.Port = 0
@@ -139,6 +144,32 @@ func (m *Manager) StartLoops() {
 			}
 			if n > 0 {
 				log.Printf("port refresh: %d environment(s) updated", n)
+			}
+		}
+	}()
+	go func() {
+		// Egress allowlist (phase C3): the rules are reconciled from the
+		// actual networks, so a Docker restart or a firewall re-run that
+		// dropped them is repaired. First run only after one interval.
+		for {
+			time.Sleep(egressRefreshInterval())
+			if n, err := m.EgressReconcileAll(); err != nil {
+				log.Printf("egress reconcile: %v", err)
+			} else if n > 0 {
+				log.Printf("egress reconcile: %d environment(s) updated", n)
+			}
+		}
+	}()
+	go func() {
+		// Volume quotas (phase C4): usage of the named volumes is measured
+		// periodically; an environment over its quota is marked, alarmed and
+		// gets no new deployment. First run only after one interval.
+		for {
+			time.Sleep(volumeCheckInterval())
+			if n, err := m.QuotaOnce(); err != nil {
+				log.Printf("volume quotas: %v", err)
+			} else if n > 0 {
+				log.Printf("volume quotas: %d environment(s) over quota", n)
 			}
 		}
 	}()
