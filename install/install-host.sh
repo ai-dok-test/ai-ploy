@@ -1123,7 +1123,10 @@ EOF
     mkdir -p /etc/systemd/resolved.conf.d
     printf '[Resolve]\nDNSStubListener=no\n' > /etc/systemd/resolved.conf.d/aiploy-no-stub.conf
     systemctl restart systemd-resolved || true
-    systemctl enable --now dnsmasq || true
+    systemctl enable dnsmasq >/dev/null 2>&1 || true
+    # Restart, not enable --now: the package may already run dnsmasq with the
+    # previous (empty) configuration, and --now would leave it in place.
+    systemctl restart dnsmasq || true
   fi
 else
   info "DNS mode external: records for the router/external DNS:"
