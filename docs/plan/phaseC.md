@@ -169,12 +169,26 @@ credential, a certificate bound to exactly one token, and renewal that needs bot
 
 - Opt-in per stack in `aiploy.yaml`: `egress: { allow: ["1.1.1.1/32", "github.com:443"] }`
   (CIDR, or hostname with optional port). Without the key the behavior is unchanged.
+- **Base match (live gap, closed on 2026-12-21):** Docker 29 allocates new bridge networks
+  from `192.168.0.0/16` (/20) once the 172.17–172.31 pools are exhausted. Seven of the 24
+  networks on test-03 were on `192.168.x`, and the source match `-s 172.16.0.0/12` of
+  `firewall.sh` did not cover them: a container on such a network could reach the host
+  (SSH, Caddy), the LAN and in principle the metadata endpoint (measured). `firewall.sh`
+  now also matches the Docker bridge interfaces (`docker0`, `br-+`); measured before/after
+  on test-03: host, gateway, LAN and metadata blocked, DNS and internet still working,
+  unchanged for a 172.x network.
+- The host installer pins `default-address-pools` to `172.16.0.0/12` with size 20 (256
+  networks), so new networks stay inside the documented range and the ~30-network limit
+  disappears. Applying it needs a Docker daemon restart (Pass 3).
+- `aiploy-firewall.service` is `RemainAfterExit=yes`: an upgrade must `systemctl restart`
+  it (or run the script); `enable --now` alone leaves the previous rules in place.
 - Enforcement: aiployd owns the chain `AIPLOY-ENV` (jumped from `DOCKER-USER` **before**
   `AIPLOY-FWD`) and one sub-chain per environment, matched by the subnets of all networks
   with label `com.docker.compose.project=<base project>`. Sub-chain: conntrack accept, DNS to
   `dns_addr`, allow entries (hostnames via `ipset` with timeout), then `DROP`.
 - `install/firewall.sh` only bootstraps the base chains and the `AIPLOY-ENV` jump and never
-  flushes `AIPLOY-ENV*`; `ipset` is added to the host installer.
+  flushes `AIPLOY-ENV*`; `ipset` is added to the host installer. The uninstall path removes
+  the interface jumps as well.
 - Reconciliation: at startup, after every deployment, on destroy, and in the 60 s loop.
   Missing `ipset` with hostname entries fails the deployment closed (`egress_unavailable`).
 - Limitations (documented): DNS tunneling through the platform resolver remains possible,
@@ -260,7 +274,7 @@ Orchestrator hooks before the lanes: `enroll`/`mtls` in `ReservedNames` (done).
 
 | Lane | Scope (write) | Content | Acceptance |
 |---|---|---|---|
-| D | `install/**`, `test/e2e/**`, `docs/spec/05-installer.md`, `docs/runbook.md` | Host installer options (offline CA with preflight, `--mtls`, PKI dir, purge/backup), agent installer enrollment and trust-store opt-in, e2e scripts with client certificates, removal of `python3-yaml` | Fresh-state and upgrade runs of both installers on test-03/test-04; `full-function.sh` 88/88 with mTLS required |
+| D | `install/**`, `test/e2e/**`, `docs/spec/05-installer.md`, `docs/runbook.md` | Host installer options (offline CA with preflight, `--mtls`, PKI dir, purge/backup), agent installer enrollment and trust-store opt-in, e2e scripts with client certificates, removal of `python3-yaml`, `systemctl restart aiploy-firewall.service` on upgrade | Fresh-state and upgrade runs of both installers on test-03/test-04; `full-function.sh` 88/88 with mTLS required |
 | E | `spikes/s3-rootless/**`, `docs/adr/0002-rootless-docker.md` | Rootless evaluation with measurements | Decision recorded with evidence |
 | live (orchestrator) | test-03, test-04 | Backup state; migrate to offline CA; enable mTLS required; re-provision agent; intermediate rotation; rollback drill | Host without root key issues certificates; agent works with certificate only; rotation accepted by a client holding the old root; rollback restores the previous CA |
 
@@ -268,7 +282,7 @@ Orchestrator hooks before the lanes: `enroll`/`mtls` in `ReservedNames` (done).
 
 | Lane | Scope (write) | Content | Acceptance |
 |---|---|---|---|
-| F | `internal/egress/**` (new), `internal/deploy/egress.go` (new), `install/firewall.sh`, `install/aiploy-firewall.*`, `install/install-host.sh` (ipset) | Allowlist parsing, chain/ipset reconciliation, firewall ownership | Live: environment with allowlist reaches allowed destinations and cannot reach others; without allowlist unchanged; firewall timer run keeps env chains |
+| F | `internal/egress/**` (new), `internal/deploy/egress.go` (new), `install/firewall.sh`, `install/aiploy-firewall.*`, `install/install-host.sh` (ipset, address pools, uninstall of the interface jumps) | Allowlist parsing, chain/ipset reconciliation, firewall ownership, pinned Docker address pools | Live: environment with allowlist reaches allowed destinations and cannot reach others; without allowlist unchanged; firewall timer run keeps env chains; probe on a `192.168.x` network stays isolated |
 | G | `internal/deploy/quota.go` (new), `internal/store/quota.go` (new), `internal/config/**` | Quota table (migration v5), measurement loop, deployment gate, alarm | Live: volume over quota → deployment fails with `volume_quota_exceeded`, audit entry, alarm; under quota unaffected |
 
 ### Pass 4 — credentials: C6 and C7
@@ -323,6 +337,9 @@ Publishing a release is an operator decision.
   hostname entries follow DNS with up to 60 s delay.
 - Quotas: measurement-based, not a hard filesystem cap; a volume can exceed its quota by what
   it writes between two checks.
+- Docker address pools: the source-range match of the firewall is supplemented by the bridge
+  interface match (live since 2026-12-21); pinning `default-address-pools` in the installer
+  still needs a Docker daemon restart on existing hosts.
 - GitHub App: live verification against real GitHub pending the operator step.
 - C5: decision only, no rootless mode.
 
