@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -103,6 +104,66 @@ type Store struct {
 
 func Open(dbPath, masterKeyPath string) (*Store, error) {
 	return openWith(dbPath, masterKeyPath, migrations)
+}
+
+// OpenNoMigrate opens the store without applying pending migrations. It
+// still refuses a database whose schema version is newer than this binary
+// knows (nothing is written, no backup is taken).
+//
+// It never writes to the database at all: no schema_migrations table is
+// created and a legacy database (pre-migration-framework, version 1) is not
+// stamped. backup-state uses it, because a backup has to be a rollback
+// point for the previous binary — an opened backup must carry exactly the
+// schema version the running system has.
+func OpenNoMigrate(dbPath, masterKeyPath string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o750); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	if err != nil {
+		return nil, err
+	}
+	s := &Store{db: db, dbPath: dbPath}
+	if err := s.loadKey(masterKeyPath); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.refuseNewerSchema(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// refuseNewerSchema refuses a database whose schema version is newer than
+// this binary supports. It is the read-only variant of the check that
+// migrate performs before its first write.
+func (s *Store) refuseNewerSchema() error {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("migration: %w", err)
+	}
+	defer conn.Close()
+	current, tracked, err := schemaVersion(ctx, conn)
+	if err != nil {
+		return fmt.Errorf("migration: %w", err)
+	}
+	if !tracked {
+		// A database without schema_migrations but with a legacy table is a
+		// version-1 database of a binary before the migration framework.
+		legacy, err := hasLegacyTables(ctx, conn)
+		if err != nil {
+			return fmt.Errorf("migration: %w", err)
+		}
+		if legacy {
+			current = 1
+		}
+	}
+	if current > len(migrations) {
+		return fmt.Errorf("migration: database schema version %d is newer than this binary supports (version %d): binary too old, upgrade aiployd", current, len(migrations))
+	}
+	return nil
 }
 
 // openWith opens the store and applies the given migration list. Production

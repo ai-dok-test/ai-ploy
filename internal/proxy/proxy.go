@@ -40,11 +40,26 @@ func Render(cfg config.Config, routes []Route) string {
 	} else {
 		b.WriteString("\tskip_install_trust\n")
 		b.WriteString("\tlocal_certs\n")
-		b.WriteString("\tpki {\n\t\tca local {\n\t\t\tname \"ai-ploy Local Authority\"\n\t\t}\n\t}\n")
+		b.WriteString("\tpki {\n")
+		// The CA id stays "local": a custom id makes Caddy provision the
+		// default local CA as well and install it into the system trust
+		// store (spike S-C1-b).
+		b.WriteString("\t\tca local {\n")
+		b.WriteString("\t\t\tname \"ai-ploy Local Authority\"\n")
+		if cfg.CAMode == config.CAModeOffline {
+			// Offline root CA: the host holds only a rotatable intermediate,
+			// the root certificate is provided without its key (S-C1-a).
+			b.WriteString("\t\t\troot {\n\t\t\t\tcert " + filepath.Join(cfg.CADir, "root.crt") + "\n\t\t\t}\n")
+			b.WriteString("\t\t\tintermediate {\n\t\t\t\tcert " + filepath.Join(cfg.CADir, "intermediate.crt") + "\n\t\t\t\tkey " + filepath.Join(cfg.CADir, "intermediate.key") + "\n\t\t\t}\n")
+		}
+		b.WriteString("\t\t}\n\t}\n")
 	}
 	b.WriteString("}\n\n")
+	// The ca.<domain> site serves ca_public_dir, never ca_dir: ca_dir holds
+	// private keys in offline mode (the intermediate key), the public
+	// directory contains only the root certificate (see EnsurePublicRoot).
 	b.WriteString("(ca_files) {\n")
-	b.WriteString("\troot * " + cfg.CADir + "\n")
+	b.WriteString("\troot * " + cfg.CAPublicDir + "\n")
 	b.WriteString("\theader Content-Type application/x-x509-ca-cert\n")
 	b.WriteString("\theader Content-Disposition \"attachment; filename=aiploy-root.crt\"\n")
 	b.WriteString("\t@root path /root.crt\n")
@@ -66,19 +81,100 @@ func Render(cfg config.Config, routes []Route) string {
 	return b.String()
 }
 
-// Reload writes the config file and loads it via the admin API.
-// Errors are returned so the caller can record them on the deployment;
-// the platform stays operable even without a reload (Caddy keeps running with the old config).
+// EnsurePublicRoot publishes the root certificate of the CA in
+// ca_public_dir: the ca.<domain> site serves only this directory, because
+// ca_dir holds private keys in offline mode (the intermediate key). The
+// copy is atomic (temp file + rename) and the file gets 0644.
+//
+// In managed mode a missing root.crt is not an error: Caddy provisions its
+// CA lazily on the first certificate, and a later reload publishes it. In
+// offline mode the file must exist (the config validation and the
+// aiployd start check enforce this) and a failure is an error.
+func EnsurePublicRoot(cfg config.Config) error {
+	src := filepath.Join(cfg.CADir, "root.crt")
+	data, err := os.ReadFile(src)
+	if err != nil {
+		if cfg.CAMode != config.CAModeOffline && os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("ca root certificate %s: %w", src, err)
+	}
+	if err := os.MkdirAll(cfg.CAPublicDir, 0o755); err != nil {
+		return fmt.Errorf("create %s: %w", cfg.CAPublicDir, err)
+	}
+	dst := cfg.CAPublicRootPath()
+	tmp := dst + fmt.Sprintf(".tmp-%d", os.Getpid())
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", tmp, err)
+	}
+	// In case the temp file already existed with another mode.
+	_ = os.Chmod(tmp, 0o644)
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("publish %s: %w", dst, err)
+	}
+	return nil
+}
+
+// adminLoad posts the configuration to the admin API of the Caddy instance
+// listening on the given Unix socket and returns the HTTP status and the
+// response body. It is a package variable so that the tests can inject a
+// fake admin API.
+var adminLoad = func(sockPath string, content []byte) (int, []byte, error) {
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+				return net.Dial("unix", sockPath)
+			},
+		},
+	}
+	req, err := http.NewRequest(http.MethodPost, "http://localhost/load", bytes.NewReader(content))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "text/caddyfile")
+	req.Header.Set("Cache-Control", "must-revalidate")
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, body, nil
+}
+
+// Reload loads the configuration via the admin API and persists the
+// Caddyfile afterwards. The order matters: the file on disk is what Caddy
+// starts from after a restart, so a configuration that Caddy rejected must
+// never become that file — a failed load leaves the existing file
+// byte-identical and returns the error. Errors are returned so the caller
+// can record them on the deployment; the platform stays operable even
+// without a reload (Caddy keeps running with the old config and the old
+// file).
 func Reload(cfg config.Config, content string) error {
-	if err := os.MkdirAll(filepath.Dir(cfg.CaddyConfigPath), 0o750); err != nil {
+	status, body, err := adminLoad(cfg.CaddyAdminSock, []byte(content))
+	if err != nil {
+		return fmt.Errorf("caddy admin: %w", err)
+	}
+	if status >= 300 {
+		return fmt.Errorf("caddy load HTTP %d: %s", status, string(body))
+	}
+	return persistCaddyfile(cfg.CaddyConfigPath, content)
+}
+
+// persistCaddyfile writes the Caddyfile atomically (temp file + rename). It
+// is only called after a successful load. Caddy runs as its own user and
+// must be able to read the file at startup: set group caddy (fallback:
+// world-readable).
+func persistCaddyfile(path, content string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return err
 	}
-	tmp := cfg.CaddyConfigPath + ".tmp"
+	tmp := path + fmt.Sprintf(".tmp-%d", os.Getpid())
 	if err := os.WriteFile(tmp, []byte(content), 0o640); err != nil {
 		return err
 	}
-	// Caddy runs as its own user and must be able to read the file at startup:
-	// set group caddy (fallback: group-readable for everyone).
 	if grp, err := user.LookupGroup("caddy"); err == nil {
 		if gid, err := strconv.Atoi(grp.Gid); err == nil {
 			_ = os.Chown(tmp, -1, gid)
@@ -86,31 +182,9 @@ func Reload(cfg config.Config, content string) error {
 	} else {
 		_ = os.Chmod(tmp, 0o644)
 	}
-	if err := os.Rename(tmp, cfg.CaddyConfigPath); err != nil {
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		return err
-	}
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-		Transport: &http.Transport{
-			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-				return net.Dial("unix", cfg.CaddyAdminSock)
-			},
-		},
-	}
-	req, err := http.NewRequest(http.MethodPost, "http://localhost/load", bytes.NewReader([]byte(content)))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "text/caddyfile")
-	req.Header.Set("Cache-Control", "must-revalidate")
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("caddy admin: %w", err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("caddy load HTTP %d: %s", resp.StatusCode, string(body))
 	}
 	return nil
 }
@@ -145,6 +219,11 @@ func RoutesFromStore(cfg config.Config, st *store.Store) ([]Route, error) {
 }
 
 func ReloadFromStore(cfg config.Config, st *store.Store) error {
+	// Publish the root certificate before the render: the ca.<domain> site
+	// serves ca_public_dir (see EnsurePublicRoot).
+	if err := EnsurePublicRoot(cfg); err != nil {
+		return err
+	}
 	routes, err := RoutesFromStore(cfg, st)
 	if err != nil {
 		return err

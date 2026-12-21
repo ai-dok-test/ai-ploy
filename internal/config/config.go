@@ -16,12 +16,23 @@ type Config struct {
 	CaddyAdminSock  string `yaml:"caddy_admin_socket"`
 	CaddyConfigPath string `yaml:"caddy_config_path"`
 	CADir           string `yaml:"ca_dir"`
-	DNSAddr         string `yaml:"dns_addr"`
-	Exposure        string `yaml:"exposure"`
-	TLSMode         string `yaml:"tls_mode"`
-	ACMEEmail       string `yaml:"acme_email"`
-	BackupRepo      string `yaml:"backup_repo"`
-	BackupPassFile  string `yaml:"backup_passphrase_file"`
+	// CAMode selects the CA: "managed" (Caddy provisions and holds its own
+	// CA, the default) or "offline" (an operator root with a host-only
+	// intermediate in ca_dir). An unknown value is a start-up error.
+	CAMode string `yaml:"ca_mode"`
+	// CAPublicDir is the directory that the ca.<domain> site serves. It
+	// contains only the root certificate; ca_dir may hold private keys and
+	// is never served.
+	CAPublicDir string `yaml:"ca_public_dir"`
+	// EnrollListen is the loopback listener of the mTLS enrollment API
+	// (phase C2). It is a separate listener behind enroll.<domain>.
+	EnrollListen   string `yaml:"enroll_listen"`
+	DNSAddr        string `yaml:"dns_addr"`
+	Exposure       string `yaml:"exposure"`
+	TLSMode        string `yaml:"tls_mode"`
+	ACMEEmail      string `yaml:"acme_email"`
+	BackupRepo     string `yaml:"backup_repo"`
+	BackupPassFile string `yaml:"backup_passphrase_file"`
 	// BackupResticEnvFile points to a root-only KEY=VALUE file whose entries
 	// are passed to every restic call (e.g. AWS_ACCESS_KEY_ID,
 	// AWS_SECRET_ACCESS_KEY, AWS_DEFAULT_REGION).
@@ -42,13 +53,27 @@ type Config struct {
 	MonitorWebhookURL string `yaml:"monitor_webhook_url"`
 }
 
+// CA modes (ca_mode). Anything else is rejected by Validate.
+const (
+	CAModeManaged = "managed"
+	CAModeOffline = "offline"
+)
+
+// managedCADir is the default ca_dir: the directory of the CA that Caddy
+// provisions and holds itself. It contains the private keys of that CA and
+// must never be configured as the ca_dir of the offline mode.
+const managedCADir = "/var/lib/caddy/.local/share/caddy/pki/authorities/local"
+
 func Defaults() Config {
 	return Config{
 		Listen:          "127.0.0.1:8080",
 		StateDir:        "/var/lib/aiploy",
 		CaddyAdminSock:  "/run/caddy/admin.sock",
 		CaddyConfigPath: "/var/lib/aiploy/caddy/Caddyfile",
-		CADir:           "/var/lib/caddy/.local/share/caddy/pki/authorities/local",
+		CADir:           managedCADir,
+		CAMode:          CAModeManaged,
+		CAPublicDir:     "/var/lib/aiploy/ca-public",
+		EnrollListen:    "127.0.0.1:8081",
 		Exposure:        "lan",
 		TLSMode:         "internal",
 		BackupRepo:      "/var/lib/aiploy/backups/restic",
@@ -117,6 +142,12 @@ func Load(path string) (Config, error) {
 				cfg.CaddyConfigPath = v
 			case "ca_dir":
 				cfg.CADir = v
+			case "ca_mode":
+				cfg.CAMode = v
+			case "ca_public_dir":
+				cfg.CAPublicDir = v
+			case "enroll_listen":
+				cfg.EnrollListen = v
 			case "dns_addr":
 				cfg.DNSAddr = v
 			case "exposure":
@@ -155,6 +186,17 @@ func Load(path string) (Config, error) {
 	if v := os.Getenv("AIPLOY_STATE_DIR"); v != "" {
 		cfg.StateDir = v
 	}
+	// The CA settings: the environment wins over the file. An unknown
+	// ca_mode fails the validation below.
+	if v := os.Getenv("AIPLOY_CA_MODE"); v != "" {
+		cfg.CAMode = v
+	}
+	if v := os.Getenv("AIPLOY_CA_PUBLIC_DIR"); v != "" {
+		cfg.CAPublicDir = v
+	}
+	if v := os.Getenv("AIPLOY_ENROLL_LISTEN"); v != "" {
+		cfg.EnrollListen = v
+	}
 	// The monitoring settings: the environment wins over the file, an
 	// invalid value falls back to the default.
 	if v := os.Getenv("AIPLOY_MONITOR_INTERVAL_SEC"); v != "" {
@@ -176,11 +218,48 @@ func Load(path string) (Config, error) {
 	}
 	cfg.MonitorIntervalSec = normalizeMonitorInterval(cfg.MonitorIntervalSec)
 	cfg.MonitorFailThreshold = normalizeMonitorThreshold(cfg.MonitorFailThreshold)
+	if err := cfg.Validate(); err != nil {
+		return cfg, err
+	}
 	if cfg.Domain == "" {
 		return cfg, fmt.Errorf("domain is not set (config or AIPLOY_DOMAIN)")
 	}
 	return cfg, nil
 }
+
+// Validate checks the CA configuration. An unknown ca_mode is an error (not
+// a silent default), and the offline mode requires a ca_dir of its own that
+// contains readable root.crt, intermediate.crt and intermediate.key — this
+// checks readability, aiployd additionally checks the cryptographic
+// consistency (pki.VerifyChain) before the first proxy reload.
+func (c Config) Validate() error {
+	switch c.CAMode {
+	case CAModeManaged:
+		return nil
+	case CAModeOffline:
+		if c.CADir == "" {
+			return fmt.Errorf("ca_mode offline requires ca_dir")
+		}
+		if c.CADir == managedCADir {
+			return fmt.Errorf("ca_mode offline requires an explicit ca_dir (the default %s belongs to the CA managed by Caddy and holds its private keys)", managedCADir)
+		}
+		for _, name := range []string{"root.crt", "intermediate.crt", "intermediate.key"} {
+			p := filepath.Join(c.CADir, name)
+			f, err := os.Open(p)
+			if err != nil {
+				return fmt.Errorf("ca_mode offline: %s is not readable: %w", p, err)
+			}
+			f.Close()
+		}
+		return nil
+	default:
+		return fmt.Errorf("ca_mode must be %s or %s, got %q (config or AIPLOY_CA_MODE)", CAModeManaged, CAModeOffline, c.CAMode)
+	}
+}
+
+// CAPublicRootPath is the published root certificate that the ca.<domain>
+// site serves.
+func (c Config) CAPublicRootPath() string { return filepath.Join(c.CAPublicDir, "root.crt") }
 
 // parseIntOrZero parses an integer. An invalid value becomes 0, which the
 // normalizers of the monitoring settings turn into the default.

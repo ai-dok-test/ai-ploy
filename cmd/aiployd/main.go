@@ -12,6 +12,7 @@ import (
 	"aiploy/internal/api"
 	"aiploy/internal/config"
 	"aiploy/internal/deploy"
+	"aiploy/internal/pki"
 	"aiploy/internal/proxy"
 	"aiploy/internal/store"
 )
@@ -57,6 +58,13 @@ func main() {
 		if err := os.MkdirAll(d, 0o750); err != nil {
 			log.Fatalf("mkdir %s: %v", d, err)
 		}
+	}
+
+	// Offline CA: verify root, intermediate and key before anything else
+	// happens — a broken or soon-expiring hierarchy must fail the start
+	// with a precise message instead of producing broken TLS later.
+	if cfg.CAMode == config.CAModeOffline {
+		verifyOfflineCA(cfg)
 	}
 
 	st, err := store.Open(cfg.DBPath(), cfg.MasterKeyPath())
@@ -109,6 +117,13 @@ func main() {
 		log.Printf("warn: port refresh on startup failed: %v", refreshErr)
 	}
 
+	// Publish the root certificate before the first reload: the ca.<domain>
+	// site serves ca_public_dir, never ca_dir (which holds key material in
+	// offline mode). ReloadFromStore repeats this before every reload.
+	if err := proxy.EnsurePublicRoot(cfg); err != nil {
+		log.Printf("warn: publishing the CA root failed: %v", err)
+	}
+
 	// Load the Caddy configuration from the actual state (if Caddy is running).
 	if err := proxy.ReloadFromStore(cfg, st); err != nil {
 		log.Printf("warn: caddy reload on startup failed: %v", err)
@@ -124,9 +139,41 @@ func main() {
 	log.Fatal(httpSrv.ListenAndServe())
 }
 
+// verifyOfflineCA runs pki.VerifyChain on the configured offline CA files
+// before the first proxy reload and exits with a precise message (including
+// the expiry warning) when the hierarchy is broken or expiring.
+func verifyOfflineCA(cfg config.Config) {
+	rootPEM, err := os.ReadFile(filepath.Join(cfg.CADir, "root.crt"))
+	if err != nil {
+		log.Fatalf("offline CA (%s): %v", cfg.CADir, err)
+	}
+	interPEM, err := os.ReadFile(filepath.Join(cfg.CADir, "intermediate.crt"))
+	if err != nil {
+		log.Fatalf("offline CA (%s): %v", cfg.CADir, err)
+	}
+	keyPEM, err := os.ReadFile(filepath.Join(cfg.CADir, "intermediate.key"))
+	if err != nil {
+		log.Fatalf("offline CA (%s): %v", cfg.CADir, err)
+	}
+	rep, err := pki.VerifyChain(rootPEM, interPEM, keyPEM)
+	if err != nil {
+		log.Fatalf("offline CA (%s) is invalid: %v", cfg.CADir, err)
+	}
+	log.Printf("offline CA ok: root %s, intermediate %s valid until %s (%d day(s) left)",
+		rep.RootFingerprint, rep.IntermediateFingerprint,
+		rep.IntermediateNotAfter.UTC().Format(time.RFC3339), rep.DaysLeft)
+	if rep.Warning != "" {
+		log.Printf("warn: offline CA: %s", rep.Warning)
+	}
+}
+
 // runBackupState: `aiployd backup-state <ziel>` sichert DB, Master-Key,
 // configuration, deploy keys and CA files into a directory (phase 4).
 // Treat the directory as confidential (it contains keys).
+//
+// The store is opened without migrating (store.OpenNoMigrate): a backup has
+// to be a rollback point for the previous binary, so opening it must not
+// change the schema. A database of a newer binary is refused.
 func runBackupState(args []string) {
 	if len(args) < 1 {
 		fmt.Fprintln(os.Stderr, "Usage: aiployd backup-state <target-directory> [--config path]")
@@ -155,7 +202,7 @@ func runBackupState(args []string) {
 	if err := os.MkdirAll(target, 0o750); err != nil {
 		log.Fatalf("create target: %v", err)
 	}
-	st, err := store.Open(cfg.DBPath(), cfg.MasterKeyPath())
+	st, err := store.OpenNoMigrate(cfg.DBPath(), cfg.MasterKeyPath())
 	if err != nil {
 		log.Fatalf("open store: %v", err)
 	}

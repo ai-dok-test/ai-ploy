@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,12 +19,12 @@ const testDSN = "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
 // testTokenFull is the plaintext of the token in the v1 fixture.
 const testTokenFull = "aip_abc123_d0odbeef"
 
-// testMigration4 is a test-only migration that really changes the schema.
-// The production migrations are version 1 (the baseline), version 2 (the
-// active slot of the blue-green deployment) and version 3 (the branch of an
-// environment).
-var testMigration4 = migration{
-	Version: 4,
+// testExtraMigration is a test-only migration that really changes the
+// schema. Its version is always the next free one after the production
+// migrations, and extendedMigrations copies the production list instead of
+// indexing it: the tests keep working when a real version 4 is added (C2).
+var testExtraMigration = migration{
+	Version: len(migrations) + 1,
 	Name:    "test-project-notes",
 	Stmts: []string{
 		`ALTER TABLE projects ADD COLUMN notes TEXT DEFAULT ''`,
@@ -31,9 +32,30 @@ var testMigration4 = migration{
 	},
 }
 
-// extendedMigrations is the production list plus the test-only version 4.
+// extendedMigrations is a copy of the production list plus the test-only
+// migration with the next free version.
 func extendedMigrations() []migration {
-	return []migration{migrations[0], migrations[1], migrations[2], testMigration4}
+	list := make([]migration, len(migrations), len(migrations)+1)
+	copy(list, migrations)
+	return append(list, testExtraMigration)
+}
+
+// expectVersionRows asserts that the database records exactly the versions
+// 1..n, in order and each with an applied_at.
+func expectVersionRows(t *testing.T, dbPath string, n int) {
+	t.Helper()
+	rows := versionRows(t, dbPath)
+	if len(rows) != n {
+		t.Fatalf("expected %d version rows, got %+v", n, rows)
+	}
+	for i, r := range rows {
+		if r.version != i+1 {
+			t.Fatalf("unexpected version rows: %+v", rows)
+		}
+		if r.appliedAt == "" {
+			t.Fatalf("missing applied_at: %+v", rows)
+		}
+	}
 }
 
 type versionRow struct {
@@ -231,16 +253,9 @@ func TestMigrationV1ToV2KeepsData(t *testing.T) {
 
 	checkFixtureData(t, st)
 
-	// the versions 2, 3 and 4 are recorded, version 1 (the legacy stamp) as well
-	rows := versionRows(t, dbPath)
-	if len(rows) != 4 || rows[0].version != 1 || rows[1].version != 2 || rows[2].version != 3 || rows[3].version != 4 {
-		t.Fatalf("unexpected version rows: %+v", rows)
-	}
-	for _, r := range rows {
-		if r.appliedAt == "" {
-			t.Fatalf("missing applied_at: %+v", rows)
-		}
-	}
+	// all versions up to the test migration are recorded, version 1 (the
+	// legacy stamp) as well
+	expectVersionRows(t, dbPath, len(extendedMigrations()))
 
 	// the schema change of version 2 is visible
 	if !hasColumn(t, dbPath, "environments", "active_slot") {
@@ -250,12 +265,12 @@ func TestMigrationV1ToV2KeepsData(t *testing.T) {
 	if !hasColumn(t, dbPath, "environments", "branch") {
 		t.Fatal("column branch of migration 3 is missing")
 	}
-	// the schema change of version 4 is visible
+	// the schema change of the test migration is visible
 	if !hasColumn(t, dbPath, "projects", "notes") {
-		t.Fatal("column notes of migration 4 is missing")
+		t.Fatal("column notes of the test migration is missing")
 	}
 	if !hasTable(t, dbPath, "project_notes") {
-		t.Fatal("table project_notes of migration 4 is missing")
+		t.Fatal("table project_notes of the test migration is missing")
 	}
 
 	// the backup holds the state before the migration
@@ -270,10 +285,7 @@ func TestMigrationV1ToV2KeepsData(t *testing.T) {
 		t.Fatalf("open backup: %v", err)
 	}
 	defer bak.Close()
-	bakRows := versionRows(t, copyPath)
-	if len(bakRows) != 3 || bakRows[0].version != 1 || bakRows[1].version != 2 || bakRows[2].version != 3 {
-		t.Fatalf("backup has unexpected version rows: %+v", bakRows)
-	}
+	expectVersionRows(t, copyPath, len(migrations))
 	checkFixtureData(t, bak)
 }
 
@@ -293,8 +305,9 @@ func TestMigrationSecondStartIsNoop(t *testing.T) {
 
 	before := backups(t, dir)
 	rowsBefore := versionRows(t, dbPath)
-	if len(before) != 3 {
-		t.Fatalf("expected exactly three backups, got %v", before)
+	// every pending migration after the legacy stamp takes a backup
+	if len(before) != len(extendedMigrations())-1 {
+		t.Fatalf("expected exactly %d backups, got %v", len(extendedMigrations())-1, before)
 	}
 
 	st2, err := openWith(dbPath, keyPath, extendedMigrations())
@@ -324,13 +337,16 @@ func TestMigrationSecondStartIsNoop(t *testing.T) {
 }
 
 // TestMigrationRefusesNewerSchema: a database of a newer binary is refused
-// without any write and without a backup.
+// without any write and without a backup. The inserted versions and the
+// expected message are derived from the migration list, so the test keeps
+// working when a real version 4 is added.
 func TestMigrationRefusesNewerSchema(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "aiploy.db")
 	keyPath := filepath.Join(dir, "master.key")
 	writeMasterKey(t, keyPath)
 
+	known := len(extendedMigrations())
 	db, err := sql.Open("sqlite", dbPath+testDSN)
 	if err != nil {
 		t.Fatal(err)
@@ -338,7 +354,7 @@ func TestMigrationRefusesNewerSchema(t *testing.T) {
 	if _, err := db.Exec(schemaMigrationsDDL); err != nil {
 		t.Fatal(err)
 	}
-	for v := 1; v <= 5; v++ {
+	for v := 1; v <= known+1; v++ {
 		if _, err := db.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)`, v, "2026-01-01T00:00:00Z"); err != nil {
 			t.Fatal(err)
 		}
@@ -353,7 +369,7 @@ func TestMigrationRefusesNewerSchema(t *testing.T) {
 		t.Fatal("expected an error for a newer schema")
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, "version 5") || !strings.Contains(msg, "version 4") {
+	if !strings.Contains(msg, fmt.Sprintf("version %d", known+1)) || !strings.Contains(msg, fmt.Sprintf("version %d", known)) {
 		t.Fatalf("error does not name both versions: %v", err)
 	}
 	if !strings.Contains(msg, "too old") {
@@ -386,15 +402,7 @@ func TestMigrationFreshDatabase(t *testing.T) {
 	}
 	defer st.Close()
 
-	rows := versionRows(t, dbPath)
-	if len(rows) != 3 || rows[0].version != 1 || rows[1].version != 2 || rows[2].version != 3 {
-		t.Fatalf("unexpected version rows: %+v", rows)
-	}
-	for _, r := range rows {
-		if r.appliedAt == "" {
-			t.Fatalf("missing applied_at: %+v", rows)
-		}
-	}
+	expectVersionRows(t, dbPath, len(migrations))
 	if b := backups(t, dir); len(b) != 0 {
 		t.Fatalf("a fresh database must not create a backup: %v", b)
 	}
@@ -481,15 +489,13 @@ func TestMigrationV2ToV3AddsBranch(t *testing.T) {
 	if !ok || d.SHA != "sha2" || d.Branch != "" {
 		t.Fatalf("the deployment is lost: %+v ok=%v", d, ok)
 	}
-	// The backup of the state before the migration is there.
+	// The backups of the migrations to the current version are there, the
+	// stamp itself did not create one.
 	if _, err := os.Stat(dbPath + ".bak-2"); err != nil {
 		t.Fatalf("backup missing: %v", err)
 	}
 	// The versions 1, 2 and 3 are recorded.
-	rows := versionRows(t, dbPath)
-	if len(rows) != 3 || rows[0].version != 1 || rows[1].version != 2 || rows[2].version != 3 {
-		t.Fatalf("unexpected version rows: %+v", rows)
-	}
+	expectVersionRows(t, dbPath, len(migrations))
 
 	// Two dev environments of the project with different branches are
 	// possible, a duplicate is not.
@@ -588,10 +594,7 @@ func TestMigrationV1ToV2AddsActiveSlot(t *testing.T) {
 	if e2.ActiveSlot != "a" {
 		t.Fatalf("active slot = %q, want a", e2.ActiveSlot)
 	}
-	rows := versionRows(t, dbPath)
-	if len(rows) != 3 || rows[0].version != 1 || rows[1].version != 2 || rows[2].version != 3 {
-		t.Fatalf("unexpected version rows: %+v", rows)
-	}
+	expectVersionRows(t, dbPath, len(migrations))
 	// A second start is a no-op: no new backup, same version rows.
 	before := backups(t, dir)
 	rowsBefore := versionRows(t, dbPath)
@@ -677,11 +680,8 @@ func TestMigrationConcurrentOpen(t *testing.T) {
 			t.Fatalf("start %d failed: %v", i, err)
 		}
 	}
-	rows := versionRows(t, dbPath)
-	if len(rows) != 4 || rows[0].version != 1 || rows[1].version != 2 || rows[2].version != 3 || rows[3].version != 4 {
-		t.Fatalf("unexpected version rows: %+v", rows)
-	}
-	if b := backups(t, dir); len(b) != 3 {
+	expectVersionRows(t, dbPath, len(extendedMigrations()))
+	if b := backups(t, dir); len(b) != len(extendedMigrations())-1 {
 		t.Fatalf("unexpected backups: %v", b)
 	}
 }
@@ -702,18 +702,16 @@ func TestLegacyDatabaseStampedWithoutBackup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	rows := versionRows(t, dbPath)
-	if len(rows) != 3 || rows[0].version != 1 || rows[1].version != 2 || rows[2].version != 3 {
-		t.Fatalf("legacy database not stamped: %+v", rows)
-	}
-	// The backups of the migrations to version 2 and 3 are there, the stamp
+	expectVersionRows(t, dbPath, len(migrations))
+	// Every migration after the legacy stamp takes a backup, the stamp
 	// itself did not create one.
-	if b := backups(t, dir); len(b) != 2 {
+	if b := backups(t, dir); len(b) != len(migrations)-1 {
 		t.Fatalf("unexpected backups: %v", b)
 	}
 	checkFixtureData(t, st)
 	st.Close()
 
+	rows := versionRows(t, dbPath)
 	st2, err := openWith(dbPath, keyPath, migrations)
 	if err != nil {
 		t.Fatalf("second open: %v", err)
@@ -723,7 +721,142 @@ func TestLegacyDatabaseStampedWithoutBackup(t *testing.T) {
 	if len(rows2) != len(rows) || rows2[0] != rows[0] {
 		t.Fatalf("second start changed the version rows: %+v -> %+v", rows, rows2)
 	}
-	if b := backups(t, dir); len(b) != 2 {
+	if b := backups(t, dir); len(b) != len(migrations)-1 {
 		t.Fatalf("the second start created a backup: %v", b)
+	}
+}
+
+// TestOpenNoMigrateKeepsSchemaVersion: backup-state opens the store without
+// migrating: a database at the current version stays exactly there (no new
+// version rows, no backup) and the data stays readable.
+func TestOpenNoMigrateKeepsSchemaVersion(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "aiploy.db")
+	keyPath := filepath.Join(dir, "master.key")
+	v1Fixture(t, dbPath, keyPath)
+
+	st, err := openWith(dbPath, keyPath, migrations)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	st.Close()
+	before := versionRows(t, dbPath)
+	backupsBefore := backups(t, dir)
+
+	st2, err := OpenNoMigrate(dbPath, keyPath)
+	if err != nil {
+		t.Fatalf("OpenNoMigrate: %v", err)
+	}
+	defer st2.Close()
+	checkFixtureData(t, st2)
+
+	after := versionRows(t, dbPath)
+	if len(after) != len(before) {
+		t.Fatalf("OpenNoMigrate changed the version rows: %+v -> %+v", before, after)
+	}
+	for i := range before {
+		if before[i] != after[i] {
+			t.Fatalf("version row changed: %+v -> %+v", before[i], after[i])
+		}
+	}
+	if b := backups(t, dir); len(b) != len(backupsBefore) {
+		t.Fatalf("OpenNoMigrate created a backup: %v -> %v", backupsBefore, b)
+	}
+	// The database is still at the current version.
+	expectVersionRows(t, dbPath, len(migrations))
+	// A normal open afterwards still works (and migrates nothing).
+	st3, err := openWith(dbPath, keyPath, migrations)
+	if err != nil {
+		t.Fatalf("open after OpenNoMigrate: %v", err)
+	}
+	defer st3.Close()
+	checkFixtureData(t, st3)
+}
+
+// TestOpenNoMigrateLeavesLegacyDatabaseUntouched: a database from before
+// the migration framework (version 1, no schema_migrations) is not stamped
+// and not migrated: the backup must stay a rollback point for the old
+// binary.
+func TestOpenNoMigrateLeavesLegacyDatabaseUntouched(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "aiploy.db")
+	keyPath := filepath.Join(dir, "master.key")
+	v1Fixture(t, dbPath, keyPath)
+
+	st, err := OpenNoMigrate(dbPath, keyPath)
+	if err != nil {
+		t.Fatalf("OpenNoMigrate: %v", err)
+	}
+	defer st.Close()
+	// The data is readable through the store (the legacy tables are the
+	// baseline schema).
+	if _, ok := st.ProjectByName("shop"); !ok {
+		t.Fatal("project lost")
+	}
+	// No schema_migrations table was created and no backup was taken.
+	if hasTable(t, dbPath, "schema_migrations") {
+		t.Fatal("OpenNoMigrate created the schema_migrations table")
+	}
+	if b := backups(t, dir); len(b) != 0 {
+		t.Fatalf("OpenNoMigrate created a backup: %v", b)
+	}
+	// A normal open afterwards migrates the legacy database as usual.
+	st2, err := openWith(dbPath, keyPath, migrations)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st2.Close()
+	expectVersionRows(t, dbPath, len(migrations))
+}
+
+// TestOpenNoMigrateRefusesNewerSchema: like a normal open, the no-migrate
+// open refuses a database of a newer binary — without any write.
+func TestOpenNoMigrateRefusesNewerSchema(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "aiploy.db")
+	keyPath := filepath.Join(dir, "master.key")
+	writeMasterKey(t, keyPath)
+
+	known := len(migrations)
+	db, err := sql.Open("sqlite", dbPath+testDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(schemaMigrationsDDL); err != nil {
+		t.Fatal(err)
+	}
+	for v := 1; v <= known+1; v++ {
+		if _, err := db.Exec(`INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)`, v, "2026-01-01T00:00:00Z"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+
+	before := versionRows(t, dbPath)
+
+	st, err := OpenNoMigrate(dbPath, keyPath)
+	if err == nil {
+		st.Close()
+		t.Fatal("expected an error for a newer schema")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, fmt.Sprintf("version %d", known+1)) || !strings.Contains(msg, fmt.Sprintf("version %d", known)) {
+		t.Fatalf("error does not name both versions: %v", err)
+	}
+	if !strings.Contains(msg, "too old") {
+		t.Fatalf("error does not say that the binary is too old: %v", err)
+	}
+
+	after := versionRows(t, dbPath)
+	if len(after) != len(before) {
+		t.Fatalf("version rows changed: %+v -> %+v", before, after)
+	}
+	for i := range before {
+		if before[i] != after[i] {
+			t.Fatalf("version row changed: %+v -> %+v", before[i], after[i])
+		}
+	}
+	if b := backups(t, dir); len(b) != 0 {
+		t.Fatalf("a backup was created: %v", b)
 	}
 }

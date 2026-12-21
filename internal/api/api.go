@@ -24,6 +24,7 @@ import (
 
 	"aiploy/internal/config"
 	"aiploy/internal/deploy"
+	"aiploy/internal/pki"
 	"aiploy/internal/store"
 )
 
@@ -346,7 +347,26 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	if checks["docker"] != "ok" {
 		status = 503
 	}
-	writeJSON(w, status, map[string]any{"ok": status == 200, "checks": checks})
+	writeJSON(w, status, map[string]any{"ok": status == 200, "checks": checks, "ca": s.caHealth()})
+}
+
+// caHealth reports the CA mode and, in offline mode, the remaining lifetime
+// of the intermediate (rotation planning, phase C1). It reports only the
+// fields that apply — in managed mode Caddy owns the CA — and never any key
+// material. An unreadable intermediate is reported as an error field.
+func (s *Server) caHealth() map[string]any {
+	out := map[string]any{"mode": s.cfg.CAMode}
+	if s.cfg.CAMode != config.CAModeOffline {
+		return out
+	}
+	cert, err := pki.ParseCertificateFile(filepath.Join(s.cfg.CADir, "intermediate.crt"))
+	if err != nil {
+		out["error"] = "intermediate certificate unreadable"
+		return out
+	}
+	out["intermediate_not_after"] = cert.NotAfter.UTC().Format(time.RFC3339)
+	out["intermediate_days_left"] = pki.DaysLeft(cert)
+	return out
 }
 
 // validRepoURL restricts repository URLs: no option injection (leading -),

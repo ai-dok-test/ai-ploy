@@ -126,6 +126,12 @@ func printJSON(v any) {
 }
 
 func main() {
+	// `ca` is the offline CA tooling: it works on local files and needs no
+	// API configuration, so it is dispatched before any HTTP client is
+	// built. It exits with 1 on a failed verification, 2 on usage errors.
+	if len(os.Args) > 1 && os.Args[1] == "ca" {
+		os.Exit(runCA(os.Args[2:]))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "mcp" {
 		runMCP()
 		return
@@ -168,6 +174,10 @@ func usage() {
   aiploy secret list <projekt> <env>
   aiploy deployment status <id>
   aiploy deployment cancel <id>
+  aiploy ca init-root --out DIR [--cn ...] [--days 3650] [--force]
+  aiploy ca issue-intermediate --root-cert F --root-key F --out DIR [--cn ...] [--days 1825] [--force]
+  aiploy ca verify --root-cert F --intermediate-cert F --intermediate-key F
+  aiploy ca fingerprint --cert F
   aiploy mcp            MCP server (stdio) for OpenCode`)
 }
 

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -18,6 +19,35 @@ func clearMonitorEnv(t *testing.T) {
 	} {
 		t.Setenv(k, "")
 	}
+}
+
+// clearCAEnv removes the CA environment variables, so that a test does not
+// see the values of another test or of the machine.
+func clearCAEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"AIPLOY_CA_MODE",
+		"AIPLOY_CA_PUBLIC_DIR",
+		"AIPLOY_ENROLL_LISTEN",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
+// writeOfflineCAFiles creates a readable offline CA directory (the file
+// contents are placeholders; the readability is what Validate checks — the
+// cryptographic check happens in aiployd via pki.VerifyChain).
+func writeOfflineCAFiles(t *testing.T, dir string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"root.crt", "intermediate.crt", "intermediate.key"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("placeholder\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
 }
 
 // writeConfig writes a configuration file and returns its path.
@@ -230,5 +260,142 @@ func TestConfigMonitorInvalidEnvBoolKeepsFileValue(t *testing.T) {
 	}
 	if cfg.MonitorAutoRollback {
 		t.Error("monitor auto rollback = true, want the value of the file (false)")
+	}
+}
+
+// The CA settings have defaults: managed mode, a dedicated public directory
+// and the loopback enrollment listener of the mTLS phase.
+func TestConfigCADefaults(t *testing.T) {
+	clearMonitorEnv(t)
+	clearCAEnv(t)
+	cfg := Defaults()
+	if cfg.CAMode != CAModeManaged {
+		t.Errorf("ca_mode = %q, want %q", cfg.CAMode, CAModeManaged)
+	}
+	if cfg.CAPublicDir != "/var/lib/aiploy/ca-public" {
+		t.Errorf("ca_public_dir = %q", cfg.CAPublicDir)
+	}
+	if cfg.EnrollListen != "127.0.0.1:8081" {
+		t.Errorf("enroll_listen = %q", cfg.EnrollListen)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("defaults must validate: %v", err)
+	}
+}
+
+// The CA settings are read from the configuration file and override the
+// defaults.
+func TestConfigCAFromFile(t *testing.T) {
+	clearMonitorEnv(t)
+	clearCAEnv(t)
+	caDir := writeOfflineCAFiles(t, filepath.Join(t.TempDir(), "pki"))
+	path := writeConfig(t, "domain: test.local\n"+
+		"ca_mode: offline\n"+
+		"ca_dir: "+caDir+"\n"+
+		"ca_public_dir: /tmp/aiploy-ca-public-test\n"+
+		"enroll_listen: 127.0.0.1:9081\n")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.CAMode != CAModeOffline {
+		t.Errorf("ca_mode = %q, want offline", cfg.CAMode)
+	}
+	if cfg.CADir != caDir {
+		t.Errorf("ca_dir = %q, want %q", cfg.CADir, caDir)
+	}
+	if cfg.CAPublicDir != "/tmp/aiploy-ca-public-test" {
+		t.Errorf("ca_public_dir = %q", cfg.CAPublicDir)
+	}
+	if cfg.EnrollListen != "127.0.0.1:9081" {
+		t.Errorf("enroll_listen = %q", cfg.EnrollListen)
+	}
+}
+
+// The CA environment variables win over the file.
+func TestConfigCAEnvOverridesFile(t *testing.T) {
+	clearMonitorEnv(t)
+	clearCAEnv(t)
+	caDir := writeOfflineCAFiles(t, filepath.Join(t.TempDir(), "pki"))
+	path := writeConfig(t, "domain: test.local\nca_mode: managed\nca_dir: "+caDir+"\n")
+	t.Setenv("AIPLOY_CA_MODE", "offline")
+	t.Setenv("AIPLOY_CA_PUBLIC_DIR", "/tmp/aiploy-ca-public-env")
+	t.Setenv("AIPLOY_ENROLL_LISTEN", "127.0.0.1:9082")
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.CAMode != CAModeOffline {
+		t.Errorf("ca_mode = %q, want offline", cfg.CAMode)
+	}
+	if cfg.CAPublicDir != "/tmp/aiploy-ca-public-env" {
+		t.Errorf("ca_public_dir = %q", cfg.CAPublicDir)
+	}
+	if cfg.EnrollListen != "127.0.0.1:9082" {
+		t.Errorf("enroll_listen = %q", cfg.EnrollListen)
+	}
+}
+
+// An unknown ca_mode is a start-up error, not a silent default.
+func TestConfigCAInvalidModeIsError(t *testing.T) {
+	clearMonitorEnv(t)
+	clearCAEnv(t)
+	path := writeConfig(t, "domain: test.local\nca_mode: ofline\n")
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected an error for an unknown ca_mode")
+	} else if !strings.Contains(err.Error(), "ca_mode") {
+		t.Fatalf("error does not name ca_mode: %v", err)
+	}
+	// The same via the environment.
+	path = writeConfig(t, "domain: test.local\n")
+	t.Setenv("AIPLOY_CA_MODE", "strict")
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected an error for an unknown AIPLOY_CA_MODE")
+	}
+}
+
+// The offline mode requires an explicit ca_dir: the managed default belongs
+// to the Caddy-internal CA and holds its private keys.
+func TestConfigOfflineRequiresExplicitCADir(t *testing.T) {
+	clearMonitorEnv(t)
+	clearCAEnv(t)
+	path := writeConfig(t, "domain: test.local\nca_mode: offline\n")
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected an error for offline mode without ca_dir")
+	} else if !strings.Contains(err.Error(), "ca_dir") {
+		t.Fatalf("error does not name ca_dir: %v", err)
+	}
+}
+
+// The offline mode requires readable root.crt, intermediate.crt and
+// intermediate.key in ca_dir.
+func TestConfigOfflineRequiresReadableFiles(t *testing.T) {
+	clearMonitorEnv(t)
+	clearCAEnv(t)
+	dir := t.TempDir()
+	path := writeConfig(t, "domain: test.local\nca_mode: offline\nca_dir: "+dir+"\n")
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected an error while the CA files are missing")
+	} else if !strings.Contains(err.Error(), "root.crt") {
+		t.Fatalf("error does not name the missing file: %v", err)
+	}
+	// Only the root certificate is not enough either.
+	if err := os.WriteFile(filepath.Join(dir, "root.crt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected an error while the intermediate is missing")
+	} else if !strings.Contains(err.Error(), "intermediate.crt") {
+		t.Fatalf("error does not name the missing file: %v", err)
+	}
+	// All three files: valid.
+	writeOfflineCAFiles(t, dir)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.CAMode != CAModeOffline {
+		t.Errorf("ca_mode = %q, want offline", cfg.CAMode)
 	}
 }

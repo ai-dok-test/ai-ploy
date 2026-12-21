@@ -64,6 +64,10 @@ func setupPortTest(t *testing.T) *portTest {
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { st.Close() })
+	// The proxy reload persists the Caddyfile only after a 2xx from the
+	// admin API: the fake Caddy makes a successful reload (and thereby the
+	// Caddyfile assertions) possible.
+	startFakeCaddy(t, cfg.CaddyAdminSock)
 
 	binDir := filepath.Join(dir, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -156,8 +160,8 @@ func TestRefreshPortsUpdatesChangedPort(t *testing.T) {
 	t.Setenv("STUB_DOCKER_MAPPINGS", "80/tcp -> 127.0.0.1:32780")
 
 	n, err := p.mgr.RefreshPorts()
-	// Without a Caddy admin socket only the reload fails — that is expected.
-	if err != nil && !strings.Contains(err.Error(), "caddy admin") {
+	// The fake Caddy answers the reload, so RefreshPorts succeeds fully.
+	if err != nil {
 		t.Fatalf("RefreshPorts() error: %v", err)
 	}
 	if n != 1 {

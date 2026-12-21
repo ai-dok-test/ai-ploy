@@ -95,6 +95,9 @@ var ReservedNames = map[string]bool{
 	"sso": true, "mail": true, "git": true, "registry": true, "docker": true,
 	"aiploy": true, "aiploy-selfcheck": true, "dev": true, "prev": true, "beta": true,
 	"preview": true, "production": true, "root": true, "localhost": true,
+	// Platform hosts of the PKI hardening (phase C): a project must never
+	// take over the enrollment host of the client certificates.
+	"enroll": true, "mtls": true,
 }
 
 // EnsureDeployKey creates (if needed) a deploy key per project and stores
