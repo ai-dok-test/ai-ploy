@@ -708,7 +708,7 @@ func TestBlueGreenVerifyDialUsesLoopback(t *testing.T) {
 	_ = conn.Close()
 	select {
 	case <-accepted:
-	default:
+	case <-time.After(2 * time.Second):
 		t.Fatal("the loopback listener did not receive the connection")
 	}
 }
