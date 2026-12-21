@@ -1,63 +1,54 @@
-// Package policy runs the Python validator tested in spike S2.
-// The script is embedded via go:embed; aiployd writes it to a temporary
-// directory when needed and runs python3 with it. Porting to Go is
-// for phase 3 (see docs/plan/phase1-fortschritt.md).
+// Package policy validates resolved compose configurations against the
+// deployment policy in docs/spec/04-deployments.md. It is a pure Go port of
+// the reference validator from spike S2 (spikes/s2-policy), rule for rule:
+// identical rule ids, service names, violation order and value semantics.
+// Parity is verified against the corpus with test/policy-parity.sh.
 package policy
 
 import (
-	"context"
-	_ "embed"
-	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
 )
 
-//go:embed policycheck.py
-var script []byte
-
+// Violation is a single policy violation. Rule ids are stable and referenced
+// by the test corpus (test/compose-corpus/manifest.json).
 type Violation struct {
 	Service string `json:"service"`
 	Rule    string `json:"rule"`
 	Value   any    `json:"value"`
 }
 
-// Validate checks a resolved compose JSON plus the agent's raw file
-// (for env_file/mem_swappiness, which Compose v5 drops during resolution).
+// Validate checks the resolved compose JSON at resolvedJSON (the output of
+// `compose config --format json`) plus the agent's raw compose file
+// rawCompose for keys that the resolver drops during resolution
+// (env_file, mem_swappiness). rawCompose may be empty. repoRoot is the
+// repository directory for path checks; an empty string means every path
+// must be relative. Any read or parse error is returned, so callers fail
+// closed.
 func Validate(resolvedJSON, rawCompose, repoRoot string) ([]Violation, error) {
-	dir, err := os.MkdirTemp("", "aiploy-policy-*")
+	data, err := os.ReadFile(resolvedJSON)
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(dir)
-	scriptPath := filepath.Join(dir, "policycheck.py")
-	if err := os.WriteFile(scriptPath, script, 0o600); err != nil {
-		return nil, err
-	}
-	args := []string{scriptPath, "--repo-root", repoRoot}
+	var raws []string
 	if rawCompose != "" {
-		args = append(args, "--raw-compose", rawCompose)
+		raws = append(raws, rawCompose)
 	}
-	args = append(args, resolvedJSON)
-	cmd := exec.CommandContext(context.Background(), "python3", args...)
-	out, err := cmd.Output()
+	return ValidateJSON(data, raws, repoRoot)
+}
+
+// ValidateJSON is Validate for an in-memory resolved configuration and any
+// number of raw compose files.
+func ValidateJSON(data []byte, rawComposes []string, repoRoot string) ([]Violation, error) {
+	cfg, err := decodeJSONOrdered(data)
 	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() == 1 {
-			var res struct {
-				Violations []Violation `json:"violations"`
-			}
-			if jerr := json.Unmarshal(out, &res); jerr == nil {
-				return res.Violations, nil
-			}
+		return nil, fmt.Errorf("invalid resolved configuration: %w", err)
+	}
+	violations := validateConfig(cfg, repoRoot)
+	for _, raw := range rawComposes {
+		if err := scanRawFile(raw, repoRoot, &violations, map[string]struct{}{}, 0); err != nil {
+			return nil, err
 		}
-		return nil, fmt.Errorf("policycheck fehlgeschlagen: %v (%s)", err, string(out))
 	}
-	var res struct {
-		Violations []Violation `json:"violations"`
-	}
-	if err := json.Unmarshal(out, &res); err != nil {
-		return nil, err
-	}
-	return res.Violations, nil
+	return violations, nil
 }
