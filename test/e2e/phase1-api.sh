@@ -50,7 +50,9 @@ echo "== Umgebungsstatus"
 curl -fsS -H "$H" "$API/projects/shop/environments/dev" | python3 -m json.tool
 
 echo "== HTTPS via the issued CA"
-CA=/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt
+# ca_dir from the platform config (offline CA: /var/lib/aiploy/pki)
+CA_DIR=$(awk -F': ' '/^ca_dir:/{print $2}' /etc/aiploy/config.yaml 2>/dev/null)
+CA="${CA_DIR:-/var/lib/caddy/.local/share/caddy/pki/authorities/local}/root.crt"
 echo "-- healthz:"
 curl -fsS --cacert "$CA" --capath /tmp --resolve shop.dev.test-03.lan:443:127.0.0.1 https://shop.dev.test-03.lan/healthz || echo "HTTPS healthz FAIL"
 echo "-- index:"

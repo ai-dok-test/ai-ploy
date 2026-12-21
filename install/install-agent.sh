@@ -25,6 +25,17 @@
 #                          (the per-file .sha256 sums come from the same
 #                          untrusted channel)
 #   --preset NAME          OMOS preset (default: openai)
+#   --enroll-token-file F  one-time mTLS enrollment secret (phase C2): after
+#                          the CA trust step the installer runs
+#                          `aiploy mtls enroll` and writes client_cert,
+#                          client_key and enroll_url into the client config.
+#                          Without it an existing client.crt is kept as-is
+#                          (idempotent re-run) and the client stays token-only.
+#   --trust-system         install the platform root into the system trust
+#                          store (opt-in). Without it a previously installed
+#                          /usr/local/share/ca-certificates/aiploy.crt is
+#                          REMOVED and the store refreshed; the client uses
+#                          ~/.config/aiploy/ca.crt (ca_file) either way.
 #   --provider-auth PATH   provider credentials (JSON) to import into the OpenCode
 #                          credential store; '-' reads the JSON from stdin (only
 #                          when this script runs from a file, not via curl|bash)
@@ -37,7 +48,7 @@
 #   [{"id":"cred_aiploy_1","integrationID":"opencode","label":"aiploy","active":true,"value":{"type":"key","key":"<API-KEY>"}}]
 set -euo pipefail
 
-API="" TOKEN="${AIPLOY_TOKEN:-}" CA_FP="" BINARY="${AIPLOY_BINARY:-}" RELEASE_URL="${AIPLOY_RELEASE_URL:-}" VERIFY_ONLY=0 ALLOW_UNSIGNED=0 RELEASE_VERSION=""
+API="" TOKEN="${AIPLOY_TOKEN:-}" CA_FP="" BINARY="${AIPLOY_BINARY:-}" RELEASE_URL="${AIPLOY_RELEASE_URL:-}" VERIFY_ONLY=0 ALLOW_UNSIGNED=0 RELEASE_VERSION="" ENROLL_TOKEN_FILE="" TRUST_SYSTEM=0
 PRESET="openai" SKIP_OPENCODE=0 SKIP_OMOS=0 INSECURE_CA=0 BIN_DIR="${HOME}/.local/bin"
 PROVIDER_AUTH="${AIPLOY_PROVIDER_AUTH:-}" PROVIDER_AUTH_IMPORTED=0
 PROVIDER_AUTH_EXAMPLE='[{"id":"cred_aiploy_1","integrationID":"opencode","label":"aiploy","active":true,"value":{"type":"key","key":"<API-KEY>"}}]'
@@ -53,6 +64,8 @@ while [ $# -gt 0 ]; do
     --verify-only) VERIFY_ONLY=1; shift ;;
     --allow-unsigned) ALLOW_UNSIGNED=1; shift ;;
     --preset) PRESET="$2"; shift 2 ;;
+    --enroll-token-file) ENROLL_TOKEN_FILE="$2"; shift 2 ;;
+    --trust-system) TRUST_SYSTEM=1; shift ;;
     --provider-auth) PROVIDER_AUTH="$2"; shift 2 ;;
     --skip-opencode) SKIP_OPENCODE=1; shift ;;
     --skip-omos) SKIP_OMOS=1; shift ;;
@@ -379,16 +392,93 @@ if curl -fsSL --max-time 15 "$CA_URL" -o "$CFG_DIR/ca.crt" 2>/dev/null; then
   else
     info "fingerprint check skipped (--insecure-ca)"
   fi
-  $SUDO install -m 0644 "$CFG_DIR/ca.crt" /usr/local/share/ca-certificates/aiploy.crt
-  $SUDO update-ca-certificates >/dev/null 2>&1 || true
+  # Trust store is opt-in since phase C (a long-lived platform root in the
+  # system store would turn a host compromise into a MITM capability for all
+  # HTTPS). The client uses ~/.config/aiploy/ca.crt via ca_file either way.
+  if [ "$TRUST_SYSTEM" = 1 ]; then
+    $SUDO install -m 0644 "$CFG_DIR/ca.crt" /usr/local/share/ca-certificates/aiploy.crt
+    $SUDO update-ca-certificates >/dev/null 2>&1 || true
+    info "platform root installed into the system trust store (--trust-system)"
+  elif [ -f /usr/local/share/ca-certificates/aiploy.crt ]; then
+    $SUDO rm -f /usr/local/share/ca-certificates/aiploy.crt
+    $SUDO update-ca-certificates --refresh >/dev/null 2>&1 || true
+    info "removed /usr/local/share/ca-certificates/aiploy.crt and refreshed the system trust store (opt in with --trust-system)"
+  else
+    info "system trust store untouched (opt in with --trust-system); $CFG_DIR/ca.crt stays as ca_file"
+  fi
 else
   die "could not download the root CA from $CA_URL"
 fi
 
 # --- Write configuration (token never in the process list) ---
 log "Configuration"
-printf '{\n  "api": "%s",\n  "token": "%s",\n  "ca_file": "%s/.config/aiploy/ca.crt"\n}\n' "$API" "$TOKEN" "$HOME" > "$CFG_DIR/config.json"
-chmod 600 "$CFG_DIR/config.json"
+# The enrollment URL follows the api. -> enroll. scheme; a deviating API host
+# needs an explicit enroll_url (AIPLOY_ENROLL_URL or a later config edit).
+ENROLL_URL_CFG=""
+case "$API_HOST" in
+  api.*) ENROLL_URL_CFG="https://enroll.${API_HOST#api.}" ;;
+esac
+if [ -z "$ENROLL_URL_CFG" ] && [ -n "${AIPLOY_ENROLL_URL:-}" ]; then
+  ENROLL_URL_CFG="$AIPLOY_ENROLL_URL"
+fi
+aiploy_write_config() {
+  {
+    printf '{\n  "api": "%s",\n  "token": "%s",\n  "ca_file": "%s/.config/aiploy/ca.crt"' "$API" "$TOKEN" "$HOME"
+    if [ -n "$CFG_CLIENT_CERT" ] && [ -n "$CFG_CLIENT_KEY" ]; then
+      printf ',\n  "client_cert": "%s"' "$CFG_CLIENT_CERT"
+      printf ',\n  "client_key": "%s"' "$CFG_CLIENT_KEY"
+    fi
+    if [ -n "$ENROLL_URL_CFG" ]; then
+      printf ',\n  "enroll_url": "%s"' "$ENROLL_URL_CFG"
+    fi
+    printf '\n}\n'
+  } > "$CFG_DIR/config.json"
+  chmod 600 "$CFG_DIR/config.json"
+}
+CFG_CLIENT_CERT=""
+CFG_CLIENT_KEY=""
+CFG_PAIR_OK=0
+aiploy_write_config
+
+# --- mTLS enrollment (phase C2): one-time token -> client certificate ---
+log "mTLS enrollment"
+CFG_CERT="$CFG_DIR/config.crt"
+CFG_KEY="$CFG_DIR/config.key"
+if [ -n "$ENROLL_TOKEN_FILE" ]; then
+  [ -f "$ENROLL_TOKEN_FILE" ] || die "enrollment token file not found: $ENROLL_TOKEN_FILE"
+  ENROLL_ARGS=(mtls enroll --enroll-token-file "$ENROLL_TOKEN_FILE" --label "$(hostname)")
+  # The derived default only applies to the api.<domain> scheme; any other
+  # API host must provide the URL via the config (written above) or
+  # AIPLOY_ENROLL_URL — the CLI's --enroll-url overrides both.
+  case "$API_HOST" in
+    api.*) ENROLL_ARGS+=(--enroll-url "$ENROLL_URL_CFG") ;;
+  esac
+  if "$BIN_DIR/aiploy" "${ENROLL_ARGS[@]}"; then
+    info "client certificate enrolled and stored as $CFG_CERT / $CFG_KEY"
+    CFG_PAIR_OK=1
+  else
+    echo "WARNING: enrollment failed — the operator must mint a new one-time enrollment token (on the host: aiploy mtls enroll-token --token-id <tok_id> --label <machine>) and re-run this installer with --enroll-token-file." >&2
+  fi
+elif [ -f "$CFG_CERT" ] \
+     && openssl x509 -in "$CFG_CERT" -noout >/dev/null 2>&1 \
+     && openssl pkey -in "$CFG_KEY" -noout >/dev/null 2>&1 \
+     && [ "$(openssl x509 -in "$CFG_CERT" -noout -pubkey 2>/dev/null)" = "$(openssl pkey -in "$CFG_KEY" -pubout 2>/dev/null)" ]; then
+  info "existing client certificate $CFG_CERT kept — enrollment skipped (no --enroll-token-file given)"
+  CFG_PAIR_OK=1
+elif [ -f "$CFG_CERT" ] || [ -f "$CFG_KEY" ]; then
+  echo "WARNING: $CFG_CERT and $CFG_KEY exist but are not a valid certificate/key pair — remove both or re-run with --enroll-token-file; the client runs token-only for now." >&2
+else
+  info "no --enroll-token-file and no client certificate — the client stays token-only (enroll later with --enroll-token-file)"
+fi
+# The enrollment writes config.crt/config.key next to the config; only
+# reference them when a valid pair exists (a failed enrollment leaves a
+# token-only client — the final verification fails when the platform requires
+# mTLS).
+if [ "$CFG_PAIR_OK" = 1 ] && [ -f "$CFG_CERT" ] && [ -f "$CFG_KEY" ]; then
+  CFG_CLIENT_CERT="$CFG_CERT"
+  CFG_CLIENT_KEY="$CFG_KEY"
+fi
+aiploy_write_config
 
 # --- Register MCP in OpenCode ---
 if [ "$SKIP_OPENCODE" != 1 ] && command -v opencode >/dev/null 2>&1; then

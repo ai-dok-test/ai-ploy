@@ -4,7 +4,9 @@ set -uo pipefail
 API=http://127.0.0.1:8080/v1
 AGENT=$(awk '/^agent:/{print $2}' /var/lib/aiploy/bootstrap-tokens.txt)
 H="Authorization: Bearer $AGENT"
-CA=/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt
+# ca_dir from the platform config (offline CA: /var/lib/aiploy/pki)
+CA_DIR=$(awk -F': ' '/^ca_dir:/{print $2}' /etc/aiploy/config.yaml 2>/dev/null)
+CA="${CA_DIR:-/var/lib/caddy/.local/share/caddy/pki/authorities/local}/root.crt"
 PASS=0; FAIL=0
 ok(){ echo "PASS  $*"; PASS=$((PASS+1)); }
 bad(){ echo "FAIL  $*"; FAIL=$((FAIL+1)); }

@@ -29,6 +29,11 @@ curl -fsSL https://github.com/<org>/ai-ploy/releases/download/<version>/install-
 | `--restic-env-file` | – | – | root-only `KEY=VALUE` file with the credentials of a remote restic repository (e.g. `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`); installed as `/etc/aiploy/restic.env` (0600), parsed and passed to restic as environment, never as arguments |
 | `--offhost-target` | – | – | `[user@]host:/path` (rsync over SSH) or a local path for the state backup; enables the `aiploy-state-backup.timer` |
 | `--offhost-ssh-key` | – | – | identity file for the off-host SSH transport |
+| `--dns-addr` | – | recomputed per run | literal IPv4/IPv6 for `dns_addr` (resolver of the containers and firewall DNS exception). Without the option the installer recomputes it on every run: host IP in `--dns install` mode, the host's resolver (`/etc/resolv.conf`) in `external` mode — pass the option to keep a deviating value (e.g. `10.10.10.31`) stable |
+| `--ca-root-cert`, `--ca-intermediate-cert`, `--ca-intermediate-key` | – | – | offline root CA (phase C1): **all three or none** (otherwise usage error). The host receives only `root.crt`, `intermediate.crt` and `intermediate.key`; the root key is never accepted and never leaves the operator's machine. Preflight (openssl) runs before anything is copied |
+| `--mtls` | – | `required` on a fresh install (no `aiploy.db`), otherwise unchanged | `off`, `optional` (`verify_if_given`, migration mode) or `required` (`require_and_verify`) — the mTLS second factor of phase C2 |
+| `--mtls-enroll-cidrs` | – | – | comma-separated CIDRs that may reach `enroll.<domain>`; mandatory with `--exposure public` and mtls `required` (refused otherwise) |
+| `--mtls-cert-ttl-hours` | – | `168` | validity of issued client certificates (1–8760) |
 | `--unattended` | – | off | automatic security updates, basic firewall rules |
 | `--non-interactive` | – | automatic without TTY | no prompts |
 | `--dry-run` | – | – | print plan, change nothing |
@@ -36,6 +41,49 @@ curl -fsSL https://github.com/<org>/ai-ploy/releases/download/<version>/install-
 | `--uninstall`, `--purge` | – | – | remove, optionally with data |
 
 Rules: `--exposure public` requires `--tls acme` or explicitly `--allow-public-internal-ca`; in `public` mode all environments get `token` access protection by default.
+
+### Offline Root CA and mTLS (Phase C)
+
+**Offline root CA (`--ca-*-cert` / `--ca-*-key`).** The operator generates the
+root offline with the client binary (`aiploy ca init-root`, `aiploy ca
+issue-intermediate`, `aiploy ca verify`) and passes the three files to the
+installer. Preflight, before anything is copied: chain (`openssl verify`),
+intermediate key ↔ certificate match (`-pubkey` vs `-pubout`), root is a CA
+(`CA:TRUE`), validity (abort on expiry, warning below 30 days). Installation:
+`/var/lib/aiploy/pki/` (0755 root:root) with `root.crt` 0644,
+`intermediate.crt` 0644, `intermediate.key` 0640 root:caddy (0600 root with a
+loud warning when the `caddy` group is missing). The config receives
+`ca_mode: offline`, `ca_dir: /var/lib/aiploy/pki`, `pki_dir:
+/var/lib/aiploy/pki`. Before Caddy is touched, the installer verifies that the
+`caddy` user can read the three files and traverse the directories
+(`setpriv`/`runuser`, stat fallback); on failure it aborts before restarting
+Caddy. On install or intermediate change Caddy is restarted and the cached
+leaves under `/var/lib/caddy/.local/share/caddy/certificates/local` are
+cleared when the intermediate differs from the installed one. Switching an
+existing managed installation to offline is allowed and prints a warning that
+all clients must fetch the new root.
+
+**mTLS (`--mtls*`).** The installer writes `mtls_mode`, `mtls_enroll_cidrs`,
+`mtls_cert_ttl_hours`, `enroll_listen` and `pki_dir` into the config. With
+`required`, a request to `https://api.<domain>/v1/ping` without a client
+certificate must fail at TLS after the restart — if it succeeds, the installer
+prints a prominent warning (it does not abort). The enrollment recipe (mint a
+one-time token on the loopback API) and the `enroll.<domain>` DNS record are
+printed. Before enabling mTLS the installer checks that `/var/lib/aiploy` and
+`/var/lib/aiploy/pki` are traversable for `caddy` (≥ 0755, or 0750 root:caddy)
+and that `intermediate.key` is group `caddy` in offline mode.
+
+**Firewall.** `aiploy-firewall.service` is `RemainAfterExit=yes`, so the
+installer **restarts** the unit on every run — only that re-applies a changed
+script; `enable --now` alone would not.
+
+**Base packages.** `python3`/`python3-yaml` are no longer installed on the
+host: the policy validator is Go since phase V.
+
+**Upgrade note.** The former `ca_public_dir` config key and the
+`AIPLOY_CA_PUBLIC_DIR` environment variable are ignored (aiployd copies
+`root.crt` from `ca_dir` itself; the `ca.<domain>` site serves exactly
+`/root.crt` and nothing else).
 
 ### Steps
 
@@ -74,6 +122,8 @@ The token is not passed as a flag, but via the environment variable `AIPLOY_TOKE
 | `--api` | API URL (required) |
 | `--ca-fingerprint` | SHA-256 of the root CA; required unless the API uses a publicly trusted certificate |
 | `--token-file` | File with the agent token |
+| `--enroll-token-file` | one-time mTLS enrollment secret (phase C2): after the CA trust step the installer runs `aiploy mtls enroll` and writes `client_cert`, `client_key` and `enroll_url` into `~/.config/aiploy/config.json` (0600). Without it an existing valid `client.crt` is kept as-is (idempotent re-run) and the client stays token-only. The default enrollment URL is the API URL with `api.` replaced by `enroll.`; a deviating API host needs `enroll_url` in the config or `AIPLOY_ENROLL_URL` |
+| `--trust-system` | install the platform root into the system trust store (**opt-in**). Without it a previously installed `/usr/local/share/ca-certificates/aiploy.crt` is removed and the store refreshed; `~/.config/aiploy/ca.crt` stays (`ca_file`) |
 | `--preset` | OMOS preset, default `openai` |
 | `--provider-auth` | File with provider credentials in the format of `opencode auth export` (mode 600); imported with `opencode auth import`, so that agent runs need no exported key. `-` reads from stdin (only when the script runs from a file, not via `curl \| bash`). Cannot be combined with `--skip-opencode` |
 | `--omos-config` | Path or URL of a ready-made `oh-my-opencode-slim.json`; skips the OMOS installer |
@@ -107,6 +157,7 @@ In `--dns external` mode and for the router in `install` mode:
 <domain>            A  <host-ip>   (optional)
 ca.<domain>         A  <host-ip>
 api.<domain>        A  <host-ip>
+enroll.<domain>     A  <host-ip>   (mTLS enrollment, phase C2)
 *.<domain>          A  <host-ip>
 *.dev.<domain>      A  <host-ip>
 *.prev.<domain>     A  <host-ip>

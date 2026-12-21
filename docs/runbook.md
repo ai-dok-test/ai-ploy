@@ -334,19 +334,37 @@ Back up three things separately:
 
 Restoration on a new host:
 
-1. Run host installer with the same domain (creates fresh DB/CA).
-2. Stop service: `systemctl stop aiployd`.
+1. Run host installer with the same domain (and the same `--ca-*` trio when
+   the installation runs with an offline CA).
+2. Stop services: `systemctl stop aiployd caddy`.
 3. Copy `aiploy.db` and `master.key` from the state backup to `/var/lib/aiploy/`,
    restore `keys/` and `config.yaml` to `/etc/aiploy/config.yaml` or
    `/var/lib/aiploy/keys/`. **Important:** beforehand remove
    `aiploy.db-wal` and `aiploy.db-shm` of the fresh installation,
    otherwise the old WAL file overwrites the restored database
    (experienced in the restore drill).
-4. Copy CA files back to `/var/lib/caddy/.local/share/caddy/pki/authorities/local/`
-   (if the CA is to be taken over; otherwise the new
-   CA remains and clients must trust it anew).
-5. `systemctl start aiployd caddy` — routes are regenerated from the DB.
-6. beta volumes: restore restic repository and passphrase, then via
+4. Restore **`pki/`** into `/var/lib/aiploy/pki/` — the offline CA
+   (`root.crt`, `intermediate.crt`, `intermediate.key`) **and the client CA**
+   (`client-ca.crt`, `client-ca.key`) live there — and restore the rendered
+   **`Caddyfile`** into `/var/lib/aiploy/caddy/Caddyfile`. The backup
+   (`aiployd backup-state`) contains all of them.
+   **Without the client CA aiployd refuses to start** as soon as the restored
+   database holds client certificates — the old procedure (CA under the Caddy
+   storage path only) is no longer sufficient.
+5. Fix modes and ownership **before Caddy starts**:
+   ```bash
+   chown -R root:root /var/lib/aiploy/pki
+   chmod 0755 /var/lib/aiploy /var/lib/aiploy/pki
+   chmod 0644 /var/lib/aiploy/pki/*.crt
+   chmod 0640 /var/lib/aiploy/pki/intermediate.key && chgrp caddy /var/lib/aiploy/pki/intermediate.key
+   chmod 0600 /var/lib/aiploy/pki/client-ca.key
+   chown root:root /var/lib/aiploy/caddy/Caddyfile && chmod 0640 /var/lib/aiploy/caddy/Caddyfile && chgrp caddy /var/lib/aiploy/caddy/Caddyfile
+   rm -rf /var/lib/caddy/.local/share/caddy/certificates/local   # stale leaves
+   ```
+6. `systemctl start caddy aiployd` — routes are regenerated from the DB; the
+   installer's caddy readability checks pass again (intermediate.key 0640
+   root:caddy is exactly what they expect).
+7. beta volumes: restore restic repository and passphrase, then via
    API `POST …/backups/{id}/restore` (operator) for each beta environment.
 
 ### Off-Host Backups
@@ -424,6 +442,112 @@ bash install/install-host.sh --domain example.com \
 
 `install-host.sh --uninstall` removes the units and the script; `offhost-backup.env`
 and `restic.env` are kept (removed with `--purge`).
+
+## Offline Root CA (phase C1)
+
+The root key of the platform CA never touches a host. The operator keeps it
+offline and the host holds only an intermediate it may rotate.
+
+```bash
+# on the operator's machine (offline):
+aiploy ca init-root --out ~/aiploy-ca --days 3650        # root.crt + root.key (0600, stays offline)
+aiploy ca issue-intermediate --root-cert ~/aiploy-ca/root.crt \
+  --root-key ~/aiploy-ca/root.key --out ~/aiploy-ca/int-2026 --days 1825
+aiploy ca verify --root-cert ~/aiploy-ca/root.crt \
+  --intermediate-cert ~/aiploy-ca/int-2026/intermediate.crt \
+  --intermediate-key ~/aiploy-ca/int-2026/intermediate.key
+```
+
+Install on the host (all three files, never the root key):
+
+```bash
+bash install-host.sh --domain example.com \
+  --ca-root-cert ~/aiploy-ca/root.crt \
+  --ca-intermediate-cert ~/aiploy-ca/int-2026/intermediate.crt \
+  --ca-intermediate-key ~/aiploy-ca/int-2026/intermediate.key
+```
+
+- Files: `/var/lib/aiploy/pki/` (0755) with `root.crt` 0644,
+  `intermediate.crt` 0644, `intermediate.key` 0640 root:caddy.
+- The installer prefights the chain, the key/certificate match, `CA:TRUE` and
+  the validity (abort on expiry, warning below 30 days) with openssl before it
+  copies anything, checks that `caddy` can read the files, restarts Caddy and
+  clears the cached leaves when the intermediate changed.
+- Switching a managed installation to offline is allowed; every client must
+  fetch the new root from `http://ca.<domain>/root.crt` afterwards.
+
+**Rotate the intermediate** (the root stays): issue a new intermediate from
+the same root (command above, new `--out` directory), re-run the installer
+with the new trio. The installer detects the changed intermediate, clears
+`/var/lib/caddy/.local/share/caddy/certificates/local` and restarts Caddy —
+new leaves chain to the new intermediate; clients that only hold the root
+notice nothing.
+
+**What a restore needs:** the state backup contains `pki/` (offline CA **and**
+client CA) and the rendered `Caddyfile` — restore both and set the modes
+(0640 root:caddy for the intermediate key, Caddyfile 0640 group caddy)
+**before** Caddy starts; see "Backup and Restoration" above.
+
+## mTLS (phase C2)
+
+With `mtls_mode: required` every API request needs a client certificate
+**and** the API token; the certificate is bound to exactly one token.
+
+**Mint an enrollment token** (operator, on the host):
+
+```bash
+aiploy mtls enroll-token --token-id tok_agent01 --label "test-04"
+# or directly:
+curl -sS -X POST http://127.0.0.1:8080/v1/mtls/enroll-tokens \
+  -H "Authorization: Bearer <operator token>" -H 'Content-Type: application/json' \
+  -d '{"token_id":"tok_agent01","label":"test-04"}'
+```
+
+The secret is shown once, stored hashed, default TTL 60 minutes, single use
+(per token, up to five active certificates).
+
+**Enroll an agent** (on the agent machine):
+
+```bash
+bash install-agent.sh --api https://api.example.com --ca-fingerprint sha256:<hex> \
+  --token-file agent.token --enroll-token-file /path/enroll-secret
+# or manually:
+aiploy mtls enroll --enroll-token-file /path/enroll-secret --label "$(hostname)"
+```
+
+The key is generated locally and never leaves the machine (only the CSR
+does); `client.crt`/`client.key` land next to `~/.config/aiploy/config.json`
+and `client_cert`/`client_key`/`enroll_url` are written into it (0600).
+
+**Renewal** is automatic: before a request, when less than a third of the
+certificate lifetime remains (`mtls_cert_ttl_hours`, default 168 h) — also
+inside the long-running MCP process. An **expired** certificate cannot renew
+itself: the API answers 401, and the operator mints a fresh enrollment token
+for a new enrollment.
+
+**Revocation** (`aiploy mtls list`, `aiploy mtls revoke <serial>`, operator):
+takes effect immediately at the application layer (the binding check rejects
+the certificate), while the TLS handshake itself still succeeds until the
+certificate expires or Caddy restarts. Revoking a token revokes its
+certificates.
+
+**Check from another machine** after enabling `required`:
+
+```bash
+# must FAIL (TLS handshake without client certificate):
+curl -sS --cacert root.crt https://api.example.com/v1/ping
+# must succeed (client certificate + token, as the client uses them):
+aiploy ping && aiploy whoami
+```
+
+The host installer runs the first check itself (pinned to loopback) and
+prints a prominent warning when the API still answers without a certificate.
+
+**Client-CA rotation** (compromise of `client-ca.key`, or after a
+purge/restore without the client CA): remove `client-ca.crt`/`client-ca.key`
+from `pki_dir` and restart aiployd (it creates a fresh client CA; the old one
+must be removed as a pair). Every agent must **enroll again** — issued
+certificates of the old CA are invalid. Rotation is not automated.
 
 ## Token Rotation
 

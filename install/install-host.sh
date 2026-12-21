@@ -12,6 +12,27 @@
 #   --dns MODE        install|external (default: external; scope see spec 05)
 #   --binary PATH     copy the aiployd binary locally instead of downloading the release
 #   --release URL     base URL of the release (default: $AIPLOY_RELEASE_URL)
+#   --dns-addr ADDR   literal IPv4/IPv6 address written as dns_addr (the
+#                   resolver the containers get and the firewall DNS
+#                   exception). Default: host IP in --dns install mode, this
+#                   host's resolver (from /etc/resolv.conf) in external mode.
+#                   Re-runs without the option would recompute the value;
+#                   pass the option to keep a deviating resolver stable.
+#   --ca-root-cert F --ca-intermediate-cert F --ca-intermediate-key F
+#                   offline root CA (phase C1): all three or none (usage
+#                   error otherwise). The host receives only the intermediate;
+#                   the root key never touches it. Preflight with openssl
+#                   runs before anything is copied.
+#   --mtls off|optional|required
+#                   client-certificate second factor (phase C2). Default:
+#                   required on a fresh installation (no aiploy.db),
+#                   otherwise the configured value stays unchanged.
+#   --mtls-enroll-cidrs CIDRS
+#                   comma-separated CIDRs that may reach enroll.<domain>;
+#                   mandatory together with --exposure public and mtls
+#                   required (enrollment otherwise open to the internet)
+#   --mtls-cert-ttl-hours N
+#                   validity of issued client certificates (1-8760, default 168)
 #   --release-version TAG
 #                   expected release tag. Mandatory when the last path segment
 #                   of --release is not a v<digit>… tag, and together with
@@ -38,7 +59,7 @@
 #   --dry-run         print the plan only, change nothing (after prechecks)
 set -euo pipefail
 
-DOMAIN="" DNS_MODE="external" BINARY="${AIPLOY_BINARY:-}" RELEASE_URL="${AIPLOY_RELEASE_URL:-}" EXPOSURE="lan" DRY=0 TLS_MODE="internal" ACME_EMAIL="" ALLOW_PUBLIC_CA=0 UNINSTALL=0 PURGE=0 VERIFY_ONLY=0 ALLOW_UNSIGNED=0 RELEASE_VERSION=""
+DOMAIN="" DNS_MODE="external" BINARY="${AIPLOY_BINARY:-}" RELEASE_URL="${AIPLOY_RELEASE_URL:-}" EXPOSURE="lan" DRY=0 TLS_MODE="internal" ACME_EMAIL="" ALLOW_PUBLIC_CA=0 UNINSTALL=0 PURGE=0 VERIFY_ONLY=0 ALLOW_UNSIGNED=0 RELEASE_VERSION="" CA_ROOT_CERT="" CA_INTER_CERT="" CA_INTER_KEY="" MTLS_MODE="" MTLS_ENROLL_CIDRS="" MTLS_CERT_TTL_HOURS="" DNS_ADDR_OPT=""
 RESTIC_REPO="/var/lib/aiploy/backups/restic" RESTIC_ENV_FILE="" OFFHOST_TARGET="" OFFHOST_SSH_KEY=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -46,6 +67,13 @@ while [ $# -gt 0 ]; do
     --dns) DNS_MODE="$2"; shift 2 ;;
     --binary) BINARY="$2"; shift 2 ;;
     --release) RELEASE_URL="$2"; shift 2 ;;
+    --dns-addr) DNS_ADDR_OPT="$2"; shift 2 ;;
+    --ca-root-cert) CA_ROOT_CERT="$2"; shift 2 ;;
+    --ca-intermediate-cert) CA_INTER_CERT="$2"; shift 2 ;;
+    --ca-intermediate-key) CA_INTER_KEY="$2"; shift 2 ;;
+    --mtls) MTLS_MODE="$2"; shift 2 ;;
+    --mtls-enroll-cidrs) MTLS_ENROLL_CIDRS="$2"; shift 2 ;;
+    --mtls-cert-ttl-hours) MTLS_CERT_TTL_HOURS="$2"; shift 2 ;;
     --release-version) RELEASE_VERSION="$2"; shift 2 ;;
     --verify-only) VERIFY_ONLY=1; shift ;;
     --allow-unsigned) ALLOW_UNSIGNED=1; shift ;;
@@ -65,13 +93,80 @@ while [ $# -gt 0 ]; do
     *) echo "Unbekannte Option: $1" >&2; exit 2 ;;
   esac
 done
+
+# --- Argument validation (usage errors exit 2, before anything runs) ---
+if { [ -n "$CA_ROOT_CERT" ] || [ -n "$CA_INTER_CERT" ] || [ -n "$CA_INTER_KEY" ]; } \
+   && { [ -z "$CA_ROOT_CERT" ] || [ -z "$CA_INTER_CERT" ] || [ -z "$CA_INTER_KEY" ]; }; then
+  echo "--ca-root-cert, --ca-intermediate-cert and --ca-intermediate-key belong together (all three or none)" >&2
+  exit 2
+fi
+case "$MTLS_MODE" in
+  ""|off|optional|required) ;;
+  *) echo "--mtls must be off, optional or required (got: $MTLS_MODE)" >&2; exit 2 ;;
+esac
+if [ -n "$MTLS_CERT_TTL_HOURS" ]; then
+  case "$MTLS_CERT_TTL_HOURS" in
+    *[!0-9]*) echo "--mtls-cert-ttl-hours must be a number of hours (got: $MTLS_CERT_TTL_HOURS)" >&2; exit 2 ;;
+  esac
+  if [ "$MTLS_CERT_TTL_HOURS" -lt 1 ] || [ "$MTLS_CERT_TTL_HOURS" -gt 8760 ]; then
+    echo "--mtls-cert-ttl-hours must be between 1 and 8760 (got: $MTLS_CERT_TTL_HOURS)" >&2
+    exit 2
+  fi
+fi
+if [ -n "$DNS_ADDR_OPT" ]; then
+  DNS_ADDR_OK=0
+  case "$DNS_ADDR_OPT" in
+    *[!0-9A-Fa-f:.]*) DNS_ADDR_OK=0 ;;
+    # contains ':' → IPv6 literal (hostnames cannot contain ':'); ip(8) parses it exactly
+    *:*) ip -6 route get "$DNS_ADDR_OPT" >/dev/null 2>&1 && DNS_ADDR_OK=1 ;;
+    *) printf '%s' "$DNS_ADDR_OPT" | grep -qE '^((25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])$' && DNS_ADDR_OK=1 ;;
+  esac
+  if [ "$DNS_ADDR_OK" != 1 ]; then
+    echo "--dns-addr must be a literal IPv4 or IPv6 address (got: $DNS_ADDR_OPT)" >&2
+    exit 2
+  fi
+fi
+if [ -n "$MTLS_ENROLL_CIDRS" ]; then
+  cidr_rest="$MTLS_ENROLL_CIDRS"
+  while [ -n "$cidr_rest" ]; do
+    cidr="${cidr_rest%%,*}"; cidr_rest="${cidr_rest#"$cidr"}"; cidr_rest="${cidr_rest#,}"
+    cidr=$(printf '%s' "$cidr" | tr -d '[:space:]')
+    if [ -z "$cidr" ]; then continue; fi
+    case "$cidr" in
+      *[!0-9A-Fa-f.:/]*) echo "--mtls-enroll-cidrs: '$cidr' is not a valid CIDR" >&2; exit 2 ;;
+      */*) ;;
+      *) echo "--mtls-enroll-cidrs: '$cidr' is not a CIDR (prefix length required, e.g. 10.0.0.0/24)" >&2; exit 2 ;;
+    esac
+  done
+fi
+# Resolve the effective mTLS mode once: --mtls wins; a fresh installation
+# (no database) defaults to required; an existing installation keeps its
+# configured value (absent key = previously unconfigured, stays unchanged).
+RESOLVED_MTLS_MODE="$MTLS_MODE"
+if [ -z "$RESOLVED_MTLS_MODE" ]; then
+  if [ ! -f /var/lib/aiploy/aiploy.db ]; then
+    RESOLVED_MTLS_MODE=required
+  elif [ -f /etc/aiploy/config.yaml ]; then
+    cfg_mtls=$(awk -F': ' '/^mtls_mode:/{print $2; exit}' /etc/aiploy/config.yaml 2>/dev/null | tr -d '[:space:]')
+    case "$cfg_mtls" in off|optional|required) RESOLVED_MTLS_MODE="$cfg_mtls" ;; esac
+  fi
+fi
+if [ "$RESOLVED_MTLS_MODE" = required ] && [ "$EXPOSURE" = public ] && [ -z "$MTLS_ENROLL_CIDRS" ]; then
+  echo "--mtls-enroll-cidrs is mandatory with --exposure public and mtls required (fresh installations default to required)" >&2
+  exit 2
+fi
 # --- Uninstall (before the domain requirement, since no domain is needed for this) ---
 if [ "$UNINSTALL" = 1 ]; then
   echo "== Uninstalling ai-ploy (purge=$PURGE)"
   systemctl disable --now aiployd >/dev/null 2>&1 || true
-  # Remove firewall chains (jump rules first)
+  # Remove firewall chains (jump rules first): the old source-based jumps and
+  # the interface-based jumps of the current firewall.sh (docker0 / br-+).
   iptables -D INPUT -s 172.16.0.0/12 -j AIPLOY-INPUT >/dev/null 2>&1 || true
   iptables -D DOCKER-USER -s 172.16.0.0/12 -j AIPLOY-FWD >/dev/null 2>&1 || true
+  iptables -D INPUT -i docker0 -j AIPLOY-INPUT >/dev/null 2>&1 || true
+  iptables -D INPUT -i br-+ -j AIPLOY-INPUT >/dev/null 2>&1 || true
+  iptables -D DOCKER-USER -i docker0 -j AIPLOY-FWD >/dev/null 2>&1 || true
+  iptables -D DOCKER-USER -i br-+ -j AIPLOY-FWD >/dev/null 2>&1 || true
   iptables -F AIPLOY-INPUT >/dev/null 2>&1 || true
   iptables -F AIPLOY-FWD >/dev/null 2>&1 || true
   iptables -X AIPLOY-INPUT >/dev/null 2>&1 || true
@@ -100,8 +195,10 @@ if [ "$UNINSTALL" = 1 ]; then
   fi
   if [ "$PURGE" = 1 ]; then
     rm -rf /var/lib/aiploy /etc/aiploy \
-           /var/lib/caddy/.local/share/caddy/pki
+           /var/lib/caddy/.local/share/caddy/pki \
+           /var/lib/caddy/.local/share/caddy/certificates/local
     echo "Purge: state, configuration and CA data removed. Docker containers/volumes are untouched."
+    echo "Note: the offline root CA is NOT affected (its key never was on this host); the intermediate is re-issuable from the root at any time. Every agent must enroll again for mTLS."
   else
     echo "State (/var/lib/aiploy), CA and Docker data are kept. Use --purge to remove them completely."
   fi
@@ -237,6 +334,81 @@ aiploy_fetch() { # aiploy_fetch ASSET DEST — only download what the signed man
     || die "checksum mismatch for $asset (manifest: $want, downloaded: $got) — refusing"
 }
 
+# --- Offline root CA (phase C1) -------------------------------------------
+# The host only ever receives root.crt, intermediate.crt and intermediate.key
+# (0640 root:caddy). The root key is not accepted by any option.
+
+aiploy_ca_preflight() { # aiploy_ca_preflight ROOT INT_CERT INT_KEY — read-only, runs before anything is copied
+  local root="$1" intc="$2" intk="$3" pair f what end days certpub keypub
+  command -v openssl >/dev/null 2>&1 || die "openssl is required for the offline CA preflight"
+  for f in "$root" "$intc" "$intk"; do
+    [ -f "$f" ] || die "offline CA file not found: $f"
+  done
+  openssl x509 -in "$root" -noout -text >/dev/null 2>&1 || die "--ca-root-cert is not a certificate: $root"
+  openssl x509 -in "$intc" -noout -text >/dev/null 2>&1 || die "--ca-intermediate-cert is not a certificate: $intc"
+  openssl pkey -in "$intk" -noout >/dev/null 2>&1 || die "--ca-intermediate-key is not a readable private key: $intk"
+  openssl x509 -in "$root" -noout -text | grep -q 'CA:TRUE' \
+    || die "the root certificate is not a CA (BasicConstraints CA:TRUE missing): $root"
+  openssl verify -CAfile "$root" "$intc" >/dev/null 2>&1 \
+    || die "the intermediate does not verify against the root (openssl verify failed)"
+  certpub=$(openssl x509 -in "$intc" -noout -pubkey 2>/dev/null)
+  keypub=$(openssl pkey -in "$intk" -pubout 2>/dev/null)
+  if [ -z "$certpub" ] || [ "$certpub" != "$keypub" ]; then
+    die "the intermediate key does not match the intermediate certificate"
+  fi
+  for pair in "$root:root" "$intc:intermediate"; do
+    f="${pair%%:*}"; what="${pair#*:}"
+    end=$(openssl x509 -in "$f" -noout -enddate | sed 's/^notAfter=//')
+    days=$(( ( $(date -d "$end" +%s) - $(date +%s) ) / 86400 ))
+    if [ "$days" -lt 0 ]; then
+      die "the $what certificate expired on $end — installation aborted"
+    fi
+    if [ "$what" = intermediate ] && [ "$days" -lt 30 ]; then
+      echo "WARNING: the intermediate expires in ${days} day(s) ($end) — rotate it soon (issue a new intermediate from the root and re-run the installer)" >&2
+    fi
+  done
+}
+
+# aiploy_caddy_test OP PATH — run `test OP PATH` as the caddy user
+# (setpriv, then runuser). Return 2 when neither exists: the caller then
+# falls back to a stat-based permission check.
+aiploy_caddy_test() {
+  local op="$1" p="$2"
+  if command -v setpriv >/dev/null 2>&1 && getent passwd caddy >/dev/null 2>&1; then
+    setpriv --reuid=caddy --regid=caddy --init-groups -- test "$op" "$p" 2>/dev/null && return 0
+  fi
+  if command -v runuser >/dev/null 2>&1 && getent passwd caddy >/dev/null 2>&1; then
+    runuser -u caddy -- test "$op" "$p" 2>/dev/null && return 0
+  fi
+  return 2
+}
+
+aiploy_check_readable() { # caddy must be able to read this file (fail before Caddy is touched)
+  aiploy_caddy_test -r "$1" && return 0
+  local mode grp
+  mode=$(stat -c '%a' "$1" 2>/dev/null); grp=$(stat -c '%G' "$1" 2>/dev/null)
+  if [ "$grp" = caddy ]; then
+    [ $(( 8#$mode & 8#040 )) -ne 0 ] \
+      || die "the caddy user cannot read $1 (mode $mode, group caddy) — fix the permissions before installing (installation aborted)"
+  else
+    [ $(( 8#$mode & 8#004 )) -ne 0 ] \
+      || die "the caddy user cannot read $1 (mode $mode, group $grp) — fix the permissions before installing (installation aborted)"
+  fi
+}
+
+aiploy_check_traversable() { # caddy must be able to traverse this directory
+  aiploy_caddy_test -x "$1" && return 0
+  local mode grp
+  mode=$(stat -c '%a' "$1" 2>/dev/null); grp=$(stat -c '%G' "$1" 2>/dev/null)
+  if [ "$grp" = caddy ]; then
+    [ $(( 8#$mode & 8#010 )) -ne 0 ] \
+      || die "the caddy user cannot traverse $1 (mode $mode, group caddy) — fix the permissions before installing (installation aborted)"
+  else
+    [ $(( 8#$mode & 8#001 )) -ne 0 ] \
+      || die "the caddy user cannot traverse $1 (mode $mode, group $grp) — fix the permissions before installing (installation aborted)"
+  fi
+}
+
 aiploy_verify_only() {
   aiploy_verify_manifest
   local hash asset n=0 arch req
@@ -353,7 +525,7 @@ info "disk: ${FREE_GB}G free, ports 80/443 check ok"
 if plan "apt: Grundpakete"; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y -qq ca-certificates curl gnupg jq minisign python3 python3-yaml git iproute2 iptables ssh restic >/dev/null
+  apt-get install -y -qq ca-certificates curl gnupg jq minisign openssl git iproute2 iptables ssh restic >/dev/null
 fi
 
 # C2: with a release URL, verify manifest + signature once, before anything
@@ -361,6 +533,14 @@ fi
 # verification-free (it installs nothing either).
 if [ "$DRY" = 0 ] && [ -n "$RELEASE_URL" ]; then
   aiploy_verify_manifest
+fi
+
+# C1: offline root CA preflight — read-only (openssl), safe in a dry run,
+# and it runs before anything is copied or written.
+if [ -n "$CA_ROOT_CERT" ]; then
+  log "Offline root CA preflight"
+  aiploy_ca_preflight "$CA_ROOT_CERT" "$CA_INTER_CERT" "$CA_INTER_KEY"
+  info "chain, key match and validity OK (the root key is not part of the installation)"
 fi
 
 # --- Docker (official repository, as proven in the spikes) ---
@@ -420,8 +600,43 @@ info "$(caddy version)"
 # --- Verzeichnisse, Config, Binary ---
 log "aiployd"
 STATE_DIR=/var/lib/aiploy
+PKI_DIR=/var/lib/aiploy/pki
+CA_OFFLINE=0
+INTER_CHANGED=0
+CA_SWITCHED=0
 if plan "binary + config"; then
-  mkdir -p "$STATE_DIR" /etc/aiploy /var/lib/aiploy/caddy /var/lib/aiploy/work /var/lib/aiploy/keys /var/lib/aiploy/logs
+  mkdir -p "$STATE_DIR" /etc/aiploy "$PKI_DIR" /var/lib/aiploy/caddy /var/lib/aiploy/work /var/lib/aiploy/keys /var/lib/aiploy/logs
+  # Previous CA mode: a switch to offline must warn (clients have to fetch
+  # the new root). Captured before /etc/aiploy/config.yaml is rewritten.
+  PREV_CA_MODE=""
+  if [ -f /etc/aiploy/config.yaml ]; then
+    PREV_CA_MODE=$(awk -F': ' '/^ca_mode:/{print $2; exit}' /etc/aiploy/config.yaml 2>/dev/null | tr -d '[:space:]')
+    if [ "$PREV_CA_MODE" != offline ]; then CA_SWITCHED=1; fi
+  fi
+  # Install the offline CA (preflight already passed): directory 0755
+  # root:root, root.crt/intermediate.crt 0644, intermediate.key 0640
+  # root:caddy (0600 root with a loud warning when the caddy group is
+  # missing — the later caddy readability check will abort in that case).
+  if [ -n "$CA_ROOT_CERT" ]; then
+    CA_OFFLINE=1
+    OLD_INTER_FP=""
+    [ -f "$PKI_DIR/intermediate.crt" ] && OLD_INTER_FP=$(openssl x509 -in "$PKI_DIR/intermediate.crt" -noout -fingerprint -sha256 2>/dev/null || true)
+    NEW_INTER_FP=$(openssl x509 -in "$CA_INTER_CERT" -noout -fingerprint -sha256)
+    install -d -m 0755 -o root -g root "$PKI_DIR"
+    install -m 0644 -o root -g root "$CA_ROOT_CERT" "$PKI_DIR/root.crt"
+    install -m 0644 -o root -g root "$CA_INTER_CERT" "$PKI_DIR/intermediate.crt"
+    if getent group caddy >/dev/null 2>&1; then
+      install -m 0640 -o root -g caddy "$CA_INTER_KEY" "$PKI_DIR/intermediate.key"
+      info "intermediate.key installed (0640 root:caddy)"
+    else
+      install -m 0600 -o root -g root "$CA_INTER_KEY" "$PKI_DIR/intermediate.key"
+      echo "WARNING: the group caddy does not exist (yet) — intermediate.key installed as 0600 root; Caddy will not be able to read it until the group exists" >&2
+    fi
+    if [ -n "$OLD_INTER_FP" ] && [ "$OLD_INTER_FP" != "$NEW_INTER_FP" ]; then
+      INTER_CHANGED=1
+      info "the intermediate changed (rotation): the Caddy leaf cache is cleared before the restart"
+    fi
+  fi
   if [ -n "$BINARY" ]; then
     install -m 0755 "$BINARY" /usr/local/bin/aiployd
   elif [ -n "$RELEASE_URL" ]; then
@@ -445,13 +660,23 @@ if plan "binary + config"; then
   HOST_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
   DNS_ADDR=""
   if [ "$DNS_MODE" = install ]; then DNS_ADDR="${HOST_IP}"; else DNS_ADDR=$(awk '/nameserver/{print $2; exit}' /etc/resolv.conf); fi
+  # --dns-addr pins the resolver for the containers (config) and the firewall
+  # DNS exception (AIPLOY_DNS_ADDR in firewall.env reads it from the config):
+  # without it a re-run would recompute the value from /etc/resolv.conf.
+  if [ -n "$DNS_ADDR_OPT" ]; then DNS_ADDR="$DNS_ADDR_OPT"; fi
+  CA_DIR_CFG="/var/lib/caddy/.local/share/caddy/pki/authorities/local"
+  CA_MODE_CFG="managed"
+  if [ "$CA_OFFLINE" = 1 ]; then CA_DIR_CFG="$PKI_DIR"; CA_MODE_CFG="offline"; fi
   cat > /etc/aiploy/config.yaml <<EOF
 domain: ${DOMAIN}
 listen: 127.0.0.1:8080
 state_dir: ${STATE_DIR}
 caddy_admin_socket: /run/caddy/admin.sock
 caddy_config_path: ${STATE_DIR}/caddy/Caddyfile
-ca_dir: /var/lib/caddy/.local/share/caddy/pki/authorities/local
+ca_mode: ${CA_MODE_CFG}
+ca_dir: ${CA_DIR_CFG}
+pki_dir: ${PKI_DIR}
+enroll_listen: 127.0.0.1:8081
 dns_addr: ${DNS_ADDR}
 exposure: ${EXPOSURE}
 tls_mode: ${TLS_MODE}
@@ -459,6 +684,15 @@ acme_email: ${ACME_EMAIL}
 backup_repo: ${RESTIC_REPO}
 backup_passphrase_file: /etc/aiploy/restic-passphrase
 EOF
+  # mTLS keys only when a mode is known: an existing installation without a
+  # configured mode keeps its previous (token-only) behavior unchanged.
+  if [ -n "$RESOLVED_MTLS_MODE" ]; then
+    printf 'mtls_mode: %s\n' "$RESOLVED_MTLS_MODE" >> /etc/aiploy/config.yaml
+    if [ -n "$MTLS_ENROLL_CIDRS" ]; then
+      printf 'mtls_enroll_cidrs: %s\n' "$MTLS_ENROLL_CIDRS" >> /etc/aiploy/config.yaml
+    fi
+    printf 'mtls_cert_ttl_hours: %s\n' "${MTLS_CERT_TTL_HOURS:-168}" >> /etc/aiploy/config.yaml
+  fi
   if [ -n "$RESTIC_ENV_FILE" ]; then
     printf 'backup_restic_env_file: /etc/aiploy/restic.env\n' >> /etc/aiploy/config.yaml
   fi
@@ -609,7 +843,10 @@ if [ -n "$FW_SH" ]; then
     DNS_NOW=$(awk -F': ' '/^dns_addr:/{print $2}' /etc/aiploy/config.yaml 2>/dev/null || true)
     [ -n "$DNS_NOW" ] && printf 'AIPLOY_DNS_ADDR=%s\n' "$DNS_NOW" > /etc/aiploy/firewall.env
     systemctl daemon-reload
-    systemctl enable --now aiploy-firewall.service aiploy-firewall.timer >/dev/null 2>&1 || true
+    # The unit is RemainAfterExit=yes: enable --now alone would not apply a
+    # changed script on a re-run, so every run restarts the service.
+    systemctl enable aiploy-firewall.service aiploy-firewall.timer >/dev/null 2>&1 || true
+    systemctl restart aiploy-firewall.service 2>/dev/null || true
   fi
 else
   info "firewall.sh found neither next to the script nor in the release — firewall rules are skipped (catch up for production)"
@@ -687,6 +924,7 @@ else
   cat <<EOF
    ca.${DOMAIN}            A ${HOST_IP}
    api.${DOMAIN}           A ${HOST_IP}
+   enroll.${DOMAIN}        A ${HOST_IP}
    *.${DOMAIN}             A ${HOST_IP}
    *.dev.${DOMAIN}         A ${HOST_IP}
    *.prev.${DOMAIN}        A ${HOST_IP}
@@ -698,6 +936,20 @@ fi
 log "Starting services"
 if plan "systemd: caddy + aiployd"; then
   mkdir -p /var/lib/aiploy/caddy
+  # mTLS preflight (fail-closed, before Caddy is touched): Caddy must reach
+  # the state and PKI directories, and in offline mode the intermediate key.
+  if [ -n "$RESOLVED_MTLS_MODE" ] && [ "$RESOLVED_MTLS_MODE" != off ]; then
+    aiploy_check_traversable /var/lib/aiploy
+    aiploy_check_traversable "$PKI_DIR"
+    if [ "$CA_OFFLINE" = 1 ]; then
+      aiploy_check_readable "$PKI_DIR/intermediate.key"
+    fi
+  fi
+  if [ "$CA_OFFLINE" = 1 ]; then
+    aiploy_check_readable "$PKI_DIR/root.crt"
+    aiploy_check_readable "$PKI_DIR/intermediate.crt"
+    aiploy_check_readable "$PKI_DIR/intermediate.key"
+  fi
   if [ ! -f /var/lib/aiploy/caddy/Caddyfile ]; then
     cat > /var/lib/aiploy/caddy/Caddyfile <<EOF
 {
@@ -716,10 +968,39 @@ EOF
   chgrp caddy /var/lib/aiploy/caddy/Caddyfile 2>/dev/null || chmod 644 /var/lib/aiploy/caddy/Caddyfile
   systemctl daemon-reload
   systemctl enable --now caddy
+  if [ "$CA_OFFLINE" = 1 ]; then
+    # The offline CA changes what Caddy signs with. Restart Caddy (a reload
+    # by aiployd alone would leave leaves issued from the previous
+    # intermediate in place), and clear the cached leaves when the
+    # intermediate changed or a managed installation switched to offline.
+    if [ "$INTER_CHANGED" = 1 ] || { [ "$CA_SWITCHED" = 1 ] && [ "$PREV_CA_MODE" != offline ]; }; then
+      rm -rf /var/lib/caddy/.local/share/caddy/certificates/local
+      info "cleared the Caddy leaf cache (/var/lib/caddy/.local/share/caddy/certificates/local)"
+    fi
+    systemctl restart caddy
+    info "Caddy restarted with the offline CA"
+  fi
   systemctl enable aiployd
   systemctl restart aiployd
   for _ in $(seq 1 50); do curl -fsS -o /dev/null http://127.0.0.1:8080/v1/ping 2>/dev/null && break; sleep 0.2; done
   curl -fsS http://127.0.0.1:8080/v1/ping >/dev/null || die "aiployd does not answer on /v1/ping (see journalctl -u aiployd)"
+  # mTLS self-test: with required, a request without a client certificate
+  # must fail at TLS. Pinned to the loopback so DNS is irrelevant here.
+  if [ "$RESOLVED_MTLS_MODE" = required ]; then
+    MTLS_ROOT="$CA_DIR_CFG/root.crt"
+    if [ -f "$MTLS_ROOT" ]; then
+      if curl -fsS --max-time 10 --cacert "$MTLS_ROOT" --resolve "api.${DOMAIN}:443:127.0.0.1" "https://api.${DOMAIN}/v1/ping" >/dev/null 2>&1; then
+        echo "================================================================================" >&2
+        echo "WARNING: https://api.${DOMAIN}/v1/ping answered WITHOUT a client certificate although mtls_mode is required." >&2
+        echo "  mtls is NOT effective. Check the Caddyfile client_auth block and whether Caddy reloaded (journalctl -u caddy -u aiployd)." >&2
+        echo "================================================================================" >&2
+      else
+        info "mTLS self-test: a request without a client certificate is rejected at TLS (required is effective)"
+      fi
+    else
+      info "mTLS self-test skipped: root certificate not found at $MTLS_ROOT"
+    fi
+  fi
 fi
 
 log "Result"
@@ -729,7 +1010,12 @@ if [ -f "$BOOTSTRAP" ]; then
   cat "$BOOTSTRAP"
 fi
 CA_DIR=/var/lib/caddy/.local/share/caddy/pki/authorities/local
-if [ -f "$CA_DIR/root.crt" ]; then
+if [ "$CA_OFFLINE" = 1 ] && [ -f "$PKI_DIR/root.crt" ]; then
+  # The installed offline root, not whatever a previous managed CA left.
+  FP=$(openssl x509 -in "$PKI_DIR/root.crt" -noout -fingerprint -sha256 | sed 's/.*=//')
+  echo "CA fingerprint (SHA-256): $FP"
+  echo "Root-CA: http://ca.${DOMAIN}/root.crt (offline root: $PKI_DIR/root.crt, intermediate $PKI_DIR/intermediate.crt)"
+elif [ -f "$CA_DIR/root.crt" ]; then
   FP=$(openssl x509 -in "$CA_DIR/root.crt" -noout -fingerprint -sha256 | sed 's/.*=//')
   echo "CA fingerprint (SHA-256): $FP"
   echo "Root-CA: http://ca.${DOMAIN}/root.crt"
@@ -737,4 +1023,11 @@ fi
 echo "API: https://api.${DOMAIN}/v1"
 echo "Agent installer:"
 echo "  curl -fsSL <release>/install-agent.sh | bash -s -- --api https://api.${DOMAIN} --ca-fingerprint sha256:${FP:-} --token-file <(ausgabe oben: agent-Zeile)"
+if [ -n "$RESOLVED_MTLS_MODE" ] && [ "$RESOLVED_MTLS_MODE" != off ]; then
+  echo "mTLS ($RESOLVED_MTLS_MODE): mint a one-time enrollment token on this host (loopback only):"
+  echo "  curl -sS -X POST http://127.0.0.1:8080/v1/mtls/enroll-tokens -H \"Authorization: Bearer <operator token>\" -H 'Content-Type: application/json' -d '{\"token_id\":\"tok_...\",\"label\":\"<machine>\"}'"
+  echo "  then enroll the agent machine with the agent installer (--enroll-token-file) or:"
+  echo "  aiploy mtls enroll --enroll-token-file <file> --label \"\$(hostname)\""
+  echo "  DNS record: enroll.${DOMAIN} A $(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
+fi
 info "Done. Logs: journalctl -u aiployd -f"

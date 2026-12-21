@@ -5,7 +5,17 @@
 set -uo pipefail
 API=http://127.0.0.1:8080/v1
 API_HTTPS=https://api.test-03.lan/v1
-CA=/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt
+# ca_dir from the platform config (offline CA: /var/lib/aiploy/pki; managed: Caddy storage)
+CA_DIR=$(awk -F': ' '/^ca_dir:/{print $2}' /etc/aiploy/config.yaml 2>/dev/null)
+CA_DIR=${CA_DIR:-/var/lib/caddy/.local/share/caddy/pki/authorities/local}
+CA="$CA_DIR/root.crt"
+# mTLS (phase C2): pass a client certificate for the HTTPS checks against
+# api.<domain> when one is configured (AIPLOY_CLIENT_CERT/AIPLOY_CLIENT_KEY).
+# The loopback API calls stay unchanged; the client handles certificates.
+CURL_TLS=()
+if [ -n "${AIPLOY_CLIENT_CERT:-}" ] && [ -n "${AIPLOY_CLIENT_KEY:-}" ]; then
+  CURL_TLS=(--cert "$AIPLOY_CLIENT_CERT" --key "$AIPLOY_CLIENT_KEY")
+fi
 AGENT=$(awk '/^agent:/{print $2}' /var/lib/aiploy/bootstrap-tokens.txt)
 OPER=$(awk '/^operator:/{print $2}' /var/lib/aiploy/bootstrap-tokens.txt)
 PASS=0; FAIL=0
@@ -166,7 +176,7 @@ R=$(curl -s -o /dev/null -w '%{http_code}' --cacert "$CA" --resolve ca.test-03.l
 [ "$R" = 200 ] && ok "ca.root.crt via https" || bad "ca https code=$R"
 R=$(curl -s -o /dev/null -w '%{http_code}' --resolve ca.test-03.lan:80:127.0.0.1 http://ca.test-03.lan/root.key)
 [ "$R" = 404 ] && ok "ca.root.key not fetchable (404)" || bad "ca.root.key code=$R"
-R=$(curl -fsS --cacert "$CA" "$API_HTTPS/ping" --resolve api.test-03.lan:443:127.0.0.1 2>/dev/null || echo FAIL)
+R=$(curl -fsS --cacert "$CA" "${CURL_TLS[@]}" "$API_HTTPS/ping" --resolve api.test-03.lan:443:127.0.0.1 2>/dev/null || echo FAIL)
 printf '%s' "$R" | grep -q '"ok":true' && ok "api via https+CA" || bad "api https ($R)"
 if command -v dig >/dev/null; then
   A=$(dig @10.10.10.31 +short fulltest3.prev.test-03.lan | head -1)
