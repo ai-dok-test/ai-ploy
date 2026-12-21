@@ -248,12 +248,29 @@ func externalResourceDefs(base string, defs map[string]map[string]any) string {
 	return strings.Join(parts, ", ")
 }
 
-func (m *Manager) renderSlotOverride(project *store.Project, env *store.Environment, mf Manifest, webSvc map[string]any, sha, slot string, imageRefs map[string]string, dnsAddr string, networks, volumes map[string]map[string]any, otherServices bool) string {
+// renderSlotOverride renders the override file of a blue-green slot.
+//
+// The file contains the web service only: the other services stay in the
+// base stack. The slot joins the default network of the base stack as an
+// external network (the base stack is not started at all when the web
+// service is the only service: then the slot has its own network).
+//
+// The build secrets of the project (phase C7) travel as the optional last
+// parameter: when the web service builds in the slot, its build.secrets
+// references resolve against the same top-level secrets block as in the base
+// override. Existing callers may omit it.
+func (m *Manager) renderSlotOverride(project *store.Project, env *store.Environment, mf Manifest, webSvc map[string]any, sha, slot string, imageRefs map[string]string, dnsAddr string, networks, volumes map[string]map[string]any, otherServices bool, secretFiles ...map[string]string) string {
+	var files map[string]string
+	if len(secretFiles) > 0 {
+		files = secretFiles[0]
+	}
 	base := baseProjectName(project.Name, env.Kind, env.Branch)
 	projName := slotProjectName(project.Name, env.Kind, env.Branch, slot)
 	short := shortSHA(sha)
 	var b strings.Builder
-	b.WriteString("name: " + projName + "\nservices:\n")
+	b.WriteString("name: " + projName + "\n")
+	writeSecretsBlock(&b, files)
+	b.WriteString("services:\n")
 	b.WriteString("  " + mf.Service + ":\n")
 	if img := serviceImage(base, mf.Service, webSvc, short, imageRefs); img != "" {
 		b.WriteString("    image: " + img + "\n")

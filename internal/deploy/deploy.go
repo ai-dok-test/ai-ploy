@@ -158,6 +158,9 @@ func (m *Manager) gitEnv(project string) []string {
 		key := filepath.Join(m.cfg.KeysDir(), project, "id_ed25519")
 		env = append(env, "GIT_SSH_COMMAND=ssh -i "+key+" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15")
 	}
+	// Credentials for HTTPS remotes (phase C6: GitHub App installation
+	// token); none for SSH, then the deploy key above is used.
+	env = append(env, m.gitAuthEnv(project, repoURL)...)
 	return env
 }
 
@@ -440,11 +443,16 @@ func writeServiceCommon(b *strings.Builder, svc map[string]any, dnsAddr string) 
 // database keeps running). A service with a build section keeps its
 // SHA-tagged image and is therefore recreated with every deployment: that
 // is the accepted exception of the plan.
-func (m *Manager) renderBaseOverride(project *store.Project, env *store.Environment, mf Manifest, resolved map[string]map[string]any, sha string, imageRefs map[string]string, dnsAddr string) string {
+func (m *Manager) renderBaseOverride(project *store.Project, env *store.Environment, mf Manifest, resolved map[string]map[string]any, sha string, imageRefs map[string]string, dnsAddr string, secretFiles map[string]string) string {
 	projName := baseProjectName(project.Name, env.Kind, env.Branch)
 	short := shortSHA(sha)
 	var b strings.Builder
-	b.WriteString("name: " + projName + "\nservices:\n")
+	b.WriteString("name: " + projName + "\n")
+	// Build secrets of the project (phase C7): the top-level definitions the
+	// build.secrets references of the agent's compose file resolve against.
+	// Empty without stored secrets.
+	writeSecretsBlock(&b, secretFiles)
+	b.WriteString("services:\n")
 	for _, svcName := range sortedServiceNames(resolved) {
 		svc := resolved[svcName]
 		isWeb := svcName == mf.Service
@@ -700,6 +708,36 @@ func (m *Manager) RunDeployment(depID string) {
 	}
 	defer os.Remove(envFile)
 
+	// Registry credentials and build secrets (phase C7). The references of
+	// the compose file are checked against the stored build secrets before
+	// compose loads the model at all: a reference without a definition is
+	// rejected by compose ("refers to undefined build secret"), and this
+	// gate fails with build_secret_missing, naming the secret. The transient
+	// files (the DOCKER_CONFIG directory and the 0600 secret files) are
+	// created here and removed when the deployment ends — on every exit
+	// path, success, failure, cancel and supersede.
+	refs, rerr := composeBuildSecretReferences(composeAbs)
+	if rerr != nil {
+		fail("invalid_manifest", "Reading the compose file failed", rerr.Error())
+		return
+	}
+	creds, missingSecrets, cerr := m.prepareCredentials(&proj, &env, refs)
+	if cerr != nil {
+		fail("internal", "Preparing the registry credentials failed", cerr.Error())
+		return
+	}
+	defer creds.cleanup()
+	if len(missingSecrets) > 0 {
+		fail(buildSecretMissingCode,
+			"The compose file references build secrets that are not stored: "+strings.Join(missingSecrets, ", "),
+			strings.Join(missingSecrets, ", "))
+		return
+	}
+	if lout, lerr := creds.login(ctx); lerr != nil {
+		fail(registryLoginFailedCode, "Registry login failed", lout)
+		return
+	}
+
 	// 2. Resolve agent config + policy (before the override)
 	if m.checkAbort(&dep, origEnv, stackTouched, bg) {
 		return
@@ -708,6 +746,21 @@ func (m *Manager) RunDeployment(depID string) {
 	_, _ = m.st.UpdateDeploymentIf(dep, stateRunning)
 	resolvedPath := filepath.Join(envWorkDir(m.cfg, dep.Project, dep.Env, dep.Branch), "resolved-agent.json")
 	agentArgs := m.composeArgs(&proj, &env, repoDir, "", envFile, false)
+	if len(refs) > 0 {
+		// A compose file that references build secrets cannot be loaded
+		// without definitions (compose consistency check). The stub declares
+		// the referenced names as external — names only, no paths, no
+		// values: the policy and the resolved JSON see nothing of the
+		// secrets. The real override (with the file paths) follows from the
+		// build step on.
+		stubPath, serr := m.writeExternalSecretsStub(&proj, &env, refs)
+		if serr != nil {
+			fail("internal", "Writing the secrets stub failed", serr.Error())
+			return
+		}
+		defer os.Remove(stubPath)
+		agentArgs = m.composeArgs(&proj, &env, repoDir, stubPath, envFile, true)
+	}
 	confOut, err := runCmdC(ctx, nil, "", "docker", append(append([]string{}, agentArgs...), "config", "--format", "json")...)
 	if err != nil {
 		fail("invalid_manifest", "docker compose config failed", tailLines(confOut, 30), "Compose file invalid")
@@ -774,7 +827,7 @@ func (m *Manager) RunDeployment(depID string) {
 
 	// 3. Override erzeugen
 	overridePath := baseOverridePath(m.cfg, dep.Project, dep.Env, dep.Branch)
-	override := m.renderBaseOverride(&proj, &env, mf, resolved.Services, sha, imageRefs, m.cfg.DNSAddr)
+	override := m.renderBaseOverride(&proj, &env, mf, resolved.Services, sha, imageRefs, m.cfg.DNSAddr, creds.secretFiles())
 	if err := os.WriteFile(overridePath, []byte(override), 0o640); err != nil {
 		fail("internal", "Writing the override failed", err.Error(), "Internal error")
 		return
@@ -785,7 +838,7 @@ func (m *Manager) RunDeployment(depID string) {
 	var slotArgs []string
 	if bg.enabled {
 		slotPath := slotOverridePath(m.cfg, dep.Project, dep.Env, dep.Branch, bg.slot)
-		slotOverride := m.renderSlotOverride(&proj, &env, mf, resolved.Services[mf.Service], sha, bg.slot, imageRefs, m.cfg.DNSAddr, resolved.Networks, resolved.Volumes, !bg.ownNetwork)
+		slotOverride := m.renderSlotOverride(&proj, &env, mf, resolved.Services[mf.Service], sha, bg.slot, imageRefs, m.cfg.DNSAddr, resolved.Networks, resolved.Volumes, !bg.ownNetwork, creds.secretFiles())
 		if err := os.WriteFile(slotPath, []byte(slotOverride), 0o640); err != nil {
 			fail("internal", "Writing the override failed", err.Error(), "Internal error")
 			return
@@ -830,7 +883,7 @@ func (m *Manager) RunDeployment(depID string) {
 		// stored images and builds nothing.
 		_, _ = m.st.UpdateDeploymentIf(dep, stateRunning)
 		buildArgs := append(append([]string{}, fullArgs...), "build", "--progress=plain")
-		if _, err := runCmdCtx(ctx, nil, "", "docker", buildArgs, logFile); err != nil {
+		if _, err := runCmdCtx(ctx, creds.dockerEnv(), "", "docker", buildArgs, logFile); err != nil {
 			if m.checkAbort(&dep, origEnv, stackTouched, bg) {
 				return
 			}
@@ -858,7 +911,7 @@ func (m *Manager) RunDeployment(depID string) {
 		// too early.
 		if others := nonWebServices(resolved.Services, mf.Service); len(others) > 0 {
 			upArgs := append([]string{"up", "-d", "--no-build"}, others...)
-			if _, err := runCmdCtx(upCtx, nil, "", "docker", append(append([]string{}, fullArgs...), upArgs...), logFile); err != nil {
+			if _, err := runCmdCtx(upCtx, creds.dockerEnv(), "", "docker", append(append([]string{}, fullArgs...), upArgs...), logFile); err != nil {
 				if m.checkAbort(&dep, origEnv, stackTouched, bg) {
 					return
 				}
@@ -868,7 +921,7 @@ func (m *Manager) RunDeployment(depID string) {
 		}
 		// The web service starts in the slot that does not serve yet.
 		slotUp := append(append([]string{}, slotArgs...), "up", "-d", "--no-build", "--no-deps", mf.Service)
-		if _, err := runCmdCtx(upCtx, nil, "", "docker", slotUp, logFile); err != nil {
+		if _, err := runCmdCtx(upCtx, creds.dockerEnv(), "", "docker", slotUp, logFile); err != nil {
 			if m.checkAbort(&dep, origEnv, stackTouched, bg) {
 				return
 			}
@@ -892,7 +945,7 @@ func (m *Manager) RunDeployment(depID string) {
 		if dep.Source == "rollback" {
 			upArgs = append(upArgs, "--force-recreate")
 		}
-		if _, err := runCmdCtx(upCtx, nil, "", "docker", append(append([]string{}, fullArgs...), upArgs...), logFile); err != nil {
+		if _, err := runCmdCtx(upCtx, creds.dockerEnv(), "", "docker", append(append([]string{}, fullArgs...), upArgs...), logFile); err != nil {
 			if m.checkAbort(&dep, origEnv, stackTouched, bg) {
 				return
 			}
