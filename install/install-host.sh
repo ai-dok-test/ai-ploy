@@ -22,7 +22,17 @@
 #                   offline root CA (phase C1): all three or none (usage
 #                   error otherwise). The host receives only the intermediate;
 #                   the root key never touches it. Preflight with openssl
-#                   runs before anything is copied.
+#                   runs before anything is copied. Ordering (found in the
+#                   test-03 migration): aiployd is restarted FIRST so its
+#                   first reload loads the new Caddyfile; only then is Caddy
+#                   stopped, the leaf cache cleared (on a managed->offline
+#                   switch also the stale managed CA directory with the old
+#                   root key) and Caddy started again — clearing the cache
+#                   while Caddy still runs the old configuration is not
+#                   enough, because Caddy keeps cached leaves across a
+#                   reload (spike S-C1-d). The served chain is then verified
+#                   against the installed root (openssl s_client) before the
+#                   CA fingerprint is printed.
 #   --mtls off|optional|required
 #                   client-certificate second factor (phase C2). Default:
 #                   required on a fresh installation (no aiploy.db),
@@ -536,11 +546,40 @@ if [ "$DRY" = 0 ] && [ -n "$RELEASE_URL" ]; then
 fi
 
 # C1: offline root CA preflight — read-only (openssl), safe in a dry run,
-# and it runs before anything is copied or written.
+# and it runs before anything is copied or written. The handover bookkeeping
+# lives here too (read-only), so the dry run can show the new step order.
+PKI_DIR=/var/lib/aiploy/pki
+CA_OFFLINE=0
+INTER_CHANGED=0
+CA_SWITCHED=0
+CA_CHANGED=0
 if [ -n "$CA_ROOT_CERT" ]; then
   log "Offline root CA preflight"
   aiploy_ca_preflight "$CA_ROOT_CERT" "$CA_INTER_CERT" "$CA_INTER_KEY"
   info "chain, key match and validity OK (the root key is not part of the installation)"
+  # Previous CA mode: a switch to offline must warn (clients have to fetch
+  # the new root) and the stale managed CA is removed in the handover.
+  PREV_CA_MODE=""
+  if [ -f /etc/aiploy/config.yaml ]; then
+    PREV_CA_MODE=$(awk -F': ' '/^ca_mode:/{print $2; exit}' /etc/aiploy/config.yaml 2>/dev/null | tr -d '[:space:]')
+    if [ "$PREV_CA_MODE" != offline ]; then CA_SWITCHED=1; fi
+  fi
+  CA_OFFLINE=1
+  OLD_INTER_FP=""
+  [ -f "$PKI_DIR/intermediate.crt" ] && OLD_INTER_FP=$(openssl x509 -in "$PKI_DIR/intermediate.crt" -noout -fingerprint -sha256 2>/dev/null || true)
+  NEW_INTER_FP=$(openssl x509 -in "$CA_INTER_CERT" -noout -fingerprint -sha256)
+  if [ -n "$OLD_INTER_FP" ] && [ "$OLD_INTER_FP" != "$NEW_INTER_FP" ]; then
+    INTER_CHANGED=1
+  fi
+  # The CA handover (stop Caddy, clear cached leaves, remove a stale managed
+  # CA, start Caddy, verify the served chain) runs AFTER aiployd's first
+  # reload — see "Caddy CA handover" in "Starting services".
+  if [ -z "$OLD_INTER_FP" ] || [ "$INTER_CHANGED" = 1 ] || { [ "$CA_SWITCHED" = 1 ] && [ "$PREV_CA_MODE" != offline ]; }; then
+    CA_CHANGED=1
+  fi
+  if [ "$CA_CHANGED" = 1 ] && [ "$INTER_CHANGED" = 1 ]; then
+    info "the intermediate changed (rotation): the leaf cache is cleared after aiployd's first reload"
+  fi
 fi
 
 # --- Docker (official repository, as proven in the spikes) ---
@@ -600,28 +639,14 @@ info "$(caddy version)"
 # --- Verzeichnisse, Config, Binary ---
 log "aiployd"
 STATE_DIR=/var/lib/aiploy
-PKI_DIR=/var/lib/aiploy/pki
-CA_OFFLINE=0
-INTER_CHANGED=0
-CA_SWITCHED=0
 if plan "binary + config"; then
   mkdir -p "$STATE_DIR" /etc/aiploy "$PKI_DIR" /var/lib/aiploy/caddy /var/lib/aiploy/work /var/lib/aiploy/keys /var/lib/aiploy/logs
-  # Previous CA mode: a switch to offline must warn (clients have to fetch
-  # the new root). Captured before /etc/aiploy/config.yaml is rewritten.
-  PREV_CA_MODE=""
-  if [ -f /etc/aiploy/config.yaml ]; then
-    PREV_CA_MODE=$(awk -F': ' '/^ca_mode:/{print $2; exit}' /etc/aiploy/config.yaml 2>/dev/null | tr -d '[:space:]')
-    if [ "$PREV_CA_MODE" != offline ]; then CA_SWITCHED=1; fi
-  fi
-  # Install the offline CA (preflight already passed): directory 0755
+  # Install the offline CA (the preflight above already validated the files
+  # and computed CA_CHANGED/INTER_CHANGED/CA_SWITCHED): directory 0755
   # root:root, root.crt/intermediate.crt 0644, intermediate.key 0640
   # root:caddy (0600 root with a loud warning when the caddy group is
   # missing — the later caddy readability check will abort in that case).
-  if [ -n "$CA_ROOT_CERT" ]; then
-    CA_OFFLINE=1
-    OLD_INTER_FP=""
-    [ -f "$PKI_DIR/intermediate.crt" ] && OLD_INTER_FP=$(openssl x509 -in "$PKI_DIR/intermediate.crt" -noout -fingerprint -sha256 2>/dev/null || true)
-    NEW_INTER_FP=$(openssl x509 -in "$CA_INTER_CERT" -noout -fingerprint -sha256)
+  if [ "$CA_OFFLINE" = 1 ]; then
     install -d -m 0755 -o root -g root "$PKI_DIR"
     install -m 0644 -o root -g root "$CA_ROOT_CERT" "$PKI_DIR/root.crt"
     install -m 0644 -o root -g root "$CA_INTER_CERT" "$PKI_DIR/intermediate.crt"
@@ -632,9 +657,8 @@ if plan "binary + config"; then
       install -m 0600 -o root -g root "$CA_INTER_KEY" "$PKI_DIR/intermediate.key"
       echo "WARNING: the group caddy does not exist (yet) — intermediate.key installed as 0600 root; Caddy will not be able to read it until the group exists" >&2
     fi
-    if [ -n "$OLD_INTER_FP" ] && [ "$OLD_INTER_FP" != "$NEW_INTER_FP" ]; then
-      INTER_CHANGED=1
-      info "the intermediate changed (rotation): the Caddy leaf cache is cleared before the restart"
+    if [ "$CA_SWITCHED" = 1 ] && [ "$PREV_CA_MODE" != offline ]; then
+      echo "WARNING: switching this installation to the offline root CA — every client (agents, browsers with the old root) must fetch the new root from http://ca.<domain>/root.crt" >&2
     fi
   fi
   if [ -n "$BINARY" ]; then
@@ -934,6 +958,13 @@ fi
 
 # --- Starting services ---
 log "Starting services"
+if [ "$DRY" = 1 ] && [ "$CA_OFFLINE" = 1 ] && [ "$CA_CHANGED" = 1 ]; then
+  handover_extra=""
+  if [ "$CA_SWITCHED" = 1 ] && [ "$PREV_CA_MODE" != offline ]; then
+    handover_extra=" + remove stale managed CA dir (old root key)"
+  fi
+  printf '[dry-run] after aiployd reload — Caddy CA handover: stop caddy -> clear leaf cache%s -> start caddy -> openssl s_client chain self-test against the installed root\n' "$handover_extra"
+fi
 if plan "systemd: caddy + aiployd"; then
   mkdir -p /var/lib/aiploy/caddy
   # mTLS preflight (fail-closed, before Caddy is touched): Caddy must reach
@@ -968,34 +999,75 @@ EOF
   chgrp caddy /var/lib/aiploy/caddy/Caddyfile 2>/dev/null || chmod 644 /var/lib/aiploy/caddy/Caddyfile
   systemctl daemon-reload
   systemctl enable --now caddy
-  if [ "$CA_OFFLINE" = 1 ]; then
-    # The offline CA changes what Caddy signs with. Restart Caddy (a reload
-    # by aiployd alone would leave leaves issued from the previous
-    # intermediate in place), and clear the cached leaves when the
-    # intermediate changed or a managed installation switched to offline.
-    if [ "$INTER_CHANGED" = 1 ] || { [ "$CA_SWITCHED" = 1 ] && [ "$PREV_CA_MODE" != offline ]; }; then
-      rm -rf /var/lib/caddy/.local/share/caddy/certificates/local
-      info "cleared the Caddy leaf cache (/var/lib/caddy/.local/share/caddy/certificates/local)"
-    fi
-    systemctl restart caddy
-    info "Caddy restarted with the offline CA"
-  fi
+  # No Caddy restart here on purpose: Caddy still runs the old configuration
+  # at this point, so a restart (or a leaf-cache clearing alone) would make
+  # it issue leaves from the old CA again, and Caddy keeps cached leaves
+  # across aiployd's reload (spike S-C1-d). The handover happens below, AFTER
+  # aiployd has started and loaded the new Caddyfile.
   systemctl enable aiployd
   systemctl restart aiployd
   for _ in $(seq 1 50); do curl -fsS -o /dev/null http://127.0.0.1:8080/v1/ping 2>/dev/null && break; sleep 0.2; done
   curl -fsS http://127.0.0.1:8080/v1/ping >/dev/null || die "aiployd does not answer on /v1/ping (see journalctl -u aiployd)"
+  # --- Caddy CA handover (offline CA installed or intermediate changed) ---
+  # aiployd has answered /v1/ping, so its first reload has loaded the new
+  # Caddyfile. Only now: stop Caddy, clear the cached leaves (they chain to
+  # the old CA and survive a reload), drop the stale managed CA (it holds the
+  # old root key) on a managed->offline switch, and start Caddy again.
+  if [ "$CA_OFFLINE" = 1 ] && [ "$CA_CHANGED" = 1 ]; then
+    log "Caddy CA handover"
+    systemctl stop caddy
+    rm -rf /var/lib/caddy/.local/share/caddy/certificates/local
+    info "cleared the Caddy leaf cache (/var/lib/caddy/.local/share/caddy/certificates/local)"
+    if [ "$CA_SWITCHED" = 1 ] && [ "$PREV_CA_MODE" != offline ]; then
+      rm -rf /var/lib/caddy/.local/share/caddy/pki/authorities/local
+      info "removed the stale managed CA directory (it holds the old root key): /var/lib/caddy/.local/share/caddy/pki/authorities/local"
+    fi
+    systemctl start caddy
+    # Chain self-test: what Caddy serves for api.<domain> must verify against
+    # the installed offline root — this is exactly what failed on test-03
+    # when old-CA leaves survived the handover.
+    CHAIN_OK=""
+    for _ in $(seq 1 10); do
+      if openssl s_client -connect 127.0.0.1:443 -servername "api.${DOMAIN}" \
+           -CAfile "$PKI_DIR/root.crt" -verify_return_error </dev/null 2>/dev/null \
+         | grep -qE 'Verification: OK|Verify return code: 0 \(ok\)'; then
+        CHAIN_OK=1
+        break
+      fi
+      sleep 1
+    done
+    if [ "$CHAIN_OK" != 1 ]; then
+      die "the served certificate chain does not verify against the installed offline root ($PKI_DIR/root.crt) — installation aborted.
+  Hand fix:
+    systemctl stop caddy
+    rm -rf /var/lib/caddy/.local/share/caddy/certificates/local
+    rm -rf /var/lib/caddy/.local/share/caddy/pki/authorities/local
+    systemctl start caddy
+  then re-check:
+    openssl s_client -connect 127.0.0.1:443 -servername api.${DOMAIN} -CAfile $PKI_DIR/root.crt -verify_return_error </dev/null
+  (see journalctl -u caddy -u aiployd when it still fails)"
+    fi
+    info "served chain verifies against the installed offline root (openssl s_client: Verification: OK)"
+  fi
   # mTLS self-test: with required, a request without a client certificate
-  # must fail at TLS. Pinned to the loopback so DNS is irrelevant here.
+  # must fail at the TLS layer. It runs with --cacert <installed root>, so a
+  # certificate VERIFICATION problem (curl 60) is an error, not the expected
+  # client-certificate rejection (curl 35/56, TLS alert).
   if [ "$RESOLVED_MTLS_MODE" = required ]; then
     MTLS_ROOT="$CA_DIR_CFG/root.crt"
     if [ -f "$MTLS_ROOT" ]; then
-      if curl -fsS --max-time 10 --cacert "$MTLS_ROOT" --resolve "api.${DOMAIN}:443:127.0.0.1" "https://api.${DOMAIN}/v1/ping" >/dev/null 2>&1; then
+      MTLS_ERR=$(curl -fsS --max-time 10 --cacert "$MTLS_ROOT" --resolve "api.${DOMAIN}:443:127.0.0.1" "https://api.${DOMAIN}/v1/ping" 2>&1 >/dev/null) && MTLS_RC=0 || MTLS_RC=$?
+      if [ "$MTLS_RC" = 0 ]; then
         echo "================================================================================" >&2
         echo "WARNING: https://api.${DOMAIN}/v1/ping answered WITHOUT a client certificate although mtls_mode is required." >&2
         echo "  mtls is NOT effective. Check the Caddyfile client_auth block and whether Caddy reloaded (journalctl -u caddy -u aiployd)." >&2
         echo "================================================================================" >&2
-      else
+      elif [ "$MTLS_RC" = 60 ]; then
+        die "mTLS self-test: the server certificate could not be VERIFIED against the installed root (curl 60: ${MTLS_ERR}) — that is a CA problem, not the expected client-certificate rejection. Re-run the Caddy CA handover (docs/runbook.md, 'Offline root CA') and re-install."
+      elif [ "$MTLS_RC" = 35 ] || [ "$MTLS_RC" = 56 ]; then
         info "mTLS self-test: a request without a client certificate is rejected at TLS (required is effective)"
+      else
+        echo "WARNING: mTLS self-test inconclusive (curl $MTLS_RC: ${MTLS_ERR}) — check by hand: 'curl -v --cacert $MTLS_ROOT https://api.${DOMAIN}/v1/ping' must fail with a TLS certificate-required alert, not a verification error." >&2
       fi
     else
       info "mTLS self-test skipped: root certificate not found at $MTLS_ROOT"

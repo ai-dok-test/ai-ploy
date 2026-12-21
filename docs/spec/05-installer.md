@@ -57,17 +57,29 @@ loud warning when the `caddy` group is missing). The config receives
 /var/lib/aiploy/pki`. Before Caddy is touched, the installer verifies that the
 `caddy` user can read the three files and traverse the directories
 (`setpriv`/`runuser`, stat fallback); on failure it aborts before restarting
-Caddy. On install or intermediate change Caddy is restarted and the cached
-leaves under `/var/lib/caddy/.local/share/caddy/certificates/local` are
-cleared when the intermediate differs from the installed one. Switching an
-existing managed installation to offline is allowed and prints a warning that
-all clients must fetch the new root.
+Caddy. **CA handover ordering** (found in the test-03 migration): aiployd is
+restarted first and must answer `/v1/ping` (its first reload has then loaded
+the new Caddyfile); only afterwards — on a fresh offline install, a
+managed→offline switch or a changed intermediate — the installer stops Caddy,
+clears the leaf cache `/var/lib/caddy/.local/share/caddy/certificates/local`
+(Caddy keeps cached leaves across a reload, spike S-C1-d), removes the stale
+managed CA directory `/var/lib/caddy/.local/share/caddy/pki/authorities/local`
+(on a switch; it holds the old root key) and starts Caddy again. The served
+chain is then verified against the installed root
+(`openssl s_client -connect 127.0.0.1:443 -servername api.<domain>
+-CAfile /var/lib/aiploy/pki/root.crt -verify_return_error` must report
+`Verification: OK`); the CA fingerprint is printed only after this check
+passed. Switching an existing managed installation to offline is allowed and
+prints a warning that all clients must fetch the new root.
 
 **mTLS (`--mtls*`).** The installer writes `mtls_mode`, `mtls_enroll_cidrs`,
 `mtls_cert_ttl_hours`, `enroll_listen` and `pki_dir` into the config. With
-`required`, a request to `https://api.<domain>/v1/ping` without a client
-certificate must fail at TLS after the restart — if it succeeds, the installer
-prints a prominent warning (it does not abort). The enrollment recipe (mint a
+`required`, the self-test after the CA handover runs with
+`--cacert <installed root>` and must observe a **TLS-layer** rejection (curl
+35/56, "alert certificate required") for a request without a client
+certificate — a certificate **verification** failure (curl 60) is reported as
+an error, not as success; if the API answers at all, the installer prints a
+prominent warning (it does not abort). The enrollment recipe (mint a
 one-time token on the loopback API) and the `enroll.<domain>` DNS record are
 printed. Before enabling mTLS the installer checks that `/var/lib/aiploy` and
 `/var/lib/aiploy/pki` are traversable for `caddy` (≥ 0755, or 0750 root:caddy)
@@ -123,7 +135,7 @@ The token is not passed as a flag, but via the environment variable `AIPLOY_TOKE
 | `--ca-fingerprint` | SHA-256 of the root CA; required unless the API uses a publicly trusted certificate |
 | `--token-file` | File with the agent token |
 | `--enroll-token-file` | one-time mTLS enrollment secret (phase C2): after the CA trust step the installer runs `aiploy mtls enroll` and writes `client_cert`, `client_key` and `enroll_url` into `~/.config/aiploy/config.json` (0600). Without it an existing valid `client.crt` is kept as-is (idempotent re-run) and the client stays token-only. The default enrollment URL is the API URL with `api.` replaced by `enroll.`; a deviating API host needs `enroll_url` in the config or `AIPLOY_ENROLL_URL` |
-| `--trust-system` | install the platform root into the system trust store (**opt-in**). Without it a previously installed `/usr/local/share/ca-certificates/aiploy.crt` is removed and the store refreshed; `~/.config/aiploy/ca.crt` stays (`ca_file`) |
+| `--trust-system` | install the platform root into the system trust store (**opt-in**). Without it a previously installed `/usr/local/share/ca-certificates/aiploy.crt` is removed and the bundle **rebuilt** with `update-ca-certificates --fresh` (`--refresh` is not an option of `update-ca-certificates`); the outcome is verified afterwards — after removal `/etc/ssl/certs/aiploy.pem` must be gone and the bundle must **no longer** verify the old root, with `--trust-system` it must verify it; a failed check aborts with a hand remedy. `~/.config/aiploy/ca.crt` stays (`ca_file`) |
 | `--preset` | OMOS preset, default `openai` |
 | `--provider-auth` | File with provider credentials in the format of `opencode auth export` (mode 600); imported with `opencode auth import`, so that agent runs need no exported key. `-` reads from stdin (only when the script runs from a file, not via `curl \| bash`). Cannot be combined with `--skip-opencode` |
 | `--omos-config` | Path or URL of a ready-made `oh-my-opencode-slim.json`; skips the OMOS installer |
@@ -139,7 +151,7 @@ The token is not passed as a flag, but via the environment variable `AIPLOY_TOKE
 4. **Bun.** Only if neither `bunx` nor `npx` is present; official installation script.
 5. **OMOS.** `bunx oh-my-opencode-slim@latest install --no-tui --preset=<preset>`. If an `oh-my-opencode-slim.json` already exists, it is preserved; the installer reports this instead of overwriting. With `--omos-config`, the file is set and the OMOS installer is skipped.
 6. **aiploy client.** Download release archive and checksum, verify, install to `~/.local/bin/aiploy`.
-7. **Fetch CA.** Download `http://ca.<domain>/root.crt` over plain HTTP, verify SHA-256 against `--ca-fingerprint`. On mismatch, abort with a warning that the connection could be tampered with. Then add to the system trust store (`/usr/local/share/ca-certificates/aiploy.crt`, `update-ca-certificates`) and, if `libnss3-tools` is present, to the Firefox NSS database.
+7. **Fetch CA.** Download `http://ca.<domain>/root.crt` over plain HTTP, verify SHA-256 against `--ca-fingerprint`. On mismatch, abort with a warning that the connection could be tampered with. The system trust store is **opt-in** (`--trust-system`): with it, the root is installed to `/usr/local/share/ca-certificates/aiploy.crt`, the bundle is rebuilt with `update-ca-certificates --fresh` and the outcome is verified (the bundle must verify the root). Without it, a previously installed `/usr/local/share/ca-certificates/aiploy.crt` is removed, the bundle is rebuilt with `--fresh`, and the outcome is verified (`/etc/ssl/certs/aiploy.pem` gone, the bundle must no longer trust the old root) — a failed check aborts with a hand remedy. `~/.config/aiploy/ca.crt` stays; the client uses it via `ca_file`.
 8. **Configuration.** `~/.config/aiploy/config.json` with API URL, token, CA path and fingerprint, mode 0600.
 9. **MCP.** Register `aiploy mcp` in the OpenCode configuration; a second run does not overwrite a foreign entry.
 10. **Check.** `aiploy ping` and `aiploy whoami`; output result.

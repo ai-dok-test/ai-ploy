@@ -471,17 +471,35 @@ bash install-host.sh --domain example.com \
   `intermediate.crt` 0644, `intermediate.key` 0640 root:caddy.
 - The installer prefights the chain, the key/certificate match, `CA:TRUE` and
   the validity (abort on expiry, warning below 30 days) with openssl before it
-  copies anything, checks that `caddy` can read the files, restarts Caddy and
-  clears the cached leaves when the intermediate changed.
+  copies anything, and checks that `caddy` can read the files.
+- **Handover ordering** (learnt in the test-03 migration): aiployd restarts
+  first and must answer `/v1/ping` — only then does the installer stop Caddy,
+  clear the leaf cache `/var/lib/caddy/.local/share/caddy/certificates/local`
+  (Caddy keeps cached leaves across a reload, spike S-C1-d) and start Caddy
+  again. Clearing the cache or restarting Caddy **before** aiployd's first
+  reload leaves old-CA leaves in place and the platform serving a chain
+  clients reject. The installer then verifies the served chain against the
+  installed root and aborts with hand-fix instructions if it does not verify:
+  ```bash
+  openssl s_client -connect 127.0.0.1:443 -servername api.example.com \
+    -CAfile /var/lib/aiploy/pki/root.crt -verify_return_error </dev/null
+  # must contain: Verification: OK
+  ```
 - Switching a managed installation to offline is allowed; every client must
   fetch the new root from `http://ca.<domain>/root.crt` afterwards.
 
 **Rotate the intermediate** (the root stays): issue a new intermediate from
 the same root (command above, new `--out` directory), re-run the installer
-with the new trio. The installer detects the changed intermediate, clears
-`/var/lib/caddy/.local/share/caddy/certificates/local` and restarts Caddy —
-new leaves chain to the new intermediate; clients that only hold the root
-notice nothing.
+with the new trio. The installer detects the changed intermediate and performs
+the handover **after aiployd's first reload** (so the new Caddyfile is
+loaded): stop Caddy, clear
+`/var/lib/caddy/.local/share/caddy/certificates/local` — clearing alone or a
+restart before the reload is not enough, because Caddy keeps cached leaves
+across a reload and would serve `leaf → old intermediate → old root` while
+`ca.<domain>` already publishes the new root — then start Caddy again and
+verify the served chain (`openssl s_client … -CAfile
+/var/lib/aiploy/pki/root.crt -verify_return_error` must report
+`Verification: OK`). Clients that only hold the root notice nothing.
 
 **What a restore needs:** the state backup contains `pki/` (offline CA **and**
 client CA) and the rendered `Caddyfile` — restore both and set the modes

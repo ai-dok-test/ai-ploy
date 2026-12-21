@@ -34,8 +34,16 @@
 #   --trust-system         install the platform root into the system trust
 #                          store (opt-in). Without it a previously installed
 #                          /usr/local/share/ca-certificates/aiploy.crt is
-#                          REMOVED and the store refreshed; the client uses
-#                          ~/.config/aiploy/ca.crt (ca_file) either way.
+#                          REMOVED and the store rebuilt with
+#                          `update-ca-certificates --fresh` (NOT --refresh:
+#                          that option does not exist and failed silently,
+#                          test-04) — the outcome is verified afterwards:
+#                          after removal /etc/ssl/certs/aiploy.pem must be
+#                          gone and the bundle must no longer verify the
+#                          old root; with --trust-system the bundle must
+#                          verify it. A failed check aborts with a hand
+#                          remedy. ~/.config/aiploy/ca.crt stays either way
+#                          (the client uses ca_file).
 #   --provider-auth PATH   provider credentials (JSON) to import into the OpenCode
 #                          credential store; '-' reads the JSON from stdin (only
 #                          when this script runs from a file, not via curl|bash)
@@ -395,14 +403,31 @@ if curl -fsSL --max-time 15 "$CA_URL" -o "$CFG_DIR/ca.crt" 2>/dev/null; then
   # Trust store is opt-in since phase C (a long-lived platform root in the
   # system store would turn a host compromise into a MITM capability for all
   # HTTPS). The client uses ~/.config/aiploy/ca.crt via ca_file either way.
+  # The bundle is REBUILT with `update-ca-certificates --fresh` (--refresh is
+  # not an option of update-ca-certificates — it failed silently behind
+  # `|| true` on test-04 and left a dangling aiploy.pem plus the old root in
+  # the bundle) and the outcome is checked, not assumed.
   if [ "$TRUST_SYSTEM" = 1 ]; then
     $SUDO install -m 0644 "$CFG_DIR/ca.crt" /usr/local/share/ca-certificates/aiploy.crt
-    $SUDO update-ca-certificates >/dev/null 2>&1 || true
-    info "platform root installed into the system trust store (--trust-system)"
+    if ! $SUDO update-ca-certificates --fresh >/dev/null 2>&1; then
+      die "update-ca-certificates --fresh failed — fix by hand: sudo update-ca-certificates --fresh, then check: openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt $CFG_DIR/ca.crt (must be OK)"
+    fi
+    if ! openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt "$CFG_DIR/ca.crt" >/dev/null 2>&1; then
+      die "the platform root is NOT trusted by the system bundle after update-ca-certificates --fresh — fix by hand: sudo update-ca-certificates --fresh && openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt $CFG_DIR/ca.crt (must be OK)"
+    fi
+    info "platform root installed into the system trust store (--trust-system; verified in /etc/ssl/certs/ca-certificates.crt)"
   elif [ -f /usr/local/share/ca-certificates/aiploy.crt ]; then
     $SUDO rm -f /usr/local/share/ca-certificates/aiploy.crt
-    $SUDO update-ca-certificates --refresh >/dev/null 2>&1 || true
-    info "removed /usr/local/share/ca-certificates/aiploy.crt and refreshed the system trust store (opt in with --trust-system)"
+    if ! $SUDO update-ca-certificates --fresh >/dev/null 2>&1; then
+      die "update-ca-certificates --fresh failed — fix by hand: sudo update-ca-certificates --fresh (then check: /etc/ssl/certs/aiploy.pem must be gone and 'openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt $CFG_DIR/ca.crt' must FAIL)"
+    fi
+    if [ -e /etc/ssl/certs/aiploy.pem ]; then
+      die "/etc/ssl/certs/aiploy.pem still exists after update-ca-certificates --fresh (dangling symlink) — fix by hand: sudo rm -f /usr/local/share/ca-certificates/aiploy.crt && sudo update-ca-certificates --fresh"
+    fi
+    if openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt "$CFG_DIR/ca.crt" >/dev/null 2>&1; then
+      die "the system trust bundle still trusts the removed platform root — fix by hand: sudo update-ca-certificates --fresh (check with: openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt $CFG_DIR/ca.crt — this must FAIL)"
+    fi
+    info "removed /usr/local/share/ca-certificates/aiploy.crt and rebuilt the system trust store (--fresh; verified: aiploy.pem gone, bundle no longer trusts the root)"
   else
     info "system trust store untouched (opt in with --trust-system); $CFG_DIR/ca.crt stays as ca_file"
   fi
