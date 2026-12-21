@@ -24,7 +24,7 @@ type migration struct {
 
 // migrations is the ordered list of schema migrations contained in this
 // binary. Version 1 is the baseline schema (the tables of the first release),
-// the next schema change must be appended as version 2.
+// the next schema change must be appended as version 3.
 var migrations = []migration{
 	{
 		Version: 1,
@@ -36,6 +36,16 @@ var migrations = []migration{
 			`CREATE TABLE IF NOT EXISTS deployments(id TEXT PRIMARY KEY, project TEXT, env TEXT, ref TEXT, sha TEXT DEFAULT '', source TEXT, state TEXT, phase TEXT DEFAULT '', error_code TEXT DEFAULT '', error_message TEXT DEFAULT '', error_details TEXT DEFAULT '', build_log_path TEXT DEFAULT '', image_refs TEXT DEFAULT '', triggered_by TEXT DEFAULT '', started_at TEXT, finished_at TEXT DEFAULT '')`,
 			`CREATE TABLE IF NOT EXISTS secrets(environment_id TEXT, key TEXT, value_enc BLOB, PRIMARY KEY(environment_id, key))`,
 			`CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, token_id TEXT, action TEXT, resource TEXT, status INTEGER, ip TEXT)`,
+		},
+	},
+	{
+		// The blue-green slot that serves an environment. The empty string
+		// means that the environment runs in place (the stack of the base
+		// compose project).
+		Version: 2,
+		Name:    "environment-active-slot",
+		Stmts: []string{
+			`ALTER TABLE environments ADD COLUMN active_slot TEXT DEFAULT ''`,
 		},
 	},
 }
@@ -80,6 +90,9 @@ func (s *Store) migrate(list []migration) error {
 	if err != nil {
 		return fmt.Errorf("migration: %w", err)
 	}
+	// A database without schema_migrations and without any legacy table was
+	// just created by this binary: it has nothing worth a backup.
+	fresh := !tracked
 	if !tracked {
 		legacy, err := hasLegacyTables(ctx, conn)
 		if err != nil {
@@ -89,6 +102,7 @@ func (s *Store) migrate(list []migration) error {
 			// The tables of the database are the baseline schema, only the
 			// bookkeeping table is missing.
 			current = 1
+			fresh = false
 		}
 	}
 
@@ -117,7 +131,7 @@ func (s *Store) migrate(list []migration) error {
 		if m.Version <= current {
 			continue
 		}
-		if current >= 1 {
+		if current >= 1 && !fresh {
 			// The backup contains the schema version the database has right
 			// now, i.e. the version before this migration.
 			if err := s.backupBeforeMigration(current); err != nil {

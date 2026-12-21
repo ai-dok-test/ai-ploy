@@ -261,6 +261,9 @@ type pipelineFixture struct {
 // duration of the test).
 func setupPipeline(t *testing.T) *pipelineFixture {
 	t.Helper()
+	// The pipeline tests check the deployment in place: the blue-green
+	// deployment is switched off for them.
+	t.Setenv("AIPLOY_BLUE_GREEN", "false")
 	dir := t.TempDir()
 	cfg := config.Defaults()
 	cfg.Domain = "test.local"

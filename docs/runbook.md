@@ -97,6 +97,43 @@ Docker currently publishes and corrects database and Caddy routes when they diff
 Docker assigns a new host port on every container start, so after a host reboot or a
 single container restart the stored port is stale without this refresh.
 
+## Blue-Green Deployments
+
+A deployment of a stack whose web service is eligible runs blue-green: the new
+version starts in the slot that does not serve the traffic yet, it is checked,
+the route is switched and the old slot goes away. The URL stays reachable
+during the whole deployment.
+
+| Task | Command / Path |
+|---|---|
+| Which slot serves an environment | `GET /v1/projects/{p}/environments/{env}` → `slot` (`a`, `b` or absent) |
+| Switch duration | `journalctl -u aiployd \| grep "switched"` — the log line carries the duration of the switch and of the Caddy reload |
+| Containers of a slot | `docker ps -q --filter label=aiploy.project={p} --filter label=aiploy.env={env} --filter label=aiploy.slot={slot}` |
+| Compose project of a slot | `aiploy-{project}-{env}-{slot}` (the base stack is `aiploy-{project}-{env}`) |
+
+Settings:
+
+- `AIPLOY_BLUE_GREEN=false` turns the blue-green deployment off; the
+  deployment then replaces the containers in place, like before. Use it when
+  a stack does not work with two slots.
+- `AIPLOY_BG_DRAIN_SEC` (default 3) is the time the old slot serves the
+  requests that were proxied to it before the switch. `0` switches it off.
+
+A stack is eligible when the web service mounts no volume, uses only the
+default network, runs with one replica and no other service depends on it.
+The reason of the decision is in the log (`deployment in place (...)`).
+
+**Failure of a blue-green deployment.** The old slot keeps serving, the route
+is not touched and the new slot is removed. The environment stays `ready` with
+the error of the deployment (`last_error_code`). A failed switch
+(`proxy_switch_failed`) keeps both slots running and the route points to the
+old slot.
+
+**Other services.** Only the web service runs in a slot. The other services
+stay in the base stack and keep their containers, as long as their
+configuration does not change. A service with a `build:` section is recreated
+with every deployment — that is the known exception of the plan.
+
 ## Runtime Monitoring
 
 aiployd probes the running application of every `ready` environment

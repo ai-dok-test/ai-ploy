@@ -145,11 +145,11 @@ func (m *Manager) abortReason(depID string) (string, bool) {
 
 // checkAbort reports whether the deployment was canceled or superseded. In
 // that case the abort path runs and the pipeline must stop.
-func (m *Manager) checkAbort(dep *store.Deployment, origEnv store.Environment, stackTouched bool) bool {
+func (m *Manager) checkAbort(dep *store.Deployment, origEnv store.Environment, stackTouched bool, bg *bgContext) bool {
 	if _, ok := m.abortReason(dep.ID); !ok {
 		return false
 	}
-	m.abortDeployment(dep, origEnv, stackTouched)
+	m.abortDeployment(dep, origEnv, stackTouched, bg)
 	return true
 }
 
@@ -162,12 +162,21 @@ func (m *Manager) checkAbort(dep *store.Deployment, origEnv store.Environment, s
 //   - a canceled deployment that already changed the stack queues a rollback
 //     to the last good state (a superseded deployment does not: the newer job
 //     replaces the stack).
-func (m *Manager) abortDeployment(dep *store.Deployment, origEnv store.Environment, stackTouched bool) {
+//
+// The blue-green mode is different: the old slot is untouched and still
+// serves the traffic. The new slot goes away, a route that was already
+// switched goes back to the old slot and no rollback is queued — the old
+// slot is the last good state.
+func (m *Manager) abortDeployment(dep *store.Deployment, origEnv store.Environment, stackTouched bool, bg *bgContext) {
 	reason, ok := m.abortReason(dep.ID)
 	if !ok {
 		return
 	}
 	_, _ = m.st.SetFinishedAtIfEmpty(dep.ID, nowStamp(), stateCanceled, stateSuperseded)
+	if bg != nil && bg.enabled {
+		m.abortBlueGreen(dep, origEnv, bg)
+		return
+	}
 	if origEnv.ID != "" {
 		restored := origEnv
 		if reason == stateCanceled && stackTouched && restored.State == envStateReady {
@@ -184,6 +193,28 @@ func (m *Manager) abortDeployment(dep *store.Deployment, origEnv store.Environme
 	if reason == stateCanceled && stackTouched {
 		m.queueRollbackAfterCancel(dep)
 	}
+}
+
+// abortBlueGreen is the abort path of a blue-green deployment: the old slot
+// and the route stay untouched, the new slot goes away.
+func (m *Manager) abortBlueGreen(dep *store.Deployment, origEnv store.Environment, bg *bgContext) {
+	// A route that was already switched goes back to the old slot.
+	if bg.switched {
+		m.revertRoute(dep.Project, dep.Env, origEnv.Port, origEnv.ActiveSlot)
+	}
+	// The new slot goes away.
+	if bg.started {
+		m.removeSlotContainers(dep.Project, dep.Env, bg.slot)
+		if bg.ownNetwork {
+			m.removeSlotNetwork(dep.Project, dep.Env, bg.slot)
+		}
+	}
+	if origEnv.ID == "" {
+		return
+	}
+	// The environment goes back to the state before the deployment. It stays
+	// ready: the old slot serves the traffic.
+	_, _ = m.st.RestoreEnvironmentIfDeploying(origEnv)
 }
 
 // queueRollbackAfterCancel starts a rollback to the last good state after a

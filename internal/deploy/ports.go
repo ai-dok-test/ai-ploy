@@ -90,7 +90,7 @@ func (m *Manager) refreshEnvPort(project, kind string) (int, error) {
 	if e.WebService == "" || !portRefreshEligible(e.State) {
 		return 0, nil
 	}
-	port, ok := m.publishedPort(project, kind, e.WebService)
+	port, ok := m.publishedPort(project, kind, e.WebService, e.ActiveSlot)
 	if !ok {
 		// Stack not running or service gone: keep the stored port.
 		return 0, nil
@@ -98,8 +98,9 @@ func (m *Manager) refreshEnvPort(project, kind string) (int, error) {
 	if port == e.Port {
 		return 0, nil
 	}
-	e.Port = port
-	if err := m.st.UpdateEnvironment(e); err != nil {
+	// Only the port column is written: the last error of the environment
+	// belongs to the deployment pipeline and to the monitor.
+	if _, err := m.st.SetEnvironmentPort(e.ID, port); err != nil {
 		return 0, err
 	}
 	return 1, nil
@@ -126,8 +127,8 @@ var containerIDRE = regexp.MustCompile(`^[a-f0-9]{12,}$`)
 //
 // The second return value is false when the port cannot be determined (stack
 // not running, service gone, unparsable output, ambiguous mappings).
-func (m *Manager) publishedPort(project, kind, service string) (int, bool) {
-	id, ok := m.containerID(project, kind, service)
+func (m *Manager) publishedPort(project, kind, service, slot string) (int, bool) {
+	id, ok := m.containerID(project, kind, service, slot)
 	if !ok {
 		return 0, false
 	}
@@ -158,20 +159,46 @@ func (m *Manager) publishedPort(project, kind, service string) (int, bool) {
 
 // containerID returns the id of the running container of a service. The
 // containers carry the compose labels of the project and the service.
-func (m *Manager) containerID(project, kind, service string) (string, bool) {
-	args := []string{"ps", "-q",
-		"--filter", "label=com.docker.compose.project=aiploy-" + project + "-" + kind,
-		"--filter", "label=com.docker.compose.service=" + service}
+//
+// An environment that runs in a blue-green slot is found by the labels of
+// the platform (project, environment and slot): the compose project of the
+// slot is not the project of the environment. A slot serves with one
+// container: more than one match is ambiguous (during the drain window two
+// web containers exist) and the container is not found.
+//
+// A stack that runs in place keeps the old behaviour: the first container of
+// the service is used (the policy allows up to three replicas).
+func (m *Manager) containerID(project, kind, service, slot string) (string, bool) {
+	args := []string{"ps", "-q"}
+	if slot != "" {
+		args = append(args,
+			"--filter", "label=aiploy.project="+project,
+			"--filter", "label=aiploy.env="+kind,
+			"--filter", "label=aiploy.slot="+slot,
+			"--filter", "label=com.docker.compose.service="+service)
+	} else {
+		args = append(args,
+			"--filter", "label=com.docker.compose.project="+baseProjectName(project, kind),
+			"--filter", "label=com.docker.compose.service="+service)
+	}
 	out, err := runCmd(nil, "", "docker", args...)
 	if err != nil {
 		return "", false
 	}
+	var ids []string
 	for _, line := range strings.Split(out, "\n") {
 		if id := strings.TrimSpace(line); containerIDRE.MatchString(id) {
-			return id, true
+			ids = append(ids, id)
 		}
 	}
-	return "", false
+	if len(ids) == 0 {
+		return "", false
+	}
+	if slot != "" && len(ids) != 1 {
+		// More than one container of the slot: the container is ambiguous.
+		return "", false
+	}
+	return ids[0], true
 }
 
 // containerPorts returns the published ports of a container.

@@ -23,6 +23,10 @@ Effort in AI working days (human+AI), rough magnitude: S ≤ 0.5 · M 1–2 · L
 **Status 2026-12-20: A4, A5, A6 and A7 are implemented** (evidence under the items).
 A1–A3 are deferred.
 
+**Status 2026-12-21: B5, B2 and B3 are implemented** (evidence under the items).
+The evidence is hermetic (Go tests without Docker); a live run against a host with the
+new binary is still outstanding for all three. B1 and B4 follow.
+
 ---
 
 ## Phase A — Production Preparation (P0)
@@ -137,12 +141,27 @@ A1–A3 are deferred.
 - **Note:** Stateful services (DB in the same stack) need volume sharing or
   count as an exception (only web service blue/green, rest is restarted).
 
-### B2. Deployment Cancel + Queue Semantics (M)
+### B2. Deployment Cancel + Queue Semantics (M) — DONE
 
 - **Goal:** Implement `POST /v1/deployments/{id}/cancel`; waiting deployments are
   replaced by newer ones (superseded), running ones aborted at phase boundaries.
 - **Acceptance:** Cancel during build/health ⇒ state `canceled`, stack remains at last
   good state; second deploy call during running deployment ⇒ first is superseded.
+- **Implemented (2026-12-21):** `POST /v1/deployments/{id}/cancel` (404 unknown/foreign
+  scope, 409 not cancelable, 202 otherwise, audit `deployment.cancel`), MCP tool
+  `aiploy_deployment_cancel`, CLI `aiploy deployment cancel <id>`. Build and start are
+  two separate compose steps, so a cancel during the build stops before the stack is
+  touched; after the start a cancel queues a rollback to the last good state. A newer
+  job marks queued and running deployments `superseded` and stops their commands
+  (`SupersedeOlder`, used by agent deploy, rollback, reconciler and backup restore).
+  All terminal writes are conditional, so a cancel that arrives at the last moment
+  wins; the environment is restored column-scoped and only while it is still the
+  deployment's own (`RestoreEnvironmentIfDeploying`), so a newer desired state or a
+  destroy in the meantime wins. The pipeline reaches external commands only through
+  one injectable runner (`internal/deploy/exec.go`), which made the abort paths
+  testable without Docker: 17 tests in `internal/deploy/pipeline_test.go` and
+  `internal/deploy/cancel_test.go`, plus `TestCancelDeployment` in the API tests;
+  `go vet ./...` and `go test ./...` exit 0. Not yet run live against a host.
 
 ### B3. Runtime Monitoring + Auto-Rollback on Degradation (M)
 
@@ -154,6 +173,17 @@ A1–A3 are deferred.
   optional webhook/notification to a configured endpoint.
 - **Acceptance:** App is "broken" after deploy ⇒ after threshold rollback + audit entry;
   healthy app remains untouched.
+- **Implemented (2026-12-21):** `internal/deploy/monitor.go` probes every `ready`
+  environment (interval `monitor_interval_sec`/30 s, threshold
+  `monitor_fail_threshold`/3, both also as `AIPLOY_MONITOR_*`), refreshes the published
+  port first, skips environments with a queued or running deployment and environments
+  whose lock is held. On the threshold: audit `monitor.degraded`, `last_error_code`
+  `runtime_unhealthy` (column-scoped write), optional webhook
+  (`monitor_webhook_url`). Auto-rollback (`monitor_auto_rollback`, default on) only for
+  preview and beta and only when the last good deployment differs from the current one;
+  all rollbacks share one code path (`startRollbackToLastGood`). 12 tests in
+  `internal/deploy/monitor_test.go`, 9 in `internal/config/config_test.go`;
+  `go test ./...` exit 0. Not yet run live against a host.
 
 ### B4. Per-Branch Dev Environments with TTL (M)
 
@@ -165,11 +195,18 @@ A1–A3 are deferred.
 - **Acceptance:** Two branches deployed simultaneously and reachable via separate URLs;
   TTL cleanup destroys only expired branch environments.
 
-### B5. MCP Tools for Backups + Health (S)
+### B5. MCP Tools for Backups + Health (S) — DONE
 
 - **Goal:** `aiploy_backup_list` (all roles), `aiploy_backup_create` and
   `aiploy_backup_restore` (operator only) as well as `aiploy_health` as MCP tools,
   so agents can map the full cycle without CLI/API detour.
+- **Implemented (2026-12-21):** `aiploy_health`, `aiploy_backup_list`,
+  `aiploy_backup_create` and `aiploy_backup_restore` in `cmd/aiploy/mcp.go`, mapped
+  1:1 onto the existing endpoints; role and beta checks stay in the API and surface as
+  tool errors. 4 tests in `cmd/aiploy/mcp_test.go` (schemas, every listed tool is
+  dispatchable, method/path/body, unknown tool); `go vet ./cmd/aiploy` and
+  `go test ./cmd/aiploy` exit 0. Skill, orchestrator snippet and the MCP table of
+  spec 02 list the tools. Not yet exercised by a real agent session.
 
 ### B6. Optional: Webhook Acceleration (S)
 
@@ -239,6 +276,7 @@ A1–A3 are deferred.
 ## Recommended Order
 
 **Done (2026-12-20):** A4, A5, A6, A7 (released as v0.1.1). **Deferred:** A1, A2, A3.
+**Done (2026-12-21):** B5, B2, B3 (hermetic evidence; live run outstanding).
 
 1. **A5 (CI)** + **A6 (migrations)** — foundation, small and immediately doable.
 2. **A1 (Production)** on a separate machine — largest remaining feature block.

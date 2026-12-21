@@ -43,7 +43,48 @@ Rules: `service` must exist in the resolved compose file, `port` is between 1 an
 8. **Health check.** HTTP probes against `http://127.0.0.1:<port><health.path>` with `Host: <environment-host>`. Status below 400 counts as healthy. Start after `start_period`, then `retries` attempts at `interval`, at most 5 minutes total.
 9. **Finish.** On success: environment `ready`, reload Caddy configuration, return URL. On failure: `health_check_failed` with number of attempts, last status, truncated response body and the last 50 runtime log lines.
 
-Abort points: the pipeline checks before every phase (fetch, resolve, build, start), before every health check attempt and before the success whether the deployment was canceled (`POST /deployments/{id}/cancel`) or superseded by a newer job. The state written by the canceller is kept, `finished_at` is set, the environment goes back to the state before the deployment (only the columns of the pipeline: `state`, deployment ids, `port`, `web_service`, last error — a desired state written by a newer job in the meantime and a destroyed environment win) and no attempt is counted. The build and the health check stop immediately; the start is never interrupted — a cancel is honored right after the command returns, so that no half-started stack is left behind. A canceled deployment that had already started the stack queues a rollback to the last good state; a superseded deployment does not, the newer job replaces the stack. A deployment that was canceled while the health check was running keeps the environment of the last good stack: the port of the unverified stack is not stored and the proxy is not reloaded onto it.
+Abort points: the pipeline checks before every phase (fetch, resolve, build, start), before every health check attempt and before the success whether the deployment was canceled (`POST /deployments/{id}/cancel`) or superseded by a newer job. The state written by the canceller is kept, `finished_at` is set, the environment goes back to the state before the deployment (only the columns of the pipeline: `state`, deployment ids, `port`, `web_service`, `active_slot`, last error — a desired state written by a newer job in the meantime and a destroyed environment win) and no attempt is counted. The build and the health check stop immediately; the start is never interrupted — a cancel is honored right after the command returns, so that no half-started stack is left behind. A canceled deployment that had already started the stack queues a rollback to the last good state; a superseded deployment does not, the newer job replaces the stack. A deployment that was canceled while the health check was running keeps the environment of the last good stack: the port of the unverified stack is not stored and the proxy is not reloaded onto it.
+
+## Blue-Green Deployment
+
+The web service of an environment runs in one of two slots. A new version
+starts in the slot that does not serve the traffic yet, is checked there, the
+route is switched and the old slot is removed afterwards. The URL stays
+reachable during the whole deployment; the duration of the switch is in the
+log of the deployment.
+
+A deployment runs blue-green only when all of the following hold (the
+decision is made on the resolved compose configuration, the reason is in the
+log):
+
+- the web service mounts no volume (neither a named volume nor a bind mount);
+- the web service uses only the `default` network;
+- the web service runs with one replica;
+- no other service depends on the web service;
+- the default network of the stack carries the implicit name of the base
+  project (`aiploy-<project>-<env>_default`) or has no name of its own;
+- no service name starts with a dash;
+- the kill switch `AIPLOY_BLUE_GREEN` is not set to `false`.
+
+Otherwise the deployment replaces the containers in place, like before
+(`active_slot` stays empty).
+
+The flow of a blue-green deployment:
+
+1. **Build.** `docker compose -p aiploy-<project>-<env> … build --progress=plain` — the images of all services, the override pins the tags.
+2. **Other services.** `docker compose -p aiploy-<project>-<env> … up -d --no-build <other services>` — without `--remove-orphans` (it would take the container that serves the traffic away) and without `--pull never` (an image only service must still be pulled when it is missing). The dependencies are kept: a service that waits for a healthy database (`depends_on: {db: {condition: service_healthy}}`) must not start too early. Their configuration does not change between the deployments, so Compose leaves their containers alone: an image based database keeps running. A service with a `build:` section is recreated with every deployment — the accepted exception of the plan.
+3. **New version.** `docker compose -p aiploy-<project>-<env>-<slot> … up -d --no-build --no-deps <web>` — the slot joins the default network of the base stack as an external network (or uses its own network when the web service is the only service of the stack).
+4. **Health check.** As usual, against the published port of the slot.
+5. **Switch.** The port and the slot of the environment are written, Caddy is reloaded, the route is verified (`GET https://<environment host><health.path>` with a client that trusts the platform CA) and the duration of the switch and of the reload are logged.
+6. **Drain and teardown.** The old slot serves the requests that were proxied to it for `AIPLOY_BG_DRAIN_SEC` (default 3 s), then its containers are removed. The web container of the base stack of an environment that ran in place before is removed as well.
+
+A failure before the switch leaves the old slot and the route untouched: the
+new slot is removed, the environment stays `ready` with the error of the
+deployment and no rollback is started — the old slot is the last good state.
+A failed switch (`proxy_switch_failed`) keeps both slots running and the route
+points to the old slot. A cancel or a supersede after the start removes the
+new slot, switches the route back if that happened already and restores the
+environment; it queues no rollback.
 
 ## Runtime Monitoring
 
@@ -139,6 +180,46 @@ Rules:
 - **Logging.** `json-file` with 10 MB × 3 files per container.
 - **DNS.** The platform's resolver (host IP if dnsmasq is installed, otherwise the external DNS server), so apps can resolve local domains.
 - **Ports.** Only the web service, only on `127.0.0.1`, random host port.
+- **Per-deploy values.** Only the web service carries the deployment label and `AIPLOY_COMMIT`. The other services keep the same configuration over the deployments, so Compose leaves their containers alone.
+
+### The override of a blue-green slot
+
+A blue-green deployment writes a second override for the slot
+(`override.<slot>.generated.yaml`). It contains the web service only — the
+other services stay in the base stack — and it joins the default network of
+the base stack:
+
+```yaml
+name: aiploy-shop-preview-a
+services:
+  web:
+    image: aiploy-shop-preview-web:9c1e2ab
+    ports: !override ["127.0.0.1::8080"]
+    labels:
+      aiploy.project: shop
+      aiploy.env: preview
+      aiploy.slot: a
+      aiploy.deployment: dep_7f3
+    restart: unless-stopped
+    security_opt: !override ["no-new-privileges:true"]
+    cap_drop: ["NET_RAW"]
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 256
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+    dns: ["10.0.0.10"]
+    environment:
+      AIPLOY_PROJECT: shop
+      AIPLOY_ENV: preview
+      AIPLOY_URL: https://shop.prev.example.com
+      AIPLOY_COMMIT: 9c1e2ab
+networks: !override {default: {name: aiploy-shop-preview_default, external: true}}
+volumes: !override {}
+```
+
+When the web service is the only service of the stack, the base stack is
+never started and the slot has its own network
+(`networks: !override {default: {name: aiploy-shop-preview-a_default}}`).
 
 ## Secrets
 
@@ -163,6 +244,7 @@ Platform secrets are available in v1 only at runtime, not in the build. Secrets 
 ## Network
 
 - Each environment has its own compose network `aiploy-<project>-<env>_default`. There is no shared network between environments.
+- The blue-green slot of an environment joins that network as an external network (the slot is a second compose project of the same environment). When the web service is the only service of the stack, the slot has its own network `aiploy-<project>-<env>-<slot>_default`.
 - The web service is published on `127.0.0.1`; Caddy forwards to it. Other services are not reachable from outside.
 - **Host firewall** (set by the installer, in `DOCKER-USER` and `INPUT`):
   - Containers may not reach the host (drop `INPUT` from Docker subnets), except DNS on port 53 to the platform's resolver.
@@ -178,6 +260,9 @@ Every successful deployment stores its image references. A rollback creates a ne
 - Override with the stored references and `pull_policy: never`.
 - `docker compose up -d --no-build --remove-orphans --force-recreate` without a build.
 - Health check as usual.
+
+A rollback of a blue-green environment starts the old version in the other
+slot and switches the route like every other blue-green deployment.
 
 The last 5 successful image states per service and environment are kept. In `preview` and `beta`, a failed deployment automatically triggers a rollback; in `dev`, the agent decides.
 
@@ -197,7 +282,7 @@ The last 5 successful image states per service and environment are kept. In `pre
 
 ## Known Limitations in v1
 
-- No blue-green: a deployment replaces the containers in place, with a brief interruption.
 - No build secrets from the platform.
 - No automatic restart on runtime health check crash; `restart: unless-stopped` and the reconciler cover the most common cases.
 - Private container registries with credentials are not supported.
+- The blue-green deployment covers the web service only: a service with a `build:` section is recreated with every deployment, and a service that depends on the web service makes the deployment run in place.

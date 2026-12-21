@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,10 +35,18 @@ type Manager struct {
 	reloadHook func()
 	attempts   map[string]int
 	cancels    *cancelRegistry
+	// monCounters holds the failure counters of the runtime monitor.
+	monCounters *monitorState
 }
 
 func NewManager(cfg config.Config, st *store.Store) *Manager {
-	return &Manager{cfg: cfg, st: st, locks: map[string]*sync.Mutex{}, cancels: newCancelRegistry()}
+	return &Manager{
+		cfg:         cfg,
+		st:          st,
+		locks:       map[string]*sync.Mutex{},
+		cancels:     newCancelRegistry(),
+		monCounters: newMonitorState(),
+	}
 }
 
 func (m *Manager) envLock(key string) *sync.Mutex {
@@ -301,9 +310,17 @@ type resolvedService struct {
 	Build any    `json:"build"`
 }
 
+// composeArgs builds the compose arguments of the base stack of an
+// environment.
 func (m *Manager) composeArgs(project *store.Project, env *store.Environment, repoDir, overridePath, envFile string, withOverride bool) []string {
-	args := []string{"compose", "-p", "aiploy-" + project.Name + "-" + env.Kind,
-		"--project-directory", repoDir, "-f", filepath.Join(repoDir, project.ComposePath)}
+	return composeArgsNamed(baseProjectName(project.Name, env.Kind), project.ComposePath, repoDir, overridePath, envFile, withOverride)
+}
+
+// composeArgsNamed builds the compose arguments of a project with a given
+// name (the base stack or a blue-green slot).
+func composeArgsNamed(projectName, composePath, repoDir, overridePath, envFile string, withOverride bool) []string {
+	args := []string{"compose", "-p", projectName,
+		"--project-directory", repoDir, "-f", filepath.Join(repoDir, composePath)}
 	if envFile != "" {
 		args = append(args, "--env-file", envFile)
 	}
@@ -313,8 +330,13 @@ func (m *Manager) composeArgs(project *store.Project, env *store.Environment, re
 	return args
 }
 
+// slotComposeArgs builds the compose arguments of a blue-green slot.
+func (m *Manager) slotComposeArgs(project *store.Project, env *store.Environment, slot, repoDir, overridePath, envFile string, withOverride bool) []string {
+	return composeArgsNamed(slotProjectName(project.Name, env.Kind, slot), project.ComposePath, repoDir, overridePath, envFile, withOverride)
+}
+
 func (m *Manager) writeEnvFile(project *store.Project, env *store.Environment) (string, error) {
-	dir := filepath.Join(m.cfg.WorkDir(), project.Name, env.Kind)
+	dir := envWorkDir(m.cfg, project.Name, env.Kind)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return "", err
 	}
@@ -333,57 +355,101 @@ func (m *Manager) writeEnvFile(project *store.Project, env *store.Environment) (
 	return path, nil
 }
 
-func (m *Manager) renderOverride(project *store.Project, env *store.Environment, mf Manifest, resolved map[string]map[string]any, sha string, imageRefs map[string]string, dnsAddr string) string {
-	projName := "aiploy-" + project.Name + "-" + env.Kind
-	short := sha
-	if len(short) > 12 {
-		short = short[:12]
+// shortSHA shortens a commit hash for the image tags and the labels.
+func shortSHA(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
 	}
+	return sha
+}
+
+// sortedServiceNames returns the names of the services in a stable order.
+func sortedServiceNames(services map[string]map[string]any) []string {
+	names := make([]string, 0, len(services))
+	for name := range services {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// serviceImage returns the image reference of a service. A service with a
+// build section gets the image of the deployment, the other services keep
+// the reference of the deployment (the image of the rollback).
+func serviceImage(baseProject, svcName string, svc map[string]any, short string, imageRefs map[string]string) string {
+	img, _ := svc["image"].(string)
+	if _, hasBuild := svc["build"]; hasBuild && svc["build"] != nil {
+		img = baseProject + "-" + svcName + ":" + short
+	}
+	if imageRefs != nil {
+		if v, ok := imageRefs[svcName]; ok && v != "" {
+			img = v
+		}
+	}
+	return img
+}
+
+// writeServiceCommon writes the fields that every service of an override
+// file shares: the restart policy, the security resets, the limits, the
+// logging and the DNS server.
+func writeServiceCommon(b *strings.Builder, svc map[string]any, dnsAddr string) {
+	b.WriteString("    restart: unless-stopped\n")
+	b.WriteString("    security_opt: !override [\"no-new-privileges:true\"]\n")
+	b.WriteString("    cap_drop: [\"NET_RAW\"]\n")
+	b.WriteString("    cap_add: !reset []\n")
+	b.WriteString("    privileged: !reset null\n")
+	b.WriteString("    network_mode: !reset null\n")
+	b.WriteString("    devices: !reset []\n")
+	b.WriteString("    sysctls: !reset null\n")
+	b.WriteString("    extra_hosts: !reset []\n")
+	mem, cpus := clampLimits(svc)
+	b.WriteString("    mem_limit: " + mem + "\n")
+	b.WriteString("    cpus: " + cpus + "\n")
+	b.WriteString("    pids_limit: 256\n")
+	b.WriteString("    logging: { driver: json-file, options: { max-size: \"10m\", max-file: \"3\" } }\n")
+	if dnsAddr != "" {
+		b.WriteString("    dns: [\"" + dnsAddr + "\"]\n")
+	}
+}
+
+// renderBaseOverride renders the override file of the base stack.
+//
+// The web service keeps the per-deploy values (the label of the deployment
+// and the commit): the in-place path starts it from the base stack. The
+// other services do not get them: their configuration stays the same over
+// the deployments, so Compose leaves their containers alone (an image based
+// database keeps running). A service with a build section keeps its
+// SHA-tagged image and is therefore recreated with every deployment: that
+// is the accepted exception of the plan.
+func (m *Manager) renderBaseOverride(project *store.Project, env *store.Environment, mf Manifest, resolved map[string]map[string]any, sha string, imageRefs map[string]string, dnsAddr string) string {
+	projName := baseProjectName(project.Name, env.Kind)
+	short := shortSHA(sha)
 	var b strings.Builder
 	b.WriteString("name: " + projName + "\nservices:\n")
-	for svcName, svc := range resolved {
+	for _, svcName := range sortedServiceNames(resolved) {
+		svc := resolved[svcName]
+		isWeb := svcName == mf.Service
 		b.WriteString("  " + svcName + ":\n")
-		img, _ := svc["image"].(string)
-		if _, hasBuild := svc["build"]; hasBuild && svc["build"] != nil {
-			img = projName + "-" + svcName + ":" + short
-		}
-		if imageRefs != nil {
-			if v, ok := imageRefs[svcName]; ok && v != "" {
-				img = v
-			}
-		}
-		if img != "" {
+		if img := serviceImage(projName, svcName, svc, short, imageRefs); img != "" {
 			b.WriteString("    image: " + img + "\n")
 		}
-		if svcName == mf.Service {
+		if isWeb {
 			b.WriteString(fmt.Sprintf("    ports: !override [\"127.0.0.1::%d\"]\n", mf.Port))
 		}
 		b.WriteString("    labels:\n")
 		b.WriteString("      aiploy.project: " + project.Name + "\n")
 		b.WriteString("      aiploy.env: " + env.Kind + "\n")
-		b.WriteString("      aiploy.deployment: " + short + "\n")
-		b.WriteString("    restart: unless-stopped\n")
-		b.WriteString("    security_opt: !override [\"no-new-privileges:true\"]\n")
-		b.WriteString("    cap_drop: [\"NET_RAW\"]\n")
-		b.WriteString("    cap_add: !reset []\n")
-		b.WriteString("    privileged: !reset null\n")
-		b.WriteString("    network_mode: !reset null\n")
-		b.WriteString("    devices: !reset []\n")
-		b.WriteString("    sysctls: !reset null\n")
-		b.WriteString("    extra_hosts: !reset []\n")
-		mem, cpus := clampLimits(svc)
-		b.WriteString("    mem_limit: " + mem + "\n")
-		b.WriteString("    cpus: " + cpus + "\n")
-		b.WriteString("    pids_limit: 256\n")
-		b.WriteString("    logging: { driver: json-file, options: { max-size: \"10m\", max-file: \"3\" } }\n")
-		if dnsAddr != "" {
-			b.WriteString("    dns: [\"" + dnsAddr + "\"]\n")
+		if isWeb {
+			b.WriteString("      aiploy.deployment: " + short + "\n")
 		}
+		writeServiceCommon(&b, svc, dnsAddr)
 		b.WriteString("    environment:\n")
 		b.WriteString("      AIPLOY_PROJECT: " + project.Name + "\n")
 		b.WriteString("      AIPLOY_ENV: " + env.Kind + "\n")
 		b.WriteString("      AIPLOY_URL: " + config.EnvURL(project.Name, env.Kind, m.cfg.Domain) + "\n")
-		b.WriteString("      AIPLOY_COMMIT: " + sha + "\n")
+		if isWeb {
+			b.WriteString("      AIPLOY_COMMIT: " + sha + "\n")
+		}
 	}
 	return b.String()
 }
@@ -452,7 +518,7 @@ func (m *Manager) RunDeployment(depID string) {
 		return
 	}
 	if n == 0 {
-		m.abortDeployment(&dep, store.Environment{}, false)
+		m.abortDeployment(&dep, store.Environment{}, false, nil)
 		return
 	}
 	proj, ok := m.st.ProjectByName(dep.Project)
@@ -476,7 +542,53 @@ func (m *Manager) RunDeployment(depID string) {
 	// needs a rollback to the last good state.
 	stackTouched := false
 
+	// The state of the blue-green attempt. It is filled as soon as the
+	// resolved configuration is known; until then the deployment runs in
+	// place.
+	bg := &bgContext{}
+
 	failEnv := func(code, msg string) {
+		if bg.enabled {
+			// A failure after the switch: the route goes back to the old
+			// slot. The new slot keeps running (it is healthy), it is
+			// removed by the next deployment.
+			if bg.switched {
+				m.revertRoute(dep.Project, dep.Env, origEnv.Port, origEnv.ActiveSlot)
+				bg.keepSlot = true
+			}
+			// The old slot keeps serving: the environment stays ready and
+			// the error is recorded. The new slot goes away, unless it is
+			// the slot of a failed switch (both slots keep running then).
+			if bg.started && !bg.keepSlot {
+				m.removeSlotContainers(dep.Project, dep.Env, bg.slot)
+				if bg.ownNetwork {
+					m.removeSlotNetwork(dep.Project, dep.Env, bg.slot)
+				}
+			}
+			if origEnv.State == envStateReady && origEnv.Port > 0 {
+				cur, ok := m.st.EnvironmentByKind(dep.Project, dep.Env)
+				if ok {
+					cur.State = envStateReady
+					cur.Port = origEnv.Port
+					cur.ActiveSlot = origEnv.ActiveSlot
+					cur.LastErrorCode = code
+					cur.LastErrorMessage = msg
+					_ = m.st.UpdateEnvironment(cur)
+				}
+			} else {
+				env.State = "failed"
+				env.LastErrorCode = code
+				env.LastErrorMessage = msg
+				_ = m.st.UpdateEnvironment(env)
+			}
+			if dep.Env == "preview" || dep.Env == "beta" {
+				if dep.SHA != "" {
+					m.bumpAttempt(env.ID, dep.SHA)
+				}
+			}
+			// No automatic rollback: the old slot is the last good state.
+			return
+		}
 		env.State = "failed"
 		env.LastErrorCode = code
 		env.LastErrorMessage = msg
@@ -503,7 +615,7 @@ func (m *Manager) RunDeployment(depID string) {
 	// defaults to the message of the deployment.
 	fail := func(code, msg, details string, envMsg ...string) bool {
 		if !failDeployment(m.st, &dep, code, msg, details) {
-			m.abortDeployment(&dep, origEnv, stackTouched)
+			m.abortDeployment(&dep, origEnv, stackTouched, bg)
 			return false
 		}
 		em := msg
@@ -515,7 +627,7 @@ func (m *Manager) RunDeployment(depID string) {
 	}
 
 	// 1. Fetch + Checkout
-	if m.checkAbort(&dep, origEnv, stackTouched) {
+	if m.checkAbort(&dep, origEnv, stackTouched, bg) {
 		return
 	}
 	if err := m.ensureCheckoutCtx(ctx, dep.Project, dep.Env, proj.RepoURL); err != nil {
@@ -567,12 +679,12 @@ func (m *Manager) RunDeployment(depID string) {
 	defer os.Remove(envFile)
 
 	// 2. Resolve agent config + policy (before the override)
-	if m.checkAbort(&dep, origEnv, stackTouched) {
+	if m.checkAbort(&dep, origEnv, stackTouched, bg) {
 		return
 	}
 	dep.Phase = "validating"
 	_, _ = m.st.UpdateDeploymentIf(dep, stateRunning)
-	resolvedPath := filepath.Join(m.cfg.WorkDir(), dep.Project, dep.Env, "resolved-agent.json")
+	resolvedPath := filepath.Join(envWorkDir(m.cfg, dep.Project, dep.Env), "resolved-agent.json")
 	agentArgs := m.composeArgs(&proj, &env, repoDir, "", envFile, false)
 	confOut, err := runCmdC(ctx, nil, "", "docker", append(append([]string{}, agentArgs...), "config", "--format", "json")...)
 	if err != nil {
@@ -595,9 +707,7 @@ func (m *Manager) RunDeployment(depID string) {
 		fail("policy_violation", "Compose file violates the policy", string(details))
 		return
 	}
-	var resolved struct {
-		Services map[string]map[string]any `json:"services"`
-	}
+	var resolved bgConfig
 	if err := json.Unmarshal([]byte(confOut), &resolved); err != nil {
 		fail("internal", "Parsing the resolved config failed", err.Error(), "Internal error")
 		return
@@ -607,15 +717,26 @@ func (m *Manager) RunDeployment(depID string) {
 		return
 	}
 
+	// The blue-green decision. It is taken from the resolved configuration,
+	// before the overrides are written: the overrides depend on it.
+	bg.enabled, bg.reason = blueGreenEligible(resolved, mf.Service, baseProjectName(proj.Name, env.Kind))
+	if bg.enabled && !blueGreenEnabled() {
+		bg.enabled, bg.reason = false, "blue-green is disabled (AIPLOY_BLUE_GREEN)"
+	}
+	if bg.enabled {
+		bg.slot = slotOther(env.ActiveSlot)
+		bg.oldSlot = env.ActiveSlot
+		bg.ownNetwork = len(nonWebServices(resolved.Services, mf.Service)) == 0
+		log.Printf("deployment %s: blue-green deployment, the new version starts in slot %s", dep.ID, bg.slot)
+	} else {
+		log.Printf("deployment %s: deployment in place (%s)", dep.ID, bg.reason)
+	}
+
 	// Image references for builds and rollback
 	imageRefs := map[string]string{}
 	for svcName, svc := range resolved.Services {
 		if _, hasBuild := svc["build"]; hasBuild && svc["build"] != nil {
-			short := sha
-			if len(short) > 12 {
-				short = short[:12]
-			}
-			imageRefs[svcName] = "aiploy-" + proj.Name + "-" + env.Kind + "-" + svcName + ":" + short
+			imageRefs[svcName] = baseProjectName(proj.Name, env.Kind) + "-" + svcName + ":" + shortSHA(sha)
 		} else if img, _ := svc["image"].(string); img != "" {
 			imageRefs[svcName] = img
 		}
@@ -630,16 +751,28 @@ func (m *Manager) RunDeployment(depID string) {
 	}
 
 	// 3. Override erzeugen
-	overridePath := filepath.Join(m.cfg.WorkDir(), dep.Project, dep.Env, "override.generated.yaml")
-	override := m.renderOverride(&proj, &env, mf, resolved.Services, sha, imageRefs, m.cfg.DNSAddr)
+	overridePath := baseOverridePath(m.cfg, dep.Project, dep.Env)
+	override := m.renderBaseOverride(&proj, &env, mf, resolved.Services, sha, imageRefs, m.cfg.DNSAddr)
 	if err := os.WriteFile(overridePath, []byte(override), 0o640); err != nil {
 		fail("internal", "Writing the override failed", err.Error(), "Internal error")
 		return
 	}
 	fullArgs := m.composeArgs(&proj, &env, repoDir, overridePath, envFile, true)
 
+	// The override of the slot: the web service of the new version.
+	var slotArgs []string
+	if bg.enabled {
+		slotPath := slotOverridePath(m.cfg, dep.Project, dep.Env, bg.slot)
+		slotOverride := m.renderSlotOverride(&proj, &env, mf, resolved.Services[mf.Service], sha, bg.slot, imageRefs, m.cfg.DNSAddr, !bg.ownNetwork)
+		if err := os.WriteFile(slotPath, []byte(slotOverride), 0o640); err != nil {
+			fail("internal", "Writing the override failed", err.Error(), "Internal error")
+			return
+		}
+		slotArgs = m.slotComposeArgs(&proj, &env, bg.slot, repoDir, slotPath, envFile, true)
+	}
+
 	// 4. Build (phase "building")
-	if m.checkAbort(&dep, origEnv, stackTouched) {
+	if m.checkAbort(&dep, origEnv, stackTouched, bg) {
 		return
 	}
 	if err := os.MkdirAll(m.cfg.LogsDir(), 0o750); err != nil {
@@ -659,7 +792,7 @@ func (m *Manager) RunDeployment(depID string) {
 		_, _ = m.st.UpdateDeploymentIf(dep, stateRunning)
 		buildArgs := append(append([]string{}, fullArgs...), "build", "--progress=plain")
 		if _, err := runCmdCtx(ctx, nil, "", "docker", buildArgs, logFile); err != nil {
-			if m.checkAbort(&dep, origEnv, stackTouched) {
+			if m.checkAbort(&dep, origEnv, stackTouched, bg) {
 				return
 			}
 			fail("build_failed", "Build failed", readTail(logPath, 50))
@@ -668,32 +801,76 @@ func (m *Manager) RunDeployment(depID string) {
 	}
 
 	// 5. Start (phase "starting")
-	if m.checkAbort(&dep, origEnv, stackTouched) {
+	if m.checkAbort(&dep, origEnv, stackTouched, bg) {
 		return
 	}
 	dep.Phase = "starting"
 	_, _ = m.st.UpdateDeploymentIf(dep, stateRunning)
-	upArgs := []string{"up", "-d", "--no-build", "--remove-orphans"}
-	if dep.Source == "rollback" {
-		upArgs = append(upArgs, "--force-recreate")
-	}
 	// The start must not be interrupted: a half-started stack is worse than
 	// a finished one. A cancel is honored right after the command returns.
 	upCtx := context.WithoutCancel(ctx)
 	stackTouched = true
-	if _, err := runCmdCtx(upCtx, nil, "", "docker", append(append([]string{}, fullArgs...), upArgs...), logFile); err != nil {
-		if m.checkAbort(&dep, origEnv, stackTouched) {
+	if bg.enabled {
+		// The other services stay in the base stack. They are not recreated
+		// when nothing about them changed, so an image based database keeps
+		// running. "--remove-orphans" would take the container that serves
+		// the traffic away, it is not used here. "--no-deps" is not used
+		// either: a service that waits for a healthy database would start
+		// too early.
+		if others := nonWebServices(resolved.Services, mf.Service); len(others) > 0 {
+			upArgs := append([]string{"up", "-d", "--no-build"}, others...)
+			if _, err := runCmdCtx(upCtx, nil, "", "docker", append(append([]string{}, fullArgs...), upArgs...), logFile); err != nil {
+				if m.checkAbort(&dep, origEnv, stackTouched, bg) {
+					return
+				}
+				fail("start_failed", "Start failed", readTail(logPath, 50))
+				return
+			}
+		}
+		// The web service starts in the slot that does not serve yet.
+		slotUp := append(append([]string{}, slotArgs...), "up", "-d", "--no-build", "--no-deps", mf.Service)
+		if _, err := runCmdCtx(upCtx, nil, "", "docker", slotUp, logFile); err != nil {
+			if m.checkAbort(&dep, origEnv, stackTouched, bg) {
+				return
+			}
+			fail("start_failed", "Start failed", readTail(logPath, 50))
 			return
 		}
-		fail("start_failed", "Start failed", readTail(logPath, 50))
-		return
+		bg.started = true
+	} else {
+		// The deployment replaces the containers in place. A stack that ran
+		// in a slot before goes away first: the in-place stack owns the
+		// traffic from now on.
+		if env.ActiveSlot != "" {
+			for _, slot := range []string{slotA, slotB} {
+				m.removeSlotContainers(dep.Project, dep.Env, slot)
+				m.removeSlotNetwork(dep.Project, dep.Env, slot)
+			}
+			_, _ = m.st.SetEnvironmentSlot(env.ID, "")
+			env.ActiveSlot = ""
+		}
+		upArgs := []string{"up", "-d", "--no-build", "--remove-orphans"}
+		if dep.Source == "rollback" {
+			upArgs = append(upArgs, "--force-recreate")
+		}
+		if _, err := runCmdCtx(upCtx, nil, "", "docker", append(append([]string{}, fullArgs...), upArgs...), logFile); err != nil {
+			if m.checkAbort(&dep, origEnv, stackTouched, bg) {
+				return
+			}
+			fail("start_failed", "Start failed", readTail(logPath, 50))
+			return
+		}
 	}
 
 	// Port lesen
-	if m.checkAbort(&dep, origEnv, stackTouched) {
+	if m.checkAbort(&dep, origEnv, stackTouched, bg) {
 		return
 	}
-	portOut, err := runCmdC(ctx, nil, "", "docker", append(append([]string{}, fullArgs...), "port", mf.Service, strconv.Itoa(mf.Port))...)
+	portArgs := fullArgs
+	if bg.enabled {
+		portArgs = slotArgs
+	}
+	portOut, err := runCmdC(ctx, nil, "", "docker", append(append([]string{}, portArgs...), "port", mf.Service, strconv.Itoa(mf.Port))...)
 	if err != nil {
 		fail("start_failed", "Published port not found", portOut, "No published port")
 		return
@@ -717,59 +894,32 @@ func (m *Manager) RunDeployment(depID string) {
 		path = "/"
 	}
 	host := config.EnvHost(proj.Name, env.Kind, m.cfg.Domain)
-	client := &http.Client{Timeout: timeout}
-	healthy := false
-	var lastStatus int
-	var lastErr string
-	deadline := time.Now().Add(startPeriod + interval*time.Duration(mf.Health.Retries) + 30*time.Second)
-	attempts := 0
-	sleep := startPeriod
-	for time.Now().Before(deadline) {
-		// A cancel is honored before every attempt.
-		if m.checkAbort(&dep, origEnv, stackTouched) {
-			return
-		}
-		if sleep > 0 {
-			if !waitFor(ctx, sleep) {
-				if m.checkAbort(&dep, origEnv, stackTouched) {
-					return
-				}
-				fail("internal", "The deployment was stopped", "")
-				return
-			}
-			sleep = 0
-		}
-		attempts++
-		req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d%s", portNum, path), nil)
-		req.Host = host
-		resp, rerr := client.Do(req)
-		if rerr != nil {
-			lastErr = rerr.Error()
-		} else {
-			lastStatus = resp.StatusCode
-			_, _ = io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode < 400 {
-				healthy = true
-				break
-			}
-			lastErr = fmt.Sprintf("HTTP %d", resp.StatusCode)
-		}
-		if attempts > mf.Health.Retries+10 {
-			break
-		}
-		if !waitFor(ctx, interval) {
-			if m.checkAbort(&dep, origEnv, stackTouched) {
-				return
-			}
-			fail("internal", "The deployment was stopped", "")
-			return
-		}
+	hres := m.healthCheck(ctx, &dep, origEnv, stackTouched, bg, healthParams{
+		port:        portNum,
+		host:        host,
+		path:        path,
+		interval:    interval,
+		timeout:     timeout,
+		startPeriod: startPeriod,
+		retries:     mf.Health.Retries,
+	})
+	if hres.aborted {
+		// The deployment was canceled or superseded: the abort path
+		// restored the environment.
+		return
 	}
-	if !healthy {
+	if hres.stopped {
+		fail("internal", "The deployment was stopped", "")
+		return
+	}
+	if !hres.healthy {
 		// Append runtime logs as context
-		diag := fmt.Sprintf("versuche=%d letzter_status=%d fehler=%s", attempts, lastStatus, lastErr)
-		if logs := m.runLogs(&proj, &env, mf, "", 50); logs != "" {
+		diag := fmt.Sprintf("versuche=%d letzter_status=%d fehler=%s", hres.attempts, hres.lastStatus, hres.lastErr)
+		logSlot := ""
+		if bg.enabled {
+			logSlot = bg.slot
+		}
+		if logs := m.runLogs(&proj, &env, mf, logSlot, "", 50); logs != "" {
 			diag += "\n--- logs ---\n" + logs
 		}
 		if !fail("health_check_failed", "Health check failed: "+path, diag) {
@@ -778,16 +928,41 @@ func (m *Manager) RunDeployment(depID string) {
 			// must not be stored and the proxy must not be reloaded.
 			return
 		}
-		// Port merken, damit der Fehlerstand im Dev erreichbar/debugbar bleibt
-		env.Port = portNum
-		env.WebService = mf.Service
-		_ = m.st.UpdateEnvironment(env)
-		_ = proxy.ReloadFromStore(m.cfg, m.st)
+		if !bg.enabled {
+			// Port merken, damit der Fehlerstand im Dev erreichbar/debugbar bleibt
+			env.Port = portNum
+			env.WebService = mf.Service
+			_ = m.st.UpdateEnvironment(env)
+			_ = proxy.ReloadFromStore(m.cfg, m.st)
+		}
+		// In the blue-green mode the old slot keeps serving: the route is
+		// not touched and the new slot is removed by the failure path.
 		return
 	}
 
-	// 7. Erfolg
-	if m.checkAbort(&dep, origEnv, stackTouched) {
+	// 7. Switch (blue-green) or success (in place)
+	if bg.enabled {
+		// The route goes to the new slot: the port and the slot are written,
+		// the proxy is reloaded and the new route is verified.
+		dep.Phase = "switching"
+		_, _ = m.st.UpdateDeploymentIf(dep, stateRunning)
+		reloadDur, switchDur, serr := m.switchRoute(dep.Project, dep.Env, portNum, bg.slot, host, path)
+		if serr != nil {
+			// The route goes back to the old slot. Both slots keep running:
+			// the new version is healthy, only the route is wrong.
+			bg.keepSlot = true
+			m.revertRoute(dep.Project, dep.Env, origEnv.Port, origEnv.ActiveSlot)
+			fail("proxy_switch_failed", "Switching the route failed",
+				fmt.Sprintf("reload=%s switch=%s error=%v", reloadDur.Round(time.Millisecond), switchDur.Round(time.Millisecond), serr))
+			return
+		}
+		bg.switched = true
+		log.Printf("deployment %s: switched %s/%s to slot %s (port %d) in %s, the proxy was reloaded in %s",
+			dep.ID, dep.Project, dep.Env, bg.slot, portNum, switchDur.Round(time.Millisecond), reloadDur.Round(time.Millisecond))
+	}
+
+	// 8. Erfolg
+	if m.checkAbort(&dep, origEnv, stackTouched, bg) {
 		return
 	}
 	refsJSON, _ := json.Marshal(imageRefs)
@@ -803,30 +978,144 @@ func (m *Manager) RunDeployment(depID string) {
 		return
 	}
 	if rows == 0 {
-		m.abortDeployment(&dep, origEnv, stackTouched)
+		m.abortDeployment(&dep, origEnv, stackTouched, bg)
 		return
 	}
 
-	env.State = "ready"
-	env.CurrentDeploymentID = dep.ID
-	env.LastGoodDeploymentID = dep.ID
-	if dep.Source != "rollback" {
-		env.DesiredRef = dep.Ref
-		env.DesiredSHA = sha
-		env.PinnedSHA = ""
+	// The environment goes to "ready". In the blue-green mode the row is
+	// read again: the switch wrote the port and the slot.
+	target := env
+	if bg.enabled {
+		if cur, ok := m.st.EnvironmentByKind(dep.Project, dep.Env); ok {
+			target = cur
+		}
 	}
-	env.Port = portNum
-	env.WebService = mf.Service
-	env.LastActivityAt = time.Now().UTC().Format(time.RFC3339)
-	env.LastErrorCode = ""
-	env.LastErrorMessage = ""
-	_ = m.st.UpdateEnvironment(env)
+	target.State = "ready"
+	target.CurrentDeploymentID = dep.ID
+	target.LastGoodDeploymentID = dep.ID
+	if dep.Source != "rollback" {
+		target.DesiredRef = dep.Ref
+		target.DesiredSHA = sha
+		target.PinnedSHA = ""
+	}
+	target.Port = portNum
+	if bg.enabled {
+		target.ActiveSlot = bg.slot
+	}
+	target.WebService = mf.Service
+	target.LastActivityAt = time.Now().UTC().Format(time.RFC3339)
+	target.LastErrorCode = ""
+	target.LastErrorMessage = ""
+	_ = m.st.UpdateEnvironment(target)
 	_ = m.st.UpdateProjectState(proj.Name, "active")
 	if rerr := proxy.ReloadFromStore(m.cfg, m.st); rerr != nil {
 		// Stack is running; record the Caddy reload error on the deployment, do not count it as failure.
 		dep.ErrorDetails = fmt.Sprintf("proxy reload failed: %v", rerr)
 		_, _ = m.st.FinishDeployment(dep, stateSucceeded)
 	}
+
+	// 9. Drain and teardown of the old slot
+	if bg.enabled {
+		m.drainAndTearDown(ctx, &dep, bg, mf)
+	}
+}
+
+// healthParams are the parameters of the health check loop.
+type healthParams struct {
+	port        int
+	host        string
+	path        string
+	interval    time.Duration
+	timeout     time.Duration
+	startPeriod time.Duration
+	retries     int
+}
+
+// healthResult is the result of the health check loop.
+type healthResult struct {
+	healthy    bool
+	aborted    bool
+	stopped    bool
+	attempts   int
+	lastStatus int
+	lastErr    string
+}
+
+// healthCheck probes the published port of the environment until it answers
+// with a status below 400 or the deadline is over.
+//
+// A cancel is honored before every attempt: the abort path runs and the
+// result is "aborted".
+func (m *Manager) healthCheck(ctx context.Context, dep *store.Deployment, origEnv store.Environment, stackTouched bool, bg *bgContext, p healthParams) healthResult {
+	var res healthResult
+	client := &http.Client{Timeout: p.timeout}
+	deadline := time.Now().Add(p.startPeriod + p.interval*time.Duration(p.retries) + 30*time.Second)
+	sleep := p.startPeriod
+	for time.Now().Before(deadline) {
+		// A cancel is honored before every attempt.
+		if m.checkAbort(dep, origEnv, stackTouched, bg) {
+			res.aborted = true
+			return res
+		}
+		if sleep > 0 {
+			if !waitFor(ctx, sleep) {
+				if m.checkAbort(dep, origEnv, stackTouched, bg) {
+					res.aborted = true
+					return res
+				}
+				res.stopped = true
+				return res
+			}
+			sleep = 0
+		}
+		res.attempts++
+		req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d%s", p.port, p.path), nil)
+		req.Host = p.host
+		resp, rerr := client.Do(req)
+		if rerr != nil {
+			res.lastErr = rerr.Error()
+		} else {
+			res.lastStatus = resp.StatusCode
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode < 400 {
+				res.healthy = true
+				return res
+			}
+			res.lastErr = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		if res.attempts > p.retries+10 {
+			break
+		}
+		if !waitFor(ctx, p.interval) {
+			if m.checkAbort(dep, origEnv, stackTouched, bg) {
+				res.aborted = true
+				return res
+			}
+			res.stopped = true
+			return res
+		}
+	}
+	return res
+}
+
+// drainAndTearDown waits for the requests that were proxied to the old slot
+// and removes the old slot afterwards.
+func (m *Manager) drainAndTearDown(ctx context.Context, dep *store.Deployment, bg *bgContext, mf Manifest) {
+	if secs := bgDrainSeconds(); secs > 0 {
+		log.Printf("deployment %s: the old slot drains for %d s", dep.ID, secs)
+		waitFor(ctx, time.Duration(secs)*time.Second)
+	}
+	if bg.oldSlot != "" {
+		m.removeSlotContainers(dep.Project, dep.Env, bg.oldSlot)
+		if bg.ownNetwork {
+			m.removeSlotNetwork(dep.Project, dep.Env, bg.oldSlot)
+		}
+		return
+	}
+	// The first blue-green deployment of an environment that ran in place:
+	// the web container of the base stack goes away.
+	m.removeBaseWebContainer(dep.Project, dep.Env, mf.Service)
 }
 
 // waitFor waits for the given duration. It reports false when the context was
@@ -853,9 +1142,19 @@ func readTail(path string, n int) string {
 	return tailLines(string(data), n)
 }
 
-func (m *Manager) runLogs(proj *store.Project, env *store.Environment, mf Manifest, service string, tail int) string {
-	overridePath := filepath.Join(m.cfg.WorkDir(), proj.Name, env.Kind, "override.generated.yaml")
-	args := m.composeArgs(proj, env, m.checkoutDir(proj.Name, env.Kind), overridePath, "", true)
+// runLogs returns the runtime logs of a stack. The slot (the empty string)
+// selects the base stack: the logs of a slot come from the project and the
+// override of that slot.
+func (m *Manager) runLogs(proj *store.Project, env *store.Environment, mf Manifest, slot, service string, tail int) string {
+	repoDir := m.checkoutDir(proj.Name, env.Kind)
+	overridePath := baseOverridePath(m.cfg, proj.Name, env.Kind)
+	var args []string
+	if slot != "" {
+		overridePath = slotOverridePath(m.cfg, proj.Name, env.Kind, slot)
+		args = m.slotComposeArgs(proj, env, slot, repoDir, overridePath, "", true)
+	} else {
+		args = m.composeArgs(proj, env, repoDir, overridePath, "", true)
+	}
 	args = append(args, "logs", "--no-color", "--timestamps", "--tail", strconv.Itoa(tail))
 	if service != "" {
 		args = append(args, service)
@@ -881,7 +1180,7 @@ func (m *Manager) Logs(project, envKind, service string, tail int) (string, erro
 	if err != nil {
 		mf.Service = env.WebService
 	}
-	return m.runLogs(&proj, &env, mf, service, tail), nil
+	return m.runLogs(&proj, &env, mf, env.ActiveSlot, service, tail), nil
 }
 
 var netDialer = &net.Dialer{Timeout: 3 * time.Second}

@@ -57,14 +57,17 @@ type Environment struct {
 	DesiredSHA           string
 	PinnedSHA            string
 	Port                 int
-	WebService           string
-	AccessMode           string // lan | token
-	AccessHash           string
-	CreatedAt            string
-	DestroyedAt          string
-	LastActivityAt       string
-	LastErrorCode        string
-	LastErrorMessage     string
+	// ActiveSlot is the blue-green slot that serves the environment:
+	// "a", "b" or "" (an environment that runs in place).
+	ActiveSlot       string
+	WebService       string
+	AccessMode       string // lan | token
+	AccessHash       string
+	CreatedAt        string
+	DestroyedAt      string
+	LastActivityAt   string
+	LastErrorCode    string
+	LastErrorMessage string
 }
 
 type Deployment struct {
@@ -282,14 +285,14 @@ func (s *Store) SoftDeleteProject(name string) error {
 func scanEnv(row interface{ Scan(...any) error }) (Environment, bool) {
 	var e Environment
 	if err := row.Scan(&e.ID, &e.Project, &e.Kind, &e.State, &e.CurrentDeploymentID, &e.LastGoodDeploymentID,
-		&e.DesiredRef, &e.DesiredSHA, &e.PinnedSHA, &e.Port, &e.WebService, &e.AccessMode, &e.AccessHash,
+		&e.DesiredRef, &e.DesiredSHA, &e.PinnedSHA, &e.Port, &e.ActiveSlot, &e.WebService, &e.AccessMode, &e.AccessHash,
 		&e.CreatedAt, &e.DestroyedAt, &e.LastActivityAt, &e.LastErrorCode, &e.LastErrorMessage); err != nil {
 		return Environment{}, false
 	}
 	return e, true
 }
 
-const envCols = `id,project,kind,state,current_deployment_id,last_good_deployment_id,desired_ref,desired_sha,pinned_sha,port,web_service,access_mode,access_hash,created_at,destroyed_at,last_activity_at,last_error_code,last_error_message`
+const envCols = `id,project,kind,state,current_deployment_id,last_good_deployment_id,desired_ref,desired_sha,pinned_sha,port,active_slot,web_service,access_mode,access_hash,created_at,destroyed_at,last_activity_at,last_error_code,last_error_message`
 
 func (s *Store) CreateEnvironment(project, kind, accessMode string) (Environment, error) {
 	if accessMode == "" {
@@ -301,7 +304,7 @@ func (s *Store) CreateEnvironment(project, kind, accessMode string) (Environment
 	err := s.db.QueryRow(`SELECT id FROM environments WHERE project=? AND kind=?`, project, kind).Scan(&existingID)
 	if err == nil && existingID != "" {
 		e := Environment{ID: existingID, Project: project, Kind: kind, State: "creating", AccessMode: accessMode, CreatedAt: now(), LastActivityAt: now()}
-		_, uerr := s.db.Exec(`UPDATE environments SET state='creating', destroyed_at='', current_deployment_id='', last_good_deployment_id='', desired_ref='', desired_sha='', pinned_sha='', port=0, web_service='', access_mode=?, access_hash='', created_at=?, last_activity_at=?, last_error_code='', last_error_message='' WHERE id=?`,
+		_, uerr := s.db.Exec(`UPDATE environments SET state='creating', destroyed_at='', current_deployment_id='', last_good_deployment_id='', desired_ref='', desired_sha='', pinned_sha='', port=0, active_slot='', web_service='', access_mode=?, access_hash='', created_at=?, last_activity_at=?, last_error_code='', last_error_message='' WHERE id=?`,
 			accessMode, e.CreatedAt, e.LastActivityAt, existingID)
 		return e, uerr
 	}
@@ -331,8 +334,8 @@ func (s *Store) ListEnvironments() ([]Environment, error) {
 }
 
 func (s *Store) UpdateEnvironment(e Environment) error {
-	_, err := s.db.Exec(`UPDATE environments SET state=?,current_deployment_id=?,last_good_deployment_id=?,desired_ref=?,desired_sha=?,pinned_sha=?,port=?,web_service=?,access_mode=?,access_hash=?,destroyed_at=?,last_activity_at=?,last_error_code=?,last_error_message=? WHERE id=?`,
-		e.State, e.CurrentDeploymentID, e.LastGoodDeploymentID, e.DesiredRef, e.DesiredSHA, e.PinnedSHA, e.Port, e.WebService, e.AccessMode, e.AccessHash, e.DestroyedAt, e.LastActivityAt, e.LastErrorCode, e.LastErrorMessage, e.ID)
+	_, err := s.db.Exec(`UPDATE environments SET state=?,current_deployment_id=?,last_good_deployment_id=?,desired_ref=?,desired_sha=?,pinned_sha=?,port=?,active_slot=?,web_service=?,access_mode=?,access_hash=?,destroyed_at=?,last_activity_at=?,last_error_code=?,last_error_message=? WHERE id=?`,
+		e.State, e.CurrentDeploymentID, e.LastGoodDeploymentID, e.DesiredRef, e.DesiredSHA, e.PinnedSHA, e.Port, e.ActiveSlot, e.WebService, e.AccessMode, e.AccessHash, e.DestroyedAt, e.LastActivityAt, e.LastErrorCode, e.LastErrorMessage, e.ID)
 	return err
 }
 
@@ -346,8 +349,50 @@ func (s *Store) UpdateEnvironment(e Environment) error {
 // It returns the number of affected rows: 0 means that the environment was
 // changed in the meantime.
 func (s *Store) RestoreEnvironmentIfDeploying(e Environment) (int64, error) {
-	res, err := s.db.Exec(`UPDATE environments SET state=?,current_deployment_id=?,last_good_deployment_id=?,port=?,web_service=?,last_error_code=?,last_error_message=?,last_activity_at=? WHERE id=? AND state='deploying'`,
-		e.State, e.CurrentDeploymentID, e.LastGoodDeploymentID, e.Port, e.WebService, e.LastErrorCode, e.LastErrorMessage, e.LastActivityAt, e.ID)
+	res, err := s.db.Exec(`UPDATE environments SET state=?,current_deployment_id=?,last_good_deployment_id=?,port=?,active_slot=?,web_service=?,last_error_code=?,last_error_message=?,last_activity_at=? WHERE id=? AND state='deploying'`,
+		e.State, e.CurrentDeploymentID, e.LastGoodDeploymentID, e.Port, e.ActiveSlot, e.WebService, e.LastErrorCode, e.LastErrorMessage, e.LastActivityAt, e.ID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// SetEnvironmentPort writes only the port column of an environment.
+//
+// The blue-green switch and the port refresh use it: the other columns
+// (state, last error, access data) belong to the deployment pipeline and
+// must not be overwritten.
+//
+// It returns the number of affected rows: 0 means that the environment does
+// not exist.
+func (s *Store) SetEnvironmentPort(envID string, port int) (int64, error) {
+	res, err := s.db.Exec(`UPDATE environments SET port=? WHERE id=?`, port, envID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// SetEnvironmentSlot writes only the active_slot column of an environment.
+//
+// It returns the number of affected rows: 0 means that the environment does
+// not exist.
+func (s *Store) SetEnvironmentSlot(envID, slot string) (int64, error) {
+	res, err := s.db.Exec(`UPDATE environments SET active_slot=? WHERE id=?`, slot, envID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// SetEnvironmentPortAndSlot writes only the port and the active_slot column
+// of an environment. The blue-green switch uses it: the switch changes the
+// upstream of the route, nothing else.
+//
+// It returns the number of affected rows: 0 means that the environment does
+// not exist.
+func (s *Store) SetEnvironmentPortAndSlot(envID string, port int, slot string) (int64, error) {
+	res, err := s.db.Exec(`UPDATE environments SET port=?, active_slot=? WHERE id=?`, port, slot, envID)
 	if err != nil {
 		return 0, err
 	}

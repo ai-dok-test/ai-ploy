@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"aiploy/internal/store"
@@ -254,10 +255,15 @@ func (m *Manager) RestoreBackup(project, snapshotID string) error {
 	}
 	env, _ := m.st.EnvironmentByKind(project, "beta")
 	proj, _ := m.st.ProjectByName(project)
+	// The containers of the blue-green slots go away: the volume belongs to
+	// the base stack and the slots are replaced by the redeployment.
+	for _, slot := range []string{slotA, slotB} {
+		m.removeSlotContainers(project, "beta", slot)
+	}
 	// Stack anhalten
-	overridePath := m.cfg.WorkDir() + "/" + project + "/beta/override.generated.yaml"
+	overridePath := baseOverridePath(m.cfg, project, "beta")
 	repoDir := m.checkoutDir(project, "beta")
-	args := []string{"compose", "-p", "aiploy-" + project + "-beta", "--project-directory", repoDir, "-f", repoDir + "/" + proj.ComposePath}
+	args := []string{"compose", "-p", baseProjectName(project, "beta"), "--project-directory", repoDir, "-f", filepath.Join(repoDir, proj.ComposePath)}
 	if _, err := os.Stat(overridePath); err == nil {
 		args = append(args, "-f", overridePath)
 	}

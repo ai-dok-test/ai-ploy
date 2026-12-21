@@ -60,18 +60,16 @@ func (s *monitorState) reset(envID string) {
 	delete(s.failures, envID)
 }
 
-// monitorCounters holds the failure counters of the managers. The key is the
-// manager, so that two managers (e.g. in the tests) never share their
-// counters.
-var monitorCounters sync.Map // *Manager -> *monitorState
-
-// counters returns the failure counters of the manager.
+// monitorCounters holds the failure counters of a manager. Every manager has
+// its own counters, so that two managers (e.g. in the tests) never share
+// theirs.
 func (m *Manager) counters() *monitorState {
-	if s, ok := monitorCounters.Load(m); ok {
-		return s.(*monitorState)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.monCounters == nil {
+		m.monCounters = newMonitorState()
 	}
-	s, _ := monitorCounters.LoadOrStore(m, newMonitorState())
-	return s.(*monitorState)
+	return m.monCounters
 }
 
 // monitorInterval returns the interval of the monitoring loop.

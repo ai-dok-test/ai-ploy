@@ -21,17 +21,25 @@ func (m *Manager) DestroyEnvironment(project, kind string) error {
 		return fmt.Errorf("environment not found")
 	}
 	proj, _ := m.st.ProjectByName(project)
-	overridePath := filepath.Join(m.cfg.WorkDir(), project, kind, "override.generated.yaml")
+	// The containers of the blue-green slots go first: they are not part of
+	// the compose project of the base stack and "down" would not remove
+	// them.
+	for _, slot := range []string{slotA, slotB} {
+		m.removeSlotContainers(project, kind, slot)
+		m.removeSlotNetwork(project, kind, slot)
+	}
+	overridePath := baseOverridePath(m.cfg, project, kind)
 	repoDir := m.checkoutDir(project, kind)
-	args := []string{"compose", "-p", "aiploy-" + project + "-" + kind, "--project-directory", repoDir, "-f", filepath.Join(repoDir, proj.ComposePath)}
+	args := []string{"compose", "-p", baseProjectName(project, kind), "--project-directory", repoDir, "-f", filepath.Join(repoDir, proj.ComposePath)}
 	if _, err := os.Stat(overridePath); err == nil {
 		args = append(args, "-f", overridePath)
 	}
 	args = append(args, "down", "--remove-orphans")
-	_ = exec.Command("docker", args...).Run()
+	_, _ = runCmd(nil, "", "docker", args...)
 	env.State = "destroyed"
 	env.DestroyedAt = time.Now().UTC().Format(time.RFC3339)
 	env.Port = 0
+	env.ActiveSlot = ""
 	if err := m.st.UpdateEnvironment(env); err != nil {
 		return err
 	}

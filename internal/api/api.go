@@ -204,6 +204,10 @@ func (s *Server) envJSON(e store.Environment) map[string]any {
 	if e.LastErrorCode != "" {
 		m["last_error"] = map[string]any{"code": e.LastErrorCode, "message": e.LastErrorMessage}
 	}
+	if e.ActiveSlot != "" {
+		// The blue-green slot that serves the environment.
+		m["slot"] = e.ActiveSlot
+	}
 	return m
 }
 
