@@ -212,6 +212,17 @@ credential, a certificate bound to exactly one token, and renewal that needs bot
   the interface jumps as well.
 - Reconciliation: at startup, after every deployment, on destroy, and in the 60 s loop.
   Missing `ipset` with hostname entries fails the deployment closed (`egress_unavailable`).
+- **Protected ranges (final gate):** `AIPLOY-ENV` is evaluated before
+  `AIPLOY-FWD`, so an `ACCEPT` in an environment chain would re-open the LAN,
+  cloud metadata and foreign stacks. Entries overlapping `10.0.0.0/8`,
+  `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16` are rejected with
+  `egress_rule_protected`; hostname resolutions into these ranges are dropped
+  from the sets. Operator opt-in `egress_allow_private` (default off, audited).
+- **Fail closed on the unknown:** a manifest that cannot be read keeps the
+  current rules and audits `egress.rules_unknown`; the kill switch
+  `AIPLOY_EGRESS=false` removes the rules (the platform default applies).
+- **Timing:** the rules of the incoming deployment are applied right after
+  `up`, before the health check.
 - Limitations (documented): DNS tunneling through the platform resolver remains possible,
   the build phase is not filtered, hostname entries follow DNS with up to 60 s delay.
 
@@ -225,6 +236,8 @@ credential, a certificate bound to exactly one token, and renewal that needs bot
   the monitor webhook, and new deployments fail before touching the stack with
   `volume_quota_exceeded`. `volume_quota_action: stop` additionally stops the stack
   (default `block`).
+- A manifest quota may only lower the platform default (clamped); `stop` uses
+  the compose arguments of a destroy for the base project and both slots.
 - No XFS project-quota path: the test host is ZFS with the overlayfs driver, so a hard
   filesystem cap could not be verified; it stays a documented option.
 
@@ -367,6 +380,14 @@ Live findings of this phase (all fixed, kept here because they shaped the design
   are allocated disk usage (compression makes zero-filled files nearly free).
 - `update-ca-certificates --refresh` is not an option; the agent installer
   uses `--fresh` and verifies the bundle.
+- Final gate: an agent-authored `egress.allow` could re-open the protected
+  ranges (rejected now); an installer re-run without `--ca-*` reverted an
+  offline host to the managed CA and dropped Phase-C config keys (the
+  installer keeps `ca_mode: offline` and carries the keys over, and aborts
+  when the PKI files are missing); the egress kill switch froze the rules
+  until the ipsets expired (removes them now); `volume_quota_action: stop`
+  ran `docker compose stop` without a compose file; a manifest quota could
+  raise the platform default; an unreadable manifest removed the chains.
 
 - mTLS: a revoked certificate can still complete a TLS handshake until it expires (≤
   `mtls_cert_ttl_hours`) or Caddy is restarted; the API rejects it immediately through the

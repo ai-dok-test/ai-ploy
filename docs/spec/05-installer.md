@@ -74,6 +74,29 @@ intermediate); the CA fingerprint is printed only after this check
 passed. Switching an existing managed installation to offline is allowed and
 prints a warning that all clients must fetch the new root.
 
+**Re-runs and configuration carry-over.** The installer rewrites
+`/etc/aiploy/config.yaml` on every run, but it never silently downgrades the
+CA: a re-run without `--ca-*` options on an offline host keeps `ca_mode:
+offline` and the existing `ca_dir` (no CA handover is run), and aborts when
+`root.crt`/`intermediate.crt`/`intermediate.key` are missing from that
+directory — falling back to the managed CA would put a root key back on the
+host and break every client that trusts only the offline root. Keys the run's
+options do not set are carried over from the previous file, each announced
+with `preserved from the existing configuration: …`: `mtls_enroll_cidrs`,
+`mtls_cert_ttl_hours`, `volume_default_quota`, `volume_quota_action`,
+`volume_check_interval_sec`, `github_api_url`, `monitor_interval_sec`,
+`monitor_fail_threshold`, `monitor_auto_rollback`, `monitor_webhook_url`,
+`backup_restic_env_file` — explicit options win over carried values. After
+writing, the installer refuses to restart any service when the resulting file
+is invalid (`mtls_mode: required` together with `exposure: public` without
+`mtls_enroll_cidrs`). **Keys the installer does not know are not preserved** —
+before an upgrade, move custom keys into a supported key or re-add them to
+`/etc/aiploy/config.yaml` after the run. `daemon.json` policy: the platform
+sets `default-address-pools` only when the key is absent (an operator-defined
+pool list is kept — the firewall matches bridge interfaces regardless of the
+range), `live-restore: true` is always enforced, and `log-opts` are merged key
+by key (operator values win); every other existing key is kept.
+
 **mTLS (`--mtls*`).** The installer writes `mtls_mode`, `mtls_enroll_cidrs`,
 `mtls_cert_ttl_hours`, `enroll_listen` and `pki_dir` into the config. With
 `required`, the self-test after the CA handover runs with
@@ -108,9 +131,11 @@ host: the policy validator is Go since phase V.
 | `volume_quota_action` | `block` | `block`: refuse new deployments of an environment over quota; `stop`: additionally stop the stack |
 | `volume_check_interval_sec` | `300` (minimum 30) | Interval of the usage measurement |
 | `github_api_url` | `https://api.github.com` | GitHub API for installation tokens (plain http only for loopback hosts, tests) |
+| `egress_allow_private` | `false` | Accepts `egress.allow` entries that overlap the protected ranges (audited); operator opt-in |
 
 `AIPLOY_EGRESS=false` on the aiployd unit disables the enforcement of
-egress allowlists (kill switch, nothing is removed). The Docker daemon
+egress allowlists (kill switch: the environment rules are removed once, the
+platform default applies). The Docker daemon
 configuration is managed on every run: `default-address-pools` in
 `172.16.0.0/12` (/20) and `live-restore` are merged into
 `/etc/docker/daemon.json`; a change needs `systemctl restart docker`, which

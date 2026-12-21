@@ -63,7 +63,7 @@ Scenario: An app or dependency attempts to reach the host, the LAN, other stacks
 
 Measures: each environment has its own network; no shared network; firewall rules in `DOCKER-USER` and `INPUT` drop traffic from containers to the host, into the LAN, into foreign Docker networks and to 169.254.0.0/16; DNS only to the platform's resolver; IPv6 off for Docker; resource limits and process limits per service; log rotation; disk guard.
 
-Residual risk: internet access is allowed so apps can use external services — data exfiltration is therefore not prevented. An egress filter is a later extension.
+Residual risk: internet access is allowed so apps can use external services — data exfiltration is therefore not prevented. Since phase C3 a stack can opt into an egress allowlist (`egress.allow` in `aiploy.yaml`): entries that overlap the protected ranges (the firewall's `LAN_NETS`) are rejected with `egress_rule_protected` and protected-range resolutions are dropped from the sets, so an agent cannot switch off the isolation of LAN, cloud metadata and foreign stacks — except through the explicit, audited platform opt-in `egress_allow_private`. Rules that become undeterminable (git failure, corrupted manifest) stay in place and raise `egress.rules_unknown` instead of silently unfiltering. `AIPLOY_EGRESS=false` removes the environment rules once; the default isolation always applies. DNS tunneling through the platform resolver and the unfiltered build phase remain.
 
 Evidence: SEC-02, SEC-05.
 
@@ -172,11 +172,11 @@ Implemented in Phase C (`docs/plan/phaseC.md`, results in `docs/plan/verifikatio
 - **Egress filter for containers** (C3): opt-in allowlist per environment (`egress.allow`).
 - **mTLS in addition to the token** (M): a certificate bound to one token, enrollment with a one-time operator-minted credential, renewal with certificate and token.
 - **Size limits for volumes** (C4): measurement-based quotas that block new deployments and raise an alarm.
+- **GitHub App instead of individual deploy keys** (C6): installation tokens for HTTPS remotes; the live check against a real App is pending the operator step.
+- **Private registry credentials and build secrets** (C7): operator-only, encrypted, never returned; values never reach env file, resolved configuration, logs, image or API.
 
 Still open:
 
 1. Rootless Docker — evaluated in ADR 0002, decision: not now.
-2. GitHub App instead of individual deploy keys (C6, in progress).
-3. Private registry credentials and build secrets (C7, in progress).
-4. A hard filesystem cap for volumes (XFS project quotas).
-5. Client-CA rotation without re-enrollment of every agent.
+2. A hard filesystem cap for volumes (XFS project quotas).
+3. Client-CA rotation without re-enrollment of every agent.

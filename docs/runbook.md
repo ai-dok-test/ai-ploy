@@ -400,6 +400,15 @@ bash install/install-host.sh --domain example.com \
 - Target: `<target>/current` (latest run) and `<target>/previous` (run before), each
   with a `SHA256SUMS` manifest; the copy is verified against it after every rsync.
   The restic passphrase is moved out of the backup before the sync and is never copied.
+- **What the mirror carries.** Besides the database, master key and deploy keys it
+  contains `ca/` and `pki/`: the offline root certificate, the **intermediate key**
+  (it can issue server certificates for the platform's names) and — since phase C2 —
+  the **client CA key** (`client-ca.key`), with which anyone holding the copy can mint
+  client certificates for the mTLS factor. Whoever can read the off-host target can
+  therefore impersonate the platform to agents that trust the root. Protect the target
+  like the host itself (restricted SSH account, encrypted storage, retention that
+  matches the validity of the root); the manifest verification protects integrity,
+  not confidentiality.
 - The target needs SSH, rsync and coreutils. The script uses
   `-o BatchMode=yes -o StrictHostKeyChecking=accept-new`: the first contact trusts the
   host key once, a changed key aborts the run.
@@ -503,6 +512,15 @@ bash install-host.sh --domain example.com \
   installed intermediate (the old one chains to the same root).
 - Switching a managed installation to offline is allowed; every client must
   fetch the new root from `http://ca.<domain>/root.crt` afterwards.
+
+**Re-runs of an offline host (do not pass the trio "just in case"):** a
+re-run without `--ca-*` options keeps `ca_mode: offline` and the existing
+`ca_dir` (the installer aborts when the three files are missing there); no CA
+handover runs and the root fingerprint is unchanged. Configuration keys the
+run does not set (`mtls_enroll_cidrs`, `mtls_cert_ttl_hours`, `volume_*`,
+`github_api_url`, `monitor_*`, `backup_restic_env_file`) are carried over into
+the rewritten config — custom keys the installer does not know are **not**
+preserved and must be re-added by hand after the run.
 
 **Rotate the intermediate** (the root stays): issue a new intermediate from
 the same root (command above, new `--out` directory), re-run the installer
@@ -627,20 +645,40 @@ ipset list aiploy-egress-<hash>        # allowed destinations (600 s timeout)
 
 `<hash>` is the first ten hex digits of `sha256("<project>/<kind>/<branch>")`.
 After a Docker restart, a firewall re-run or a manual change the loop repairs
-the jumps within one interval. `AIPLOY_EGRESS=false` (environment of the
-aiployd unit) disables the enforcement completely and removes nothing. A
-deployment whose allowlist cannot be enforced (hostname entries without
-`ipset`) fails closed with `egress_unavailable`.
+the jumps within one interval. A deployment whose allowlist cannot be
+enforced (iptables or `ipset` missing) fails closed with `egress_unavailable`.
+
+- **Protected ranges:** entries overlapping `10.0.0.0/8`, `172.16.0.0/12`,
+  `192.168.0.0/16`, `169.254.0.0/16` fail with `egress_rule_protected` (entry
+  and range in the message); only `egress_allow_private: true` accepts them
+  and audits `egress.private_allowed` per environment and entry. A hostname
+  that resolves into a protected range is dropped from the set (log line).
+- `invalid_egress_rule` = malformed entry — fix `aiploy.yaml`.
+- Audit `egress.rules_unknown` (503): the allowlist of the current deployment
+  could not be read (git error, corrupted manifest) — the environment keeps
+  its last rules. Check
+  `git -C /var/lib/aiploy/work/<p>/<k>/repo show <sha>:aiploy.yaml`.
+- **Kill switch** `AIPLOY_EGRESS=false` (environment of the aiployd unit)
+  removes the egress chains, jumps and sets of **all** environments on the
+  next pass (≤ 60 s); allowlisted stacks then run with the platform default.
+  Re-enabling: unset the variable, restart aiployd; the loop rebuilds the
+  rules of the current deployments.
 
 Limitations: DNS tunneling through the platform resolver stays possible; the
 build phase is not filtered; hostname entries follow the answers of the
 platform resolver (`dns_addr`), which can differ from what a container gets
 for CDN destinations — use CIDR entries there; port entries are TCP only.
 
+The rules of a new deployment are applied right after the stack is started
+(before the health check), so a first deployment is never unfiltered.
+
 ## Volume Quotas (phase C4)
 
 Quotas come from `volumes.<key>.size` in the project's `aiploy.yaml` or from
-the platform default `volume_default_quota` (0/empty = unlimited). Usage is
+the platform default `volume_default_quota` (0/empty = unlimited). A manifest quota may
+only lower the platform default: the effective quota is the smaller of the
+manifest value and `volume_default_quota` — an agent over its quota cannot
+raise the limit itself. Usage is
 measured with `du -sB1` (allocated disk usage) before every build and every
 `volume_check_interval_sec` (default 300, minimum 30).
 
@@ -649,7 +687,10 @@ measured with `du -sB1` (allocated disk usage) before every build and every
   `last_error` on the environment, writes the audit entry
   `volume.quota_exceeded` and calls `monitor_webhook_url`. Repeat
   exceedances do not alarm again.
-- `volume_quota_action: stop` additionally stops the stack (base and slots).
+- `volume_quota_action: stop` additionally stops the stack with the same
+  compose arguments as a destroy (`docker compose -p <project>
+  --project-directory <repo> -f <repo>/<compose_path> [-f <generated override>]
+  stop` for the base project and both slots).
   **A stopped stack is not restarted automatically** — deploy once to bring it
   back.
 - Back under quota: audit entry `volume.quota_ok`, error cleared. An error
@@ -662,6 +703,14 @@ sqlite3 /var/lib/aiploy/aiploy.db "select volume_key, quota_bytes, last_bytes, e
 The measurement is not a filesystem cap (the test host is ZFS with overlayfs):
 a volume can exceed its quota by what it writes between two checks, and
 compressed or sparse files count less than their apparent size.
+
+**Transient credential directories.** A deployment keeps its registry login
+(`docker-config/`) and build secrets (`build-secrets/`) only inside the
+environment work directory and removes them when the deployment ends. If
+aiployd dies mid-deployment (crash, SIGKILL) they can remain — aiployd sweeps
+them at every start-up (synchronously, before the loops) and with the daily
+cleanup. Everything in those directories is transient; the next deployment
+recreates them.
 
 ## Private Registry Credentials and Build Secrets (phase C7)
 
