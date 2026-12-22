@@ -19,7 +19,7 @@ optional dnsmasq). Between them only the HTTPS API — no SSH, no Docker socket.
 Hosting host (fresh Debian 13 / Ubuntu 24.04 machine):
 
 ```bash
-REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.2.0
+REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.3.0
 
 # Verify the installer itself before running it — in `curl | bash` mode a
 # self-check is impossible, so fetch, verify, then run (public key from the
@@ -56,7 +56,7 @@ puts the beta volume backups on a remote restic repository (credentials in
 Agent machine:
 
 ```bash
-REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.2.0
+REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.3.0
 
 # Verify first (curl | bash cannot self-check), then run:
 curl -fsSLO "$REL/install-agent.sh" && curl -fsSLO "$REL/install-agent.sh.minisig"
