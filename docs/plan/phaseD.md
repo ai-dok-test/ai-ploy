@@ -11,7 +11,8 @@ third machine. `test-03` (`test-03.lan`) is the hosting host with the dashboard;
 hosting installation with its own domain for attaching (checked on 2026-12-22: ports
 80 and 443 free there, neither Docker nor Caddy installed, 4 GiB RAM, 18 GB free).
 
-**Status 2026-12-22: planned. Nothing of this phase is implemented.** Every pass ends
+**Status 2026-12-22: spikes S-D2–S-D4 done, design review done, Pass 1 implemented and
+verified live on test-03** (S-D1 open — operator's browser). Every pass ends
 with `go vet ./...` and `go test ./...` exit 0, a live check where the pass touches the
 platform, an oracle gate, a commit and a line in `docs/plan/phase1-fortschritt.md`. No
 release is published without the operator's go-ahead.
