@@ -770,6 +770,51 @@ func TestMigrationV7V8DashboardSettings(t *testing.T) {
 	}
 }
 
+// TestMigrationV9V10HostsMetrics: the migrations to versions 9 and 10
+// create the tables of the attached hosts and of the metrics; the versions
+// stay contiguous and a backup is taken before each migration.
+func TestMigrationV9V10HostsMetrics(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "aiploy.db")
+	keyPath := filepath.Join(dir, "master.key")
+
+	first8 := append([]migration{}, migrations[:8]...)
+	st, err := openWith(dbPath, keyPath, first8)
+	if err != nil {
+		t.Fatalf("open at v8: %v", err)
+	}
+	if err := st.SetSettings(map[string]string{"monitor_interval_sec": "45"}); err != nil {
+		t.Fatalf("v8 fixture: %v", err)
+	}
+	st.Close()
+
+	st2, err := openWith(dbPath, keyPath, migrations)
+	if err != nil {
+		t.Fatalf("open at %d: %v", len(migrations), err)
+	}
+	defer st2.Close()
+	for _, table := range []string{"hosts", "metrics_samples"} {
+		if !hasTable(t, dbPath, table) {
+			t.Fatalf("table %s is missing", table)
+		}
+	}
+	rows, err := st2.SettingsAll()
+	if err != nil || rows["monitor_interval_sec"] != "45" {
+		t.Fatalf("v8 data lost: %+v %v", rows, err)
+	}
+	expectVersionRows(t, dbPath, len(migrations))
+	for _, v := range []int{8, 9} {
+		if _, err := os.Stat(fmt.Sprintf("%s.bak-%d", dbPath, v)); err != nil {
+			t.Fatalf("backup of the v%d state missing: %v", v, err)
+		}
+	}
+	for i, m := range migrations {
+		if m.Version != i+1 {
+			t.Fatalf("migration %d has version %d; the versions must stay contiguous", i, m.Version)
+		}
+	}
+}
+
 // TestMigrationFailureRollsBack: a failing statement rolls the whole
 // migration back, the version stays and the backup stays.
 func TestMigrationFailureRollsBack(t *testing.T) {

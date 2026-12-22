@@ -517,6 +517,11 @@ func (s *Server) Handler() http.Handler {
 	// secrets (own files, same conventions: auth, operator rules, audit).
 	s.registerGitHubRoutes(mux)
 	s.registerRegistryRoutes(mux)
+	// Phase D: production and the project extensions, environment and
+	// platform logs with the audit filters, metrics (own files).
+	s.registerProductionRoutes(mux)
+	s.registerLogsRoutes(mux)
+	s.registerMetricsRoutes(mux)
 	s.handlerOnce.Do(func() { s.handler = mux })
 	return s.handler
 }
@@ -1113,61 +1118,6 @@ func (s *Server) cancelDeployment(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 202, map[string]any{"deployment": s.depJSON(updated)})
 }
 
-func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	d, ok := s.st.DeploymentByID(id)
-	if !ok {
-		writeErr(w, 404, "not_found", "Deployment not found", "", nil)
-		return
-	}
-	tok, _ := tokenFrom(r)
-	if tok.Role == "agent" && tok.ScopeProject != "" && tok.ScopeProject != d.Project {
-		writeErr(w, 404, "not_found", "Deployment not found", "", nil)
-		return
-	}
-	stream := r.URL.Query().Get("stream")
-	tail := 200
-	if v := r.URL.Query().Get("tail"); v != "" {
-		fmt.Sscanf(v, "%d", &tail)
-	}
-	if tail <= 0 || tail > 5000 {
-		tail = 200
-	}
-	service := r.URL.Query().Get("service")
-	var text string
-	if stream == "build" {
-		data, _ := os.ReadFile(d.BuildLogPath)
-		text = tailStr(string(data), tail)
-	} else {
-		svc := service
-		out, err := s.mgr.Logs(d.Project, d.Env, d.Branch, svc, tail)
-		if err != nil {
-			writeErr(w, 404, "not_found", err.Error(), "", nil)
-			return
-		}
-		text = out
-	}
-	// Secret-Werte in Logs maskieren (Defense-in-depth gegen versehentliche Ausgabe).
-	if env2, ok2 := s.st.EnvironmentByBranch(d.Project, d.Env, d.Branch); ok2 {
-		if sm, err := s.st.SecretsMap(env2.ID); err == nil {
-			for _, v := range sm {
-				if len(v) >= 4 {
-					text = strings.ReplaceAll(text, v, "***")
-				}
-			}
-		}
-	}
-	writeJSON(w, 200, map[string]any{"deployment_id": id, "stream": stream, "logs": text})
-}
-
-func tailStr(s string, n int) string {
-	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
-	}
-	return strings.Join(lines, "\n")
-}
-
 func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 	tok, _ := tokenFrom(r)
 	projName := r.PathValue("p")
@@ -1462,12 +1412,4 @@ func (s *Server) restoreBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, tok, "backup.restore", projName+"/beta", 202)
 	writeJSON(w, 202, map[string]any{"ok": true})
-}
-
-func (s *Server) auditList(w http.ResponseWriter, r *http.Request) {
-	if !requireOperator(w, r) {
-		return
-	}
-	entries, _ := s.st.ListAudit(100)
-	writeJSON(w, 200, map[string]any{"audit": entries})
 }

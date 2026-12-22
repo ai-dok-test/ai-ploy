@@ -133,6 +133,32 @@ var migrations = []migration{
 			`CREATE TABLE IF NOT EXISTS settings_pending(id INTEGER PRIMARY KEY CHECK (id = 1), generation TEXT NOT NULL, changes TEXT NOT NULL, previous TEXT NOT NULL, confirm_until TEXT NOT NULL, created_at TEXT NOT NULL)`,
 		},
 	},
+	{
+		// Attached hosts (phase D, spec 07 §4.7): every further host is an
+		// independent installation; the dashboard reaches it over its own
+		// root (ca_pem) with a dedicated operator token (token_enc,
+		// encrypted) and — when that host requires a client certificate —
+		// with a certificate bound to that token (client_key_enc,
+		// encrypted). The DDL is added together with version 10 so that the
+		// versions stay contiguous; the code that uses it follows in
+		// Pass 3.
+		Version: 9,
+		Name:    "hosts",
+		Stmts: []string{
+			`CREATE TABLE IF NOT EXISTS hosts(id TEXT PRIMARY KEY, name TEXT UNIQUE, domain TEXT, ca_pem TEXT, token_enc BLOB, remote_token_id TEXT, client_cert TEXT DEFAULT '', client_key_enc BLOB, mtls INTEGER DEFAULT 0, created_at TEXT, last_check_at TEXT DEFAULT '', last_error TEXT DEFAULT '')`,
+		},
+	},
+	{
+		// Metrics (phase D, spec 07 §4.6): samples per environment (scope
+		// env, key <project>/<kind>[@branch]) and per host (scope host, key
+		// "local") at 1m resolution for 7 days, rolled up to 1h for 90 days
+		// (average and maximum). extra is JSON for the host-only values.
+		Version: 10,
+		Name:    "metrics",
+		Stmts: []string{
+			`CREATE TABLE IF NOT EXISTS metrics_samples(resolution TEXT, scope TEXT, key TEXT, ts TEXT, cpu_avg REAL, cpu_max REAL, mem_avg INTEGER, mem_max INTEGER, mem_limit INTEGER, pids INTEGER, disk INTEGER, disk_limit INTEGER, extra TEXT, PRIMARY KEY(resolution, scope, key, ts))`,
+		},
+	},
 }
 
 // schemaMigrationsDDL creates the bookkeeping table that records which
