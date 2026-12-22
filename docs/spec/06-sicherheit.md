@@ -10,6 +10,7 @@ Reference: `docs/intent/ai-ploy.md`, `docs/spec/01-systemarchitektur.md`, `docs/
 | Key of the internal CA | whoever has it can issue certificates for any name the clients trust |
 | Secrets of the environments | database passwords, API keys of the projects |
 | Data of the beta environments | the only state that cannot be restored from Git |
+| Dashboard account and its sessions | password and cookies control the platform (T12) |
 | API tokens | agents' access to the platform |
 | Deploy keys | host's access to the repositories |
 | Source code in the repositories | operator's property |
@@ -32,7 +33,7 @@ Principles:
 - **Deny by default.** Policy, networks and permissions allow only what is explicitly intended.
 - **The agent is not trusted for the host**, but is trusted for its own code. It may do anything in its environment, nothing on the host.
 - **The host is root.** Secrets on the host are not secret from the host; they are protected only from the agent and from containers.
-- **Production is physically separated.** No production secrets reside on this machine.
+- **Production runs on the same instance since Phase D** (fourth environment): the separation is by roles, not by machine — agents have no access (403, invisible), the operator rolls out and rolls back from the dashboard. A hosting host that holds operator tokens of attached hosts weakens this separation (T12).
 - **The higher the stage, the fewer the permissions.** dev: agent decides. preview and beta: desired state comes from Git. production: human.
 
 ## Threats and Measures
@@ -102,7 +103,7 @@ Evidence: SEC-09 (recovery), SEC-04.
 
 Scenario: The attacker obtains token and Git access. Impact: full control over dev and preview, access to the agent's repositories.
 
-Measures: token revocable; project scopes; beta protection as in T2; production is not on this machine.
+Measures: token revocable; project scopes; beta protection as in T2; production is operator only (403, invisible for agents, spec 07 §4.3).
 
 Residual risk: the loss of dev and preview is acceptable; it can be restored from Git.
 
@@ -148,6 +149,16 @@ Residual risk: the agent can print secrets in its app; they then appear in the r
 
 Evidence: SEC-08.
 
+### T12: Dashboard (Phase D)
+
+Scenario: an attacker in the LAN reaches `ai-ploy.<domain>`, guesses the password, steals a session cookie, forges a state-changing request or misuses an attached host.
+
+Measures (spec 07, §7.1): exactly one operator account; first setup and password reset only with a one-time setup code from the host (`aiployd operator setup-code`; the installer prints it while no account exists); argon2id (64 MiB) behind a concurrency gate with a dummy verification for unknown usernames; lockout 5 failures in 15 minutes and at most 10 login attempts per source address per minute; session cookie `__Host-aiploy_session` (only its SHA-256 stored) with 12 h absolute and 60 min idle timeout; CSRF token per session plus an exact `Origin` check on every state-changing request; strict CSP without inline code (`default-src 'none'; …; connect-src 'self'`), `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `nosniff`, `Cache-Control: no-store`; the dashboard acts only through the REST API (in-process dispatch for the local host, marked in the request context so it cannot be triggered over HTTP; attached hosts over HTTPS with pinned root, fixed targets and a path allowlist); downloads are audited; `dashboard_listen` is loopback-only; every dashboard action runs under the dedicated operator token `dashboard` — revoking it stops every dashboard action until a new setup.
+
+Residual risks (accepted, spec 07 §7.3): on a LAN host the password alone protects the whole platform; this host holds operator tokens of every attached host (a compromise of it is a compromise of all attached hosts); the lockout counters live in memory and reset with the daemon; ACME and public operation are untested until there is a real domain.
+
+Evidence: SEC-17 (password, CSRF, CSP, dispatch), OPS-09 (login, sessions).
+
 ## Access Protection for Environments
 
 | Mode | Meaning |
@@ -159,9 +170,9 @@ The password is available to the agent via the API; it protects against unauthor
 
 ## What Is Explicitly Not Protected
 
-- **production.** It resides on another server and is not part of this platform.
+- **production.** It ran on another server in the original plan; since Phase D it is the fourth environment on the same instance (operator only, agents excluded) — its isolation from agents rests on the role checks of spec 07 §4.3, not on a machine boundary.
 - **The agent from itself.** In dev and preview it may modify and delete its own code and its own data.
-- **The host from the operator.** root on the host bypasses every platform rule.
+- **The host from the operator.** root on the host bypasses every platform rule, including the dashboard account and the operator password.
 - **Clients without an installed CA.** They see certificate errors and cannot get in.
 
 ## Hardening Options for Later

@@ -11,17 +11,22 @@ Base URL: `https://api.<domain>/v1` · Authentication: `Authorization: Bearer ai
 - Names follow RFC 1123: `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`. Reserved are `ca`, `api`, `www`, `admin`, `auth`, `login`, `sso`, `mail`, `git`, `registry`, `docker`, `aiploy`, `aiploy-selfcheck`.
 - All mutating calls are idempotent or return `409 conflict` with the existing object on repetition.
 - Every call is recorded in the audit log (token, action, resource, time, status).
-- The dashboard and its API extensions (settings, production, attached hosts, logs, metrics) are specified in `docs/spec/07-dashboard.md` — planned on 2026-12-22, nothing of it is implemented yet.
+- The dashboard and its API extensions (settings with the guarded switch, production,
+  attached hosts, platform logs, metrics) are specified in `docs/spec/07-dashboard.md`
+  — implemented on 2026-12-22 (Phase D).
+- **Production is operator only.** Agents (global and project-scoped) have no access to
+  a production environment: every route answers `403 forbidden` and production is
+  omitted from every list. Nothing else changes for dev, preview and beta.
 
 ## Token and permissions
 
 | Role | Permissions |
 |---|---|
-| `operator` | everything, including destroying beta, beta secrets, creating and restoring backups, managing tokens, reading the audit log |
-| `agent` (global) | create and delete projects (without beta), create and destroy dev and preview, deploy dev with any ref, trigger preview and beta, read status and logs, roll back dev, set secrets for dev and preview |
+| `operator` | everything, including destroying beta and production, their secrets, creating and restoring backups, managing tokens, reading the audit log, settings and metrics |
+| `agent` (global) | create and delete projects (without beta and production), create and destroy dev and preview, deploy dev with any ref, trigger preview and beta, read status and logs, roll back dev, set secrets for dev and preview, `PATCH` of a project and of a dev/preview environment, read the stable tags of a project, check the GitHub connection |
 | `agent` (project) | like global, but only for one project; cannot create projects |
 
-An agent in preview and beta can neither determine the ref nor destroy beta, set beta secrets, or restore backups.
+An agent in preview and beta can neither determine the ref nor destroy beta, set beta secrets, or restore backups. An agent never sees or reaches production: every production route answers `403 forbidden` and production is omitted from `project.environments`, `/overview` and the verification response (spec 07, §4.3).
 
 ## Endpoints
 
@@ -30,10 +35,17 @@ An agent in preview and beta can neither determine the ref nor destroy beta, set
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/projects` | Create project. Body: `{name, repo_url, default_branch?, compose_path?}` |
+| `PATCH` | `/projects/{p}` | Change `repo_url`, `default_branch`, `compose_path` (permission as on create; the name cannot change). A new `repo_url` puts the project back to `pending_key` unless a GitHub installation covers it. Audit: `project.update` |
+| `GET` | `/projects/{p}/releases` | Stable tags (`^v[0-9]+(\.[0-9]+)*$`), newest first: `{"releases": [{"tag", "sha", "created_at"}]}`; `?limit=20` (at most 100). Readable for agents |
 | `GET` | `/projects` | List |
 | `GET` | `/projects/{p}` | Project with environment overview |
 | `POST` | `/projects/{p}/verify` | Checks whether the repository is readable |
-| `DELETE` | `/projects/{p}` | Soft delete; only without beta, otherwise `operator` |
+| `DELETE` | `/projects/{p}` | Soft delete; only without beta or production, otherwise `operator` |
+
+Production is the fourth kind and has its own routes (`POST
+/projects/{p}/environments/production`, `/promote`, `/rollback`, `/backups`) —
+operator only, agents get `403 forbidden` everywhere and production is
+invisible to them. The full production contract is in spec 07, §4.2 and §4.3.
 
 Response to `POST /projects` (private repository):
 
@@ -53,10 +65,15 @@ Public repositories need no key. The hosting host receives read-only access.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/projects/{p}/environments/{env}` | Create environment; triggers the first reconciliation for preview and beta. Body: `{branch?, access_mode?, access_password?}` — `branch` is only allowed for `dev` |
+| `POST` | `/projects/{p}/environments/{env}` | Create environment; triggers the first reconciliation for preview and beta. Body: `{branch?, access_mode?, access_password?}` — `branch` is only allowed for `dev`; `{env}` must not be `production` (own route) |
 | `GET` | `/projects/{p}/environments/{env}` | Status |
-| `DELETE` | `/projects/{p}/environments/{env}` | Destroy (beta: `operator`) |
+| `PATCH` | `/projects/{p}/environments/{env}` | Change `access_mode` and/or `access_password` (as on create; beta and production: operator only). Audit: `env.update` |
+| `DELETE` | `/projects/{p}/environments/{env}` | Destroy (beta and production: `operator`) |
 | `POST` | `/projects/{p}/environments/{env}/reconcile` | Trigger reconciliation immediately (preview and beta only) |
+
+`access_mode` is `lan`, `token` or `public` (no access protection) — `public` is
+allowed only for a production environment, only set by the operator and only on an
+instance with `exposure: public` (otherwise `400 invalid_request`; spec 07 §4.2).
 
 `{env}` is `dev`, `preview`, `beta` or `dev-<slug>` (the slug of a branch).
 An unknown name is a `404 not_found`. A branch environment is created through
@@ -101,9 +118,9 @@ Status response:
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/projects/{p}/environments/{env}/deployments` | Start deployment. Body: `{ref?}` — without a ref a branch environment deploys its branch |
+| `POST` | `/projects/{p}/environments/{env}/deployments` | Start deployment. Body: `{ref?}` — without a ref a branch environment deploys its branch. Production: `409 ref_not_allowed` for everyone (roll out with `promote`, spec 07 §4.3) |
 | `GET` | `/deployments/{id}` | Status and errors |
-| `GET` | `/deployments/{id}/logs` | Logs. Query: `stream=build\|run`, `tail=200`, `service=` |
+| `GET` | `/deployments/{id}/logs` | Logs. Query: `stream=build\|run`, `tail=200`, `service=`; `download=1` for a file download (spec 07 §4.4) |
 | `GET` | `/projects/{p}/environments/{env}/deployments` | List of recent deployments |
 | `POST` | `/projects/{p}/environments/{env}/rollback` | Body: `{to: "previous" \| "<sha>"}` |
 | `POST` | `/deployments/{id}/cancel` | Cancel running or waiting deployment |
@@ -186,6 +203,12 @@ The certificate is bound to the token of its enrollment credential; with `mtls_m
 | `PUT` | `/projects/{p}/github` | `operator` | Body `{"installation_id": 456}`; without it the installation is resolved via the App JWT (github.com URLs only, App required) |
 | `GET` | `/projects/{p}/github` | `operator`; `agent` for its own project | `{"installation_id": 456|null, "app_configured": bool}` |
 | `DELETE` | `/projects/{p}/github` | `operator` | Removes the installation |
+| `POST` | `/projects/{p}/github/check` | `operator`; `agent` for its own project | Resolves a missing installation on demand (audit `github_installation.auto` when it resolves) and reports `{"installed", "installation_id", "repo_url_is_github", "app_configured", "error"}` — never credentials |
+
+**Automatic resolution.** For `https://github.com/…` URLs the installation is resolved
+automatically at project creation and again when a verification or a deployment finds
+no stored installation (audit `github_installation.auto`; a failed resolution is not
+fatal — the project stays on the deploy-key path).
 
 Audit: `github_app.set/delete`, `github_installation.set/delete`. New error codes: `github_app_missing` (409), `github_unavailable` (502). `GET /projects/{p}` gains `github_installation` (number or null). Projects with an installation fetch through an installation token (RS256 App JWT → `POST /app/installations/{id}/access_tokens`, `contents: read`, cached and refreshed five minutes before expiry); git receives it only through `GIT_CONFIG_COUNT/KEY/VALUE` with `http.<origin>/.extraheader` (`Authorization: Basic base64(x-access-token:…)`) — no token in argv, files or logs. SSH and non-GitHub remotes keep the deploy key. `github_api_url` (default `https://api.github.com`, env `AIPLOY_GITHUB_API_URL`) points at the API; plain http is accepted only for loopback hosts.
 
@@ -202,7 +225,7 @@ Audit: `github_app.set/delete`, `github_installation.set/delete`. New error code
 | Method | Path | Permission |
 |---|---|---|
 | `GET` | `/ping` | without token, returns only `{"ok": true}` |
-| `GET` | `/health` | `agent`; status of Docker, Caddy, DNS, disk |
+| `GET` | `/health` | `agent`; status of Docker, Caddy, DNS, disk, `ca`, `mtls` and `dashboard` (`{enabled, account}`) |
 | `GET` | `/whoami` | `agent`; name, scope, permissions of the token |
 | `GET` | `/overview` | `operator`; all projects and environments |
 | `GET` | `/audit` | `operator` |
@@ -273,6 +296,10 @@ The MCP server (`aiploy mcp`, stdio) maps the REST endpoints as tools:
 | `aiploy_backup_restore` | `project`, `env`, `backup_id` | `POST …/backups/{id}/restore` |
 
 Errors are returned as `isError` with code, message, hint, and details, so the agent knows what to do without a second call.
+
+Phase D adds no MCP tool and no CLI command: the dashboard, production, settings,
+metrics, platform logs and attached hosts are operator surfaces (dashboard and REST
+API, spec 07). The MCP tool list above is unchanged.
 
 ## Typical flow of an agent
 

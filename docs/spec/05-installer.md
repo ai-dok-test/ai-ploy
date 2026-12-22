@@ -35,6 +35,9 @@ curl -fsSL https://github.com/<org>/ai-ploy/releases/download/<version>/install-
 | `--mtls-enroll-cidrs` | – | – | comma-separated CIDRs that may reach `enroll.<domain>`; mandatory with `--exposure public` and mtls `required` (refused otherwise) |
 | `--mtls-cert-ttl-hours` | – | `168` | validity of issued client certificates (1–8760) |
 | `--unattended` | – | off | automatic security updates, basic firewall rules |
+| `--operator-user NAME` | – | – | together with `--operator-password-file` (both or none, otherwise usage error): creates or updates the dashboard account non-interactively with `aiployd operator set` (revokes all sessions); no setup code is printed |
+| `--operator-password-file FILE` | – | – | password file for `--operator-user`; must be a regular readable file with mode 0600 or stricter (the password appears in no argument and in no output) |
+| `--dashboard-reset` | – | off | forgotten password: revokes all dashboard sessions (`aiployd operator revoke-sessions`) and mints a new setup code, printed in the output |
 | `--non-interactive` | – | automatic without TTY | no prompts |
 | `--dry-run` | – | – | print plan, change nothing |
 | `--upgrade` | – | – | update existing installation |
@@ -161,14 +164,20 @@ egress allowlists).
 1. **Precheck.** root; operating system Debian 12/13 or Ubuntu 22.04/24.04/26.04; architecture amd64 or arm64; ports 80 and 443 free (with `--dns install` also 53); at least 20 GB free disk space; at least 2 GB RAM; reachable package sources. Otherwise abort with a clear message, without changes.
 2. **Base packages.** `ca-certificates curl gnupg git jq openssl iptables`.
 3. **Docker.** Signing key to `/etc/apt/keyrings/docker.asc`, source as deb822 file; remove competing distribution packages only if installed; `docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin`; `/etc/docker/daemon.json` with log rotation, `live-restore`, IPv6 off; enable service. Existing Docker installations are checked (version, settings) and not overwritten blindly.
-4. **Caddy.** Official package source, installation, base configuration: admin API on Unix socket `/run/caddy/admin.sock`, `skip_install_trust`, CA name `aiploy`. The environment configuration is generated later by aiployd.
+4. **Caddy.** Official package source, installation, base configuration: admin API on Unix socket `/run/caddy/admin.sock`, `skip_install_trust`, CA name `aiploy`. The bootstrap Caddyfile writes the admin address **exactly** as aiployd renders it (`admin unix///run/caddy/admin.sock`, three slashes) — a deviating spelling makes Caddy start a second admin address on the same socket file and then stop the old one, which unlinks the file: every later proxy reload fails until Caddy is restarted (found on a fresh installation, 2026-12-22). After aiployd's first reload the installer checks that the socket exists and aborts with a hand remedy when it does not. The environment configuration is generated later by aiployd.
 5. **DNS.** With `install`: install dnsmasq, disable the systemd-resolved stub listener, write `/etc/dnsmasq.d/aiploy.conf` (`address=/<domain>/<ip>`, `address=/dev.<domain>/<ip>`, `address=/prev.<domain>/<ip>`, `address=/beta.<domain>/<ip>`, `local-service`, upstream servers), open port 53 only for the LAN. With `external`: output records.
 6. **aiployd.** Create directories, download release archive and checksum, verify, install to `/usr/local/bin/aiployd`, write `/etc/aiploy/config.yaml`, enable systemd unit with hardening.
 7. **Firewall.** Apply rules for `DOCKER-USER` and `INPUT` from `/etc/aiploy/firewall.sh`; a systemd unit applies them again after every Docker start. SSH remains untouched.
 8. **Initialization.** aiployd creates database, master key, `operator` and `agent` tokens; Caddy generates the internal CA on first start; the restic repository is opened or initialized (a local directory is created, a remote URL is initialized with `restic init`). If the repository can neither be opened nor initialized, the installer aborts — a silent failure would mean that all backups are broken.
 9. **Off-host state backup (optional).** Only with `--offhost-target`: install `rsync`, write `/etc/aiploy/offhost-backup.env` (0600), install `aiploy-state-backup.sh` and its systemd units, enable the timer. The script runs `aiployd backup-state`, moves the restic passphrase out of the backup (it stays on the host), writes a SHA-256 manifest, keeps `current` and `previous` locally and on the target, mirrors both with `rsync -a --delete` and verifies the copy against the manifest. Without `--offhost-target` nothing of it is installed or enabled.
 10. **Self-test.** `aiploy selfcheck` deploys the built-in project `aiploy-selfcheck`, checks the HTTPS URL against its own CA and destroys it again. If the test fails, the installer ends with an error and a pointer to `/var/log/aiploy/install.log`.
-11. **Output.** API URL, `operator` and `agent` tokens (one-time), SHA-256 fingerprint of the root CA, DNS records for router and clients, the finished command for the agent machine.
+11. **Output.** API URL, `operator` and `agent` tokens (one-time), SHA-256 fingerprint of the root CA, DNS records for router and clients, the finished command for the agent machine. Phase D adds (only on a real run): the dashboard URL `https://ai-ploy.<domain>`; a **setup code** while no dashboard account exists (fresh installation and every re-run until the setup is done — single use, 24 h, shown once, stored hashed); after a re-run the settings the database overrides, read-only (`aiployd settings show`); and the **host line** for attaching this host from another dashboard (it contains the operator token and goes only into the operator's terminal):
+
+```
+aiploy-host: domain=<domain> api=https://api.<domain> fingerprint=sha256:<hex> operator=<operator token>
+```
+
+Whether a setup code is printed is decided with the bootstrap operator token over `GET /v1/health` (field `dashboard.account`). When the bootstrap tokens were rotated, the installer cannot learn it, mints no code blindly and says so — a code is then minted by hand on the host (`aiployd operator setup-code`). With `--operator-user`/`--operator-password-file` the account is set without a code; `--dashboard-reset` always prints a fresh code. The installer never touches settings that the database overrides.
 
 ### Idempotency, Upgrade, Uninstall
 
@@ -235,7 +244,7 @@ enroll.<domain>     A  <host-ip>   (mTLS enrollment, phase C2)
 *.beta.<domain>     A  <host-ip>
 ```
 
-A single wildcard `*.<domain>` is not enough because a wildcard covers only one label level.
+A single wildcard `*.<domain>` is not enough because a wildcard covers only one label level. The dashboard is served as `https://ai-ploy.<domain>` and is covered by `*.<domain>`.
 
 ## CA Distribution to Humans
 

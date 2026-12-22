@@ -3,7 +3,10 @@
 Reference: `docs/intent/dashboard.md` (confirmed intent), `docs/plan/phaseD.md` (plan),
 `docs/spec/02-agenten-api.md` (API), `docs/spec/06-sicherheit.md` (security)
 
-Status: **draft of 2026-12-22 — planned, nothing is implemented.** Where this
+Status: **implemented on 2026-12-22 (Phase D, `docs/plan/phaseD.md`; results per
+verification id in `docs/plan/verifikation.md`).** Open: the GitHub App
+registration over the manifest flow (§4.8) waits on the spike S-D1 — the form
+for app id and private key works (`PUT /v1/github-app`). Where this
 specification extends the REST API, it uses the base URL, authentication, error format
 and audit log of spec 02. The dashboard itself is reachable at `https://ai-ploy.<domain>`.
 
@@ -166,7 +169,7 @@ Validation is the one of `config.Validate` (ranges, enumerations). An invalid va
 configuration of **every** site. A wrong switch cuts the operator off from the platform,
 and the switch is untested against a real domain. It therefore runs like this:
 
-1. **Preconditions** on the resulting combination (otherwise `409 invalid_setting` with
+1. **Preconditions** on the resulting combination (otherwise `400 invalid_setting` with
    the reason): `exposure: public` requires `tls_mode: acme`, `mtls_mode: required` and
    `mtls_enroll_cidrs`; `tls_mode: acme` requires `acme_email`. `public` additionally
    requires at least one active client certificate (`409 client_certificate_missing`,
@@ -182,7 +185,13 @@ and the switch is untested against a real domain. It therefore runs like this:
 3. **Confirmation through the new configuration.** The dashboard page polls
    `GET /settings/pending` and offers confirm and revert. A confirmation only counts if
    the browser reaches the daemon under the new configuration — that is the proof that
-   the platform is still reachable.
+   the platform is still reachable. Technically the switched render stamps a random
+   `generation` (`settings_pending.generation`) as the header
+   `X-Aiploy-Proxy-Generation` on **both** operator sites (`ai-ploy.<domain>` and
+   `api.<domain>`); confirm compares exactly this header. A confirm without the marker
+   (for example after a Caddy restart, which loses the marker) is `409 pending_settings`
+   with audit `settings.pending_reloaded`: the pending configuration is loaded again and
+   the operator confirms again. The persisted Caddyfile never carries a marker.
 4. **Automatic revert.** A timer in the daemon reverts at the deadline when no
    confirmation arrived: previous values restored, previous configuration loaded again,
    audit `settings.reverted`. At daemon start a leftover pending switch is reverted
@@ -435,7 +444,7 @@ installer prints a setup code only while it does not).
 
 ## 5. Data model (SQLite)
 
-Appended migrations, one per feature; schema version 6 is the current one.
+Appended migrations, one per feature; schema version 10 is the current one.
 
 | Version | Name | Tables |
 |---|---|---|

@@ -62,6 +62,10 @@ Domain and CA of the client are in `~/.config/aiploy/config.json`
 - In `beta` you as an agent must not destroy anything and must not set
   secrets — that is operator territory (a `403` is correct, do not work
   around it).
+- `production` is operator only: every production route answers `403`
+  and production does not appear in any list. Do not create, deploy or
+  inspect it (rollouts happen from the operator's dashboard over stable
+  tags); nothing changes for dev, preview and beta.
 - `preview`/`beta` run towards the target state via the reconciler
   automatically; a broken commit is automatically rolled back to the last
   good state. A manual rollback pins the environment until the target

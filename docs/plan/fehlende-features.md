@@ -48,11 +48,19 @@ decided (not now, ADR 0002), C6 is verified live against a real GitHub App.
 Open operator step: the signing key for the first signed release. Not yet released;
 nothing of Phase C is pushed.
 
+**Status 2026-12-22: Phase D is implemented** (spikes, design review, Passes 1–4,
+installer, docs; live verified on test-03, test-04 attached) — the dashboard as an
+operable operator panel, production (A1) as the operator-only fourth environment, the
+ACME/reachability switch (A2) as the guarded switch, settings with live precedence,
+logs/audit/metrics, attached hosts, the installer flags. Open: the GitHub App
+registration over the manifest flow (D7) waits on the spike S-D1 (operator's browser);
+the form for app id and key works. Results per id: `docs/plan/verifikation.md`.
+
 ---
 
 ## Phase A — Production Preparation (P0)
 
-### A1. Production Environment on Own Server (L) — DEFERRED (20.12.2026), REACTIVATED 22.12.2026 IN CHANGED FORM
+### A1. Production Environment on Own Server (L) — DEFERRED (20.12.2026), REACTIVATED 22.12.2026 IN CHANGED FORM — IMPLEMENTED (Phase D, 22.12.2026)
 
 - **Change (22.12.2026):** production is built in the **same instance** as the fourth
   environment of a project, protected by roles (agents have no rights there); further
@@ -79,7 +87,7 @@ nothing of Phase C is pushed.
   `https://<project>.<domain>`; previous state reachable via rollback.
 - **Dependencies:** Needs A5 (CI/release) for reproducible installations on server 3.
 
-### A2. ACME Live + DNS-01 (M) — DEFERRED (20.12.2026), REACTIVATED 22.12.2026 IN CHANGED FORM
+### A2. ACME Live + DNS-01 (M) — DEFERRED (20.12.2026), REACTIVATED 22.12.2026 IN CHANGED FORM — the switch is IMPLEMENTED (Phase D), the live ACME test stays open
 
 - **Change (22.12.2026):** ACME (`tls_mode`) and the reachability (`exposure`) become a
   switch in the dashboard with confirmation and automatic revert. It stays untested
@@ -428,16 +436,27 @@ Plan, spikes and decisions: `docs/plan/phaseC.md`; results per id:
 Plan: `docs/plan/phaseD.md`; intent: `docs/intent/dashboard.md`;
 contract: `docs/spec/07-dashboard.md`.
 
-- **Dashboard** — planned since 2026-12-22 as an **operable operator panel** (no longer
-  read-only) under `ai-ploy.<domain>`: projects and environments, values and secrets,
-  GitHub connection, production over stable tags, attached hosts, logs and metrics.
-  It also carries the reactivated A1 (production) and A2 (the ACME switch).
-- **Multiple users / finer roles** instead of only operator/agent/project-scoped —
-  stays optional; the dashboard has exactly one operator account.
-- **Metrics/log export** — display and file export (CSV/JSON) in the dashboard are part
-  of the dashboard plan; a Prometheus endpoint and log shipping stay optional.
-- **Cluster mode** (multiple hosting hosts) — not built; further hosts are attached to
-  the dashboard as independent installations instead.
+**Status 2026-12-22: implemented** — D1–D8 are done and live verified (test-03,
+test-04 attached); the verification rows OPS-09, OPS-11 to OPS-13, SEC-17, SEC-18
+and FEAS-11 are in `docs/plan/verifikation.md`. Open: the registration of the
+GitHub App over the manifest flow (item 1 below) waits on the spike S-D1 — the
+form for app id and private key works (`PUT /v1/github-app`), and the automatic
+resolution of the installation at project creation, verify and deployment is
+implemented.
+
+1. **Dashboard** — **implemented** as an **operable operator panel** (no longer
+   read-only) under `ai-ploy.<domain>`: projects and environments, values and secrets,
+   GitHub connection, production over stable tags, attached hosts, logs and metrics,
+   settings with the guarded switch. Open sub-item: the manifest-flow registration
+   (S-D1, operator's browser). It also carried the reactivated A1 (production) and
+   A2 (the ACME switch).
+2. **Multiple users / finer roles** instead of only operator/agent/project-scoped —
+   stays optional; the dashboard has exactly one operator account.
+3. **Metrics/log export** — display and file export (CSV/JSON) in the dashboard are
+   implemented (`/v1/metrics/*`, log and audit downloads); a Prometheus endpoint and
+   log shipping stay optional.
+4. **Cluster mode** (multiple hosting hosts) — not built; further hosts are attached to
+   the dashboard as independent installations instead (implemented, at most 32).
 
 ---
 
@@ -463,3 +482,5 @@ from this and remains active** — it is planned and tested against the local do
 **In planning (22.12.2026):** the dashboard of Phase D with production (A1) and the
 ACME switch (A2) in changed form — intent `docs/intent/dashboard.md`, order and lanes
 in `docs/plan/phaseD.md`, contract in `docs/spec/07-dashboard.md`.
+**Implemented (22.12.2026):** Phase D Passes 1–5 lane J; open: the manifest
+registration of the GitHub App (S-D1).

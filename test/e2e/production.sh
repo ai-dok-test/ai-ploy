@@ -93,6 +93,10 @@ cleanup_previous_run(){
   for p in $(docker ps -a --filter label=com.docker.compose.project --format '{{.Label "com.docker.compose.project"}}' 2>/dev/null | grep "^aiploy-$PROJ" | sort -u); do
     docker compose -p "$p" down --remove-orphans --timeout 3 >/dev/null 2>&1
   done
+  # The checkouts of the previous run keep their old remote in .git/config:
+  # a new project row with the same name would fetch from the stale URL
+  # (found live: the releases call answered 424 for the removed repo).
+  rm -rf "/var/lib/aiploy/work/$PROJ"
   docker network ls --format '{{.Name}}' 2>/dev/null | grep "$PROJ" | while read -r n; do docker network rm "$n" >/dev/null 2>&1; done
   docker volume ls -q --filter label=com.docker.compose.project 2>/dev/null | grep "^aiploy-$PROJ" | while read -r v; do docker volume rm "$v" >/dev/null 2>&1; done
   python3 - <<PY 2>/dev/null
@@ -161,10 +165,10 @@ api POST "/projects/$PROJ/environments/production/rollback" "$AGENT" '{"to":"pre
 api POST "/projects/$PROJ/environments/production/deployments" "$AGENT" '{"ref":"main"}'; expect "$CODE" 403 "agent deploy production 403 (not 409)"
 api POST "/projects/$PROJ/environments/production/reconcile" "$AGENT" '{}'; expect "$CODE" 403 "agent reconcile production 403"
 api GET "/projects/$PROJ" "$AGENT"; expect "$CODE" 200 "agent get project"
-AGENVS=$(jget "[e['env'] for e in d['environments']]")
+AGENVS=$(jget "[e['env'] for e in d['project']['environments']]")
 printf '%s' "$AGENVS" | grep -q production && bad "agent sees production in project: $AGENVS" || ok "agent project view has no production ($AGENVS)"
 api GET "/projects/$PROJ" "$OPER"; expect "$CODE" 200 "operator get project"
-OPENVS=$(jget "[e['env'] for e in d['environments']]")
+OPENVS=$(jget "[e['env'] for e in d['project']['environments']]")
 printf '%s' "$OPENVS" | grep -q production && ok "operator project view shows production" || bad "operator project view lacks production ($OPENVS)"
 
 echo "== Releases: nur stabile Tags, neueste zuerst (annotiert, peeled)"

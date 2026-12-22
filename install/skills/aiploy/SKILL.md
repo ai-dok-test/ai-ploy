@@ -6,7 +6,9 @@ description: Deploy web apps via the ai-ploy platform (MCP tools aiploy_*). Use 
 # Operating ai-ploy
 
 The platform is operated entirely via the MCP tools `aiploy_*`
-(no dashboard, no SSH to the hosting machine).
+(no dashboard, no SSH to the hosting machine). The operator panel
+(`https://ai-ploy.<domain>`) is for the human operator only — agents work
+over MCP/CLI/API.
 
 ## Tools
 
@@ -114,6 +116,11 @@ health:
   the last good state; the environment stays `ready` but shows
   `last_error`. After 3 failed attempts for the same SHA the reconciler
   stops.
+- **production is operator only.** Agents get `403 forbidden` on every
+  production route and production is invisible to them (omitted from
+  lists and status). Do not try to create, deploy or inspect it; rollouts
+  there happen through stable tags (`v` + numbers only) promoted by the
+  operator from the dashboard. Nothing changes for dev, preview and beta.
 - A manual rollback in preview/beta **pins**: the reconciler only
   deploys again once the target state (main HEAD or newest beta tag)
   changes. `drift: true` in `aiploy_env_status` means: not running on
@@ -135,7 +142,7 @@ health:
 | `start_failed` | Read startup output (`stream=build` contains up output) |
 | `health_check_failed` | Health path/timing in `aiploy.yaml`, run logs |
 | `ref_not_allowed` | Do not choose your own ref in preview/beta |
-| `forbidden` | Action is operator-only (e.g. destroy beta) |
+| `forbidden` | Action is operator-only (e.g. destroy beta; always production) |
 | `quota_exceeded` / `rate_limited` | Wait, do not keep polling |
 
 ## Direct API (if MCP is missing)

@@ -17,10 +17,22 @@ Reference: `docs/spec/01-systemarchitektur.md`, `docs/spec/02-agenten-api.md`
 | `backups` | `id`, `environment_id`, `volume_name`, `snapshot_id`, `size_bytes`, `kind`, `created_at` |
 | `reconcile_state` | `environment_id`, `last_checked_at`, `next_retry_at`, `attempts`, `blocked` |
 | `audit_log` | `id`, `ts`, `token_id`, `action`, `resource`, `status`, `ip`, `detail` |
+| `settings_pending` | `id` (always 1), `generation` (random marker the switched render stamps), `changes`, `previous`, `confirm_until`, `created_at` — the pending guarded switch (spec 07 §4.1.2, v8) |
+| `dashboard_operator` | `id` (always 1), `username`, `password_hash` (argon2id PHC), timestamps — the single dashboard account (v7) |
+| `dashboard_sessions` | `id_hash` (only the SHA-256 of the session id), `operator_id`, `csrf`, `ip`, `created_at`, `last_seen_at`, `expires_at`, `revoked_at` (v7) |
+| `dashboard_setup_codes` | `id`, `hash`, `created_at`, `expires_at`, `used_at` — one-time setup codes (v7) |
+| `hosts` | `id`, `name`, `domain`, `ca_pem`, `token_enc`, `remote_token_id`, `client_cert`, `client_key_enc`, `mtls`, timestamps, `last_error` — the attached hosts (v9) |
+| `metrics_samples` | `resolution`, `scope`, `key`, `ts`, CPU/memory/limits/pids/disk columns, `extra`; primary key `(resolution, scope, key, ts)` (v10) |
+
+`environments.kind` accepts `production` as the fourth kind; the unique constraint
+`(project, kind, branch)` already holds exactly one production environment per project
+(no migration). The `dashboard` operator token is a normal row in `tokens` (role
+`operator`, name `dashboard`); its secret is stored encrypted in `credentials` (scope
+`platform`, kind `dashboard_token`).
 
 Secrets are encrypted with XChaCha20-Poly1305 and a dedicated nonce per value; the key lives in `/var/lib/aiploy/master.key` (32 bytes, mode 0600, root). Token secrets are stored only as a SHA-256 hash.
 
-Migrations are forward-only SQL embedded in the binary. Before every migration, `aiploy.db` is copied to `aiploy.db.bak-<version>`.
+Migrations are forward-only SQL embedded in the binary. Before every migration, `aiploy.db` is copied to `aiploy.db.bak-<version>`. Schema version 10 is the current one; Phase D appended v7 (`dashboard`), v8 (`settings` — amended before any database applied it with `generation` and `CHECK (id = 1)`), v9 (`hosts`) and v10 (`metrics_samples`); a test pins `migrations[i].Version == i+1`. `aiployd backup-state` includes the new tables (they live in the database); a restored backup keeps the dashboard account, the settings and the attached hosts.
 
 ## States of an environment
 
@@ -45,6 +57,15 @@ ready ──restore (beta)──▶ restoring ──▶ ready
 | `destroying` | Containers are being removed |
 | `destroyed` | Containers are removed; volumes are `retained` until `purge_after` |
 | `restoring` | A beta backup is being restored |
+
+`production` follows the same state machine, but nothing about it runs
+automatically: the reconciler skips it, a destroy by TTL never happens (the
+cleanup leaves production alone), the monitor alarms but never rolls back, a
+cancel never queues a rollback, and only a promote or a rollback of the
+operator changes what runs there (spec 07 §4.3). A production rollback goes
+only to a deployment that succeeded in production and pins the environment
+until the next promote; a failed promote with blue-green keeps the old slot
+serving.
 
 Additionally: `pinned_sha` (environment intentionally runs an older state), `last_error` (last error, even if the environment is `ready` again), `blocked` (reconciler gave up after three failed attempts).
 
@@ -129,6 +150,7 @@ Activity is a deployment, a secret change or a manual rollback. Status queries d
 | `dev` | 7 days without activity → destroy; keep volumes 7 days, then delete |
 | `preview` | 14 days without a new commit on `main` → destroy; keep volumes 7 days |
 | `beta` | never destroyed automatically; volumes remain until explicit deletion |
+| `production` | never cleaned up; no TTL; the cleanup sweep leaves it alone; backups daily and before every promote |
 
 The reconciler re-creates `preview` as soon as a commit on `main` appears again. A destroyed `dev` is re-created only by the agent.
 

@@ -29,6 +29,10 @@ aiploy_backup_list, aiploy_backup_create, aiploy_backup_restore).
 - Secrets never go into the repo and never into answers; only via
   `aiploy_secret_set`. Destroying beta, beta secrets and backups are
   operator matters (403 is correct).
+- **production is operator only**: agents get 403 on every production
+  route and it is omitted from every list — do not create, deploy or
+  inspect it; rollouts happen from the operator's dashboard over stable
+  tags.
 - Only report success once the URL was verified successfully with curl
   against the CA file from `~/.config/aiploy/config.json`
   (`<url>/healthz` must return `ok`).

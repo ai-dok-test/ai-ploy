@@ -5,8 +5,8 @@ independently create projects and environments via API, deploy docker-compose st
 and receive a working HTTPS URL per environment. Humans do not click along.
 
 Environments: `dev` (agent decides), `preview` (follows `main` via reconciler),
-`beta` (follows the newest `v*-beta.*` tag). Production follows later on its own
-server — agents never get there.
+`beta` (follows the newest `v*-beta.*` tag), `production` (follows stable tags —
+rolled out by the operator from the dashboard; agents never get there).
 
 ## Architecture in one sentence
 
@@ -102,11 +102,40 @@ AIPLOY_BINARY=dist-release/aiployd-amd64 bash install/install-host.sh --domain t
 | development of a branch | `https://<project>.dev-<slug>.<domain>` | branch of the environment (agent) |
 | preview | `https://<project>.prev.<domain>` | HEAD of `main` (reconciler) |
 | beta | `https://<project>.beta.<domain>` | newest `v*-beta.*` tag (reconciler) |
+| production | `https://<project>.<domain>` | newest stable tag `^v[0-9]+(\.[0-9]+)*$` (operator promote) |
 | CA | `https://ca.<domain>/root.crt` | root CA of the platform |
 | API | `https://api.<domain>/v1` | agent API |
+| Dashboard | `https://ai-ploy.<domain>` | operator panel (one account) |
 
 Each environment is a docker-compose stack from the repository (`compose.yaml` plus
 `aiploy.yaml` for web service, port and health check).
+
+## Dashboard (operator panel)
+
+The hosting host serves an operator panel at `https://ai-ploy.<domain>`
+(loopback listener `dashboard_listen`, default `127.0.0.1:8082`, empty = off).
+One account; every action runs over the REST API and appears in the audit
+log. First login with the **one-time setup code** the installer prints while
+no account exists (single use, 24 h); password reset and a fresh code with
+`--dashboard-reset` or `aiployd operator setup-code` on the host.
+
+```bash
+aiployd operator setup-code --ttl 24h                       # one-time code, shown once
+aiployd operator set --user ops --password-file secret.pw   # non-interactive account
+aiployd operator revoke-sessions                            # end every session
+```
+
+The panel covers projects and environments (deploy, rollback, secrets, logs,
+backups), production (promote a stable tag, rollback, backups), settings with
+the guarded switch for TLS/exposure/mTLS (confirmation through the switched
+configuration, automatic revert), platform logs, audit with filters and
+exports, metrics, and the GitHub App registration (registration over the
+manifest flow is pending the spike S-D1 — the form for app id and private key
+works). Further hosting hosts are **attached** as independent installations
+via the host line the installer prints (`aiploy-host: domain=… api=…
+fingerprint=… operator=…`); at most 32. Agents keep working over MCP, CLI and
+API only — they have no access to production (403, invisible). Details:
+`docs/spec/07-dashboard.md`, runbook section "Dashboard (phase D)".
 
 ## Security in brief
 
@@ -130,6 +159,10 @@ Each environment is a docker-compose stack from the repository (`compose.yaml` p
 - Optional egress allowlist per stack (`egress.allow` in `aiploy.yaml`) and
   volume quotas (`volumes.<key>.size`) that block deployments of an
   environment whose volume is over its quota.
+- Dashboard: one operator account, setup only with a one-time code from the
+  host, argon2id, lockout, `__Host-` session cookie with CSRF and `Origin`
+  check, strict CSP without inline code; the guarded switch limits a wrong
+  TLS/exposure/mTLS change to the time until its automatic revert.
 
 Details: `docs/spec/06-sicherheit.md`, `docs/plan/phaseC.md`.
 
@@ -139,13 +172,14 @@ Details: `docs/spec/06-sicherheit.md`, `docs/plan/phaseC.md`.
 |---|---|
 | [`docs/intent/ai-ploy.md`](docs/intent/ai-ploy.md) | Confirmed intent and v1 scope |
 | [`docs/adr/0001-plattform-basis.md`](docs/adr/0001-plattform-basis.md) | Architecture decision (in-house build instead of Dokploy) |
-| [`docs/spec/`](docs/spec/) | System, agent API, data model, deployments, installer, security |
+| [`docs/spec/`](docs/spec/) | System, agent API, data model, deployments, installer, security, dashboard |
 | [`docs/plan/umsetzungsplan.md`](docs/plan/umsetzungsplan.md) | Phase plan |
 | [`docs/plan/phase0.md`](docs/plan/phase0.md) | Spike results (S1/S1b/S2) |
 | [`docs/plan/phase1-fortschritt.md`](docs/plan/phase1-fortschritt.md) | Build progress phases 1–5 with evidence |
 | [`docs/plan/verifikation.md`](docs/plan/verifikation.md) | Verification matrix with results |
 | [`docs/plan/fehlende-features.md`](docs/plan/fehlende-features.md) | Still missing features and their status (P0–P3) |
 | [`docs/plan/phaseC.md`](docs/plan/phaseC.md) | Phase C: hardening, validator in Go, mTLS — spikes, decisions, results |
+| [`docs/plan/phaseD.md`](docs/plan/phaseD.md) | Phase D: dashboard, production, settings, attached hosts — spikes, decisions, results |
 | [`docs/adr/0002-rootless-docker.md`](docs/adr/0002-rootless-docker.md) | Decision: rootless Docker evaluated, not adopted |
 | [`docs/runbook.md`](docs/runbook.md) | Operations: backup, rotation, incident response |
 | [`docs/research/`](docs/research/) | Research on Dokploy, alternatives, building blocks, agent machine |

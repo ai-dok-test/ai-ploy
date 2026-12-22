@@ -61,6 +61,32 @@ curl -fsSL <release-url>/install-agent.sh | bash -s -- \
   --token-file /path/agent-token
 ```
 
+### Dashboard Account and Installer Flags
+
+The dashboard is served at `https://ai-ploy.<domain>` and is switched on by
+default (`dashboard_listen: 127.0.0.1:8082`; empty switches it off). Until a
+dashboard account exists, the installer prints a one-time **setup code** on
+every run (valid 24 h, shown once, stored hashed) — that code is the first
+login. The account flags are optional:
+
+```bash
+# non-interactive: create or update the account (revokes all sessions)
+bash install-host.sh --domain example.com \
+  --operator-user ops --operator-password-file /root/dashboard.pw   # mode 0600 or stricter
+# forgotten password: revoke all sessions, print a fresh setup code
+bash install-host.sh --domain example.com --dashboard-reset
+```
+
+- The installer learns whether an account exists from `GET /v1/health`
+  (`dashboard.account`) using the bootstrap operator token. When the bootstrap
+  tokens were rotated, it mints no code blindly and prints a hint instead —
+  mint a code by hand: `aiployd operator setup-code`.
+- `aiployd operator set --user NAME --password-file FILE` (mode 0600 or
+  stricter) updates the account without a code and revokes every session; a
+  reset keeps the username and rotates the `dashboard` token.
+- After a re-run the installer prints the settings the database overrides,
+  read-only (`aiployd settings show`).
+
 ### Provider Auth on the Agent Machine
 
 Agent runs need a provider credential. The installer stores it in OpenCode's own
@@ -176,9 +202,10 @@ against the signed manifest.
 
 | Task | Command / Path |
 |---|---|
+| Dashboard | `https://ai-ploy.<domain>` (login with the setup code, see "Dashboard (phase D)") |
 | Platform status | `aiploy doctor` (client) or `GET /v1/health` |
 | Overview of all projects | `GET /v1/overview` (operator) |
-| Who did what? | `GET /v1/audit` (operator), retained for 180 days |
+| Who did what? | `GET /v1/audit` (operator), retained for 180 days; filters and CSV/JSON export since Phase D |
 | Is a deployment stuck? | `journalctl -u aiployd -f`, build logs under `/deployments/{id}/logs?stream=build` |
 | Stop deployments | Destroy environment: `DELETE /v1/projects/{p}/environments/{env}` |
 
@@ -325,6 +352,140 @@ AIPLOY_MONITOR_AUTO_ROLLBACK=false
 The environment variable wins over the configuration file. A value outside of
 the valid range falls back to the default.
 
+## Dashboard (phase D)
+
+The operator panel under `https://ai-ploy.<domain>` (loopback listener
+`dashboard_listen`, default `127.0.0.1:8082`, empty = off). One account;
+every action runs over the REST API under the dedicated operator token
+`dashboard` — revoking that token stops every dashboard action until a new
+setup with a setup code. Agents never use the dashboard and have no access to
+production anywhere (`403`, invisible in every list).
+
+### First login and password reset
+
+```bash
+# on the host: print a one-time setup code (invalidates earlier codes)
+aiployd operator setup-code
+# set or update the account without a code (password file 0600, revokes all sessions)
+aiployd operator set --user ops --password-file /root/dashboard.pw
+# end every session
+aiployd operator revoke-sessions
+```
+
+Open `https://ai-ploy.<domain>` → `/setup` (code, username, password) or
+`/login`. A reset (code + new password on `/setup`) keeps the username and
+revokes every session. Lockout: 5 failed logins in 15 minutes lock the account
+for 15 minutes; sessions last 12 h absolute / 60 min idle.
+
+### Settings and precedence
+
+`GET /v1/settings` (operator) shows every setting with its source;
+precedence `AIPLOY_*` environment variable > database > config file > default.
+`PUT /v1/settings` changes the runtime settings (effective in the next loop
+pass, no restart); guarded and start-up settings answer `403 setting_readonly`,
+an environment override answers `409 setting_overridden`, an invalid value
+`400 invalid_setting`. Values that can embed credentials are shown redacted
+(`monitor_webhook_url` as `***`, URL passwords as `***`); submitting the shown
+value keeps the stored one, a changed URL gets the stored password spliced in.
+`aiployd settings show` is the read-only CLI view.
+
+### The guarded switch (TLS, exposure, mTLS)
+
+`PUT /v1/settings/proxy` (`{"settings": {…}, "confirm_seconds": 180}`, 30–600 s)
+changes `tls_mode`, `exposure`, `acme_email`, `mtls_mode`, `mtls_enroll_cidrs`
+for **every** site. It loads the switched configuration into Caddy without
+writing the file; `GET /v1/settings/pending` shows the state. The
+confirmation counts only when the browser comes through the switched
+configuration (Caddy stamps a random generation marker on both operator
+sites); a Caddy restart in between loses the marker — the confirm answers
+`409`, the page reloads the pending configuration and you confirm again.
+Without a confirmation the daemon reverts at the deadline (audit
+`settings.reverted`); a leftover pending switch is reverted at daemon start.
+Preconditions are checked on the resulting combination (`400
+invalid_setting`; `exposure: public` additionally needs an active client
+certificate, `409 client_certificate_missing`). Drill: `test/e2e/guarded-switch.sh` (OPS-11, 38/38 live on test-03).
+
+### Production
+
+Production is the fourth environment (`https://<project>.<domain>`), created
+by the operator only. Source of truth are **stable tags** (`^v[0-9]+(\.[0-9]+)*$`):
+`POST /v1/projects/{p}/environments/production/promote {"tag": "v1.2.3"}` rolls a
+tag out (backup first when named volumes exist and `backup` is not `false`; a
+failed backup refuses the promote). Promoting the same tag again is idempotent
+(200). `POST …/rollback {"to": "previous" | "<sha>"}` goes only to states that
+succeeded in production and pins the environment until the next promote.
+Nothing is automatic: no reconciler, no TTL, the monitor alarms
+(`monitor.degraded`) but never rolls back, a cancel never rolls back.
+`POST …/deployments` and `…/reconcile` answer `409 ref_not_allowed` for
+everyone. Backups run daily and before every promote (`GET/POST
+…/production/backups`, restore operator only). `access_mode: public` exists
+only for production on a public instance.
+
+| Task | Command / Path |
+|---|---|
+| Stable tags of a project | `GET /v1/projects/{p}/releases` |
+| Roll out / roll back | `POST /v1/projects/{p}/environments/production/promote` / `/rollback` (operator) |
+| Production backups | `GET/POST /v1/projects/{p}/environments/production/backups`, restore via `/backups/{id}/restore` |
+
+**Requirement: run production blue-green.** A failed promote on the in-place
+path (a stack that is not blue-green eligible, or `AIPLOY_BLUE_GREEN=false`)
+leaves the half-started new stack running — the automatic rollback of the
+platform does not apply to production. Only the blue-green path keeps the
+previous release serving when a promote fails. A reserved project name gets
+no production environment (its URL would collide with a platform host).
+
+### Attached hosts
+
+Every further host is a complete, independent installation (own one-liner,
+CA, database, domain). The installer prints a **host line** — it contains the
+operator token of that host and goes only into the operator's terminal:
+
+```
+aiploy-host: domain=<domain> api=https://api.<domain> fingerprint=sha256:<hex> operator=<operator token>
+```
+
+Attach it in the dashboard (or `POST /v1/hosts` with the line as body): the
+dashboard fetches the root over `http://ca.<domain>/root.crt`, compares the
+fingerprint, verifies the pasted operator token via `GET /whoami` and — on
+hosts with `mtls_mode: required` — needs an `enroll_token` minted **there for
+the pasted operator token**; the dashboard then enrolls a second certificate
+for its dedicated token `dashboard@<domain of this host>`. The pasted token is
+not stored — revoke it on the host afterwards. At most 32 hosts; the health
+check runs every 60 s and only marks a host; `DELETE /v1/hosts/{id}` detaches
+and revokes the dedicated token remotely (best effort). Settings of attached
+hosts are read-only in the dashboard; GitHub registration and the operator
+account exist only on the local host.
+
+### Public operation with a browser certificate
+
+With `exposure: public` the dashboard site requires a client certificate in
+addition to the password. Mint an enrollment token (dashboard or
+`aiploy mtls enroll-token`), enroll on the operator's machine
+(`aiploy mtls enroll`), then build a PKCS#12 bundle and import it into the
+browser by hand:
+
+```bash
+openssl pkcs12 -export -out dashboard.p12 \
+  -inkey ~/.config/aiploy/client.key -in ~/.config/aiploy/client.crt
+# import dashboard.p12 in the browser (certificates → personal), then delete it
+```
+
+The guarded switch refuses `exposure: public` until at least one client
+certificate is enrolled (`409 client_certificate_missing`). ACME stays
+HTTP-01 only and untested until a real domain exists.
+
+### Troubleshooting: "Caddy admin socket fehlt"
+
+`GET /v1/health` reports `caddy: "admin socket fehlt"` when
+`/run/caddy/admin.sock` is missing. Causes: the bootstrap Caddyfile spelled the
+admin address differently than aiployd renders it (fixed 2026-12-22 — the
+installer now writes `admin unix///run/caddy/admin.sock`, identical to the
+render, and checks the socket after aiployd's first reload), or Caddy is not
+running. Remedy: `systemctl restart caddy` — Caddy then starts from the
+persisted Caddyfile (admin address and routes); if the routes are stale,
+restart `aiployd` as well, whose first reload re-renders them. Then re-run the
+installer if the socket check failed during an upgrade.
+
 ## Backup and Restoration
 
 Back up three things separately:
@@ -334,8 +495,9 @@ Back up three things separately:
    /usr/local/bin/aiployd backup-state /path/backup-YYYYMMDD
    chmod -R go-rwx /path/backup-YYYYMMDD   # contains keys!
    ```
-2. **beta volumes:** via the API (`POST …/environments/beta/backups`, operator)
-   in addition to the daily job; repository under `/var/lib/aiploy/backups/restic`,
+2. **beta and production volumes:** via the API (`POST …/environments/{env}/backups`,
+   operator) in addition to the daily job; production additionally before every promote;
+   repository under `/var/lib/aiploy/backups/restic`,
    passphrase in `/etc/aiploy/restic-passphrase` (back up separately!).
 3. **Project data** outside the platform (Git repos on GitHub): dev/preview
    can be redeployed at any time.
@@ -799,14 +961,17 @@ There is no revocation for a private root. Rotation means:
 7. Check beta backups from the restic repository (`restic check`), rotate
    passphrase if it was on the host.
 
-## Known Limits (as of v0.1.2)
+## Known Limits (as of 2026-12-22)
 
-- production is not part of this platform (own server, later).
-- No dashboard; operations via API/CLI/MCP.
+- production runs on the same instance as the operator-only fourth environment
+  (agents excluded); the original A1 machine boundary no longer applies.
+- The dashboard has exactly one operator account; the audit shows "dashboard"
+  plus the source address, not a person.
 - preview/beta deployments run in place (blue-green covers only the web
-  service of an eligible stack), so a switch can be a brief interruption.
-- ACME mode (`--tls acme`) uses HTTP-01; for domains not publicly reachable
-  use internal mode.
+  service of an eligible stack), so a switch can be a brief interruption;
+  production should always run blue-green (see above).
+- ACME mode (`tls_mode: acme`) uses HTTP-01 and is untested against a real
+  domain; for local domains use internal mode.
 - One Docker network per environment: with Docker's default address pools a host runs
   out of networks at roughly 30 environments (`all predefined address pools have been
   fully subnetted`, observed on test-03 on 20.12.2026). Destroy unused environments or

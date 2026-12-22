@@ -11,7 +11,7 @@ A self-hosted hosting platform through which AI coding agents independently crea
 ## Users
 
 You as operator and reviewer. The agents are the operators; humans do not click.
-One exception since 2026-12-22: the operator works in the dashboard (`intent/dashboard.md`) — projects, environments, credentials, production, hosts.
+One exception since 2026-12-22: the operator works in the dashboard (`intent/dashboard.md`) — projects, environments, credentials, production, hosts. **The exception is real since Phase D (implemented 2026-12-22):** the dashboard runs under `ai-ploy.<domain>` with one operator account.
 
 ## Why now
 
@@ -36,8 +36,8 @@ Installed on two fresh Debian/Ubuntu machines via a one-liner:
 
 ## Not included (v1)
 
-- production (later, on its own server; planned since 2026-12-22 for the same instance with role protection — `intent/dashboard.md`)
-- Dashboard for humans (added on 2026-12-22 as an operable operator panel — `intent/dashboard.md`)
+- production (later, on its own server; **since Phase D (2026-12-22) implemented for the same instance** with role protection — `intent/dashboard.md`, spec 07)
+- Dashboard for humans (added on 2026-12-22 as an operable operator panel — **implemented with Phase D**; `intent/dashboard.md`)
 - Multiple users
 - Webhooks
 - Cluster and scaling
@@ -50,7 +50,7 @@ Installed on two fresh Debian/Ubuntu machines via a one-liner:
 | development | `<project>.dev.<domain>` | Branch of the agent's choice | Agent |
 | preview | `<project>.prev.<domain>` | HEAD of `main` | Reconciliation, agent only triggers |
 | beta | `<project>.beta.<domain>` | newest tag `v*-beta.*` | Reconciliation, agent only triggers |
-| production (later) | `<project>.<domain>` | newest stable tag | Human |
+| production (since Phase D, 2026-12-22) | `<project>.<domain>` | newest stable tag | Human |
 
 Ladder: dev → preview → beta → production. The higher the stage, the less the agent may decide.
 
