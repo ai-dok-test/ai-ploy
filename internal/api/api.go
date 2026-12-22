@@ -555,6 +555,8 @@ func (s *Server) Handler() http.Handler {
 	s.registerProductionRoutes(mux)
 	s.registerLogsRoutes(mux)
 	s.registerMetricsRoutes(mux)
+	// Phase D, Pass 3: attached hosts.
+	s.registerHostsRoutes(mux)
 	s.handlerOnce.Do(func() { s.handler = mux })
 	return s.handler
 }
