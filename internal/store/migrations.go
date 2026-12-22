@@ -120,12 +120,17 @@ var migrations = []migration{
 		// Live configuration (phase D, spec 07 §4.1): the settings set over
 		// the API (precedence: AIPLOY_* environment variable > this table >
 		// config file > default) and the pending guarded switch of the proxy
-		// configuration (changes, previous values, deadline).
+		// configuration (changes, previous values with their previous
+		// source, deadline). At most one switch is pending at a time (the
+		// id is fixed to 1); generation is a random value the switched
+		// Caddy configuration stamps on the operator-facing sites, so that
+		// a confirmation provably came through the switched configuration
+		// (design review of 2026-12-22).
 		Version: 8,
 		Name:    "settings",
 		Stmts: []string{
 			`CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)`,
-			`CREATE TABLE IF NOT EXISTS settings_pending(id INTEGER PRIMARY KEY, changes TEXT NOT NULL, previous TEXT NOT NULL, confirm_until TEXT NOT NULL, created_at TEXT NOT NULL)`,
+			`CREATE TABLE IF NOT EXISTS settings_pending(id INTEGER PRIMARY KEY CHECK (id = 1), generation TEXT NOT NULL, changes TEXT NOT NULL, previous TEXT NOT NULL, confirm_until TEXT NOT NULL, created_at TEXT NOT NULL)`,
 		},
 	},
 }

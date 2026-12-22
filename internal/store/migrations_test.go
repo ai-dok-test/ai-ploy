@@ -755,6 +755,13 @@ func TestMigrationV7V8DashboardSettings(t *testing.T) {
 	if _, err := st2.db.Exec(`INSERT INTO dashboard_operator(id, username, password_hash, created_at, updated_at) VALUES(2, 'second', 'x', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`); err == nil {
 		t.Fatal("a second operator account must be refused by the schema")
 	}
+	// At most one pending guarded switch (the id is fixed to 1).
+	if _, err := st2.db.Exec(`INSERT INTO settings_pending(id, generation, changes, previous, confirm_until, created_at) VALUES(1, 'g', '{}', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatalf("pending row: %v", err)
+	}
+	if _, err := st2.db.Exec(`INSERT INTO settings_pending(id, generation, changes, previous, confirm_until, created_at) VALUES(2, 'g', '{}', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`); err == nil {
+		t.Fatal("a second pending switch must be refused by the schema")
+	}
 	// The versions are contiguous 1..n in order.
 	for i, m := range migrations {
 		if m.Version != i+1 {

@@ -440,7 +440,7 @@ Appended migrations, one per feature; schema version 6 is the current one.
 | Version | Name | Tables |
 |---|---|---|
 | v7 | `dashboard` | `dashboard_operator(id INTEGER PRIMARY KEY CHECK (id = 1), username TEXT UNIQUE, password_hash TEXT, created_at, updated_at)`; `dashboard_sessions(id_hash TEXT PRIMARY KEY, operator_id INTEGER, csrf TEXT, ip TEXT, created_at, last_seen_at, expires_at, revoked_at TEXT DEFAULT '')`; `dashboard_setup_codes(id TEXT PRIMARY KEY, hash TEXT, created_at, expires_at, used_at TEXT DEFAULT '')` |
-| v8 | `settings` | `settings(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)`; `settings_pending(id INTEGER PRIMARY KEY, changes TEXT NOT NULL, previous TEXT NOT NULL, confirm_until TEXT NOT NULL, created_at TEXT NOT NULL)` |
+| v8 | `settings` | `settings(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)`; `settings_pending(id INTEGER PRIMARY KEY CHECK (id = 1), generation TEXT NOT NULL, changes TEXT NOT NULL, previous TEXT NOT NULL, confirm_until TEXT NOT NULL, created_at TEXT NOT NULL)` — `generation` is the random value the switched configuration stamps (design review, `docs/plan/phaseD.md` §2) |
 | v9 | `hosts` | `hosts(id TEXT PRIMARY KEY, name TEXT UNIQUE, domain TEXT, ca_pem TEXT, token_enc BLOB, remote_token_id TEXT, client_cert TEXT DEFAULT '', client_key_enc BLOB, mtls INTEGER DEFAULT 0, created_at TEXT, last_check_at TEXT DEFAULT '', last_error TEXT DEFAULT '')` |
 | v10 | `metrics` | `metrics_samples(resolution TEXT, scope TEXT, key TEXT, ts TEXT, cpu_avg REAL, cpu_max REAL, mem_avg INTEGER, mem_max INTEGER, mem_limit INTEGER, pids INTEGER, disk INTEGER, disk_limit INTEGER, extra TEXT, PRIMARY KEY(resolution, scope, key, ts))` |
 

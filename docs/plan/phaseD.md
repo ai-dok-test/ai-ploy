@@ -108,6 +108,80 @@ with the same potential.
   dashboard is built only if S-D1 succeeds, the form for app id and key stays in any
   case.
 
+**Design review (oracle) of §2, §4.1.2 and §7, 2026-12-22 — binding for the lanes.**
+The review confirmed the direction and found five blockers before any code existed;
+each is a rule below, the lane that implements it is in brackets.
+
+- *Dashboard site and stamps.* The site `ai-ploy.<domain>` is rendered like the API
+  site with `header_up` (overwrite) for `X-Real-IP {remote_host}`, both
+  `X-Aiploy-Client-*` headers and the generation marker; a bare `reverse_proxy` would
+  pass a browser-supplied `X-Real-IP` on (forged audit addresses, the per-IP limit of
+  the login bypassed). `dashboard_listen` is validated as loopback-or-empty like
+  `enroll_listen`. [G]
+- *Proof of the confirmation.* The switched configuration stamps a random
+  `generation` (`settings_pending.generation`, migration v8 amended before any
+  database applied it) on **both** operator-facing sites — `ai-ploy.<domain>` and
+  `api.<domain>`, so that a host with `dashboard_listen: ""` can confirm over the API
+  and a Caddy restart (which loses the marker) can never count as a confirmation.
+  The render without a pending switch deletes the header (`header_up
+  -X-Aiploy-Proxy-Generation`). A confirm without the marker is `409`, loads the
+  pending configuration again and asks to confirm again. [G]
+- *One loader, one mutex.* Every Caddy load goes through one serialized path that
+  covers snapshot → render → `/load` → persist; switch, confirm, revert and the timer
+  take the same mutex. While a switch is pending no path writes the Caddyfile
+  (`proxy.Reload` persists today after a 2xx load and when Caddy is down — a route
+  refresh inside the window would put the switched configuration on disk). The
+  pending overlay is published only after a successful load. [A sets the hook
+  `reloadProxy`, G implements]
+- *Pending values are a render-only overlay.* API handlers and loops keep reading the
+  confirmed configuration until the confirmation (otherwise an environment created
+  during a pending `public → lan` window would stay unprotected after the revert, or
+  `auth()` would enforce an mTLS mode Caddy does not run). Only `proxy.Render` sees
+  the overlay. `GET /settings` shows the persisted values plus `pending`. [G]
+- *State machine.* The revert restores the previous **source**: `previous` is a JSON
+  map key → `{value, had_row}`; rows the switch created are deleted, old rows
+  restored. Confirm = load → persist → one transaction whose `DELETE FROM
+  settings_pending WHERE id=1 AND generation=?` treats 0 rows as "the timer won".
+  Preconditions run the whole `config.Validate()` on the resulting configuration and
+  require an active client certificate whenever the result has `mtls_mode: required`
+  or `exposure: public`. At start a leftover row is never adopted: audit
+  `settings.reverted` (daemon restart), delete it, and let the first reload repair a
+  Caddy that still runs the switched configuration. `VerifyMTLSRendered` checks the
+  dashboard block as well. [G]
+- *In-process dispatch.* The dispatcher copies the Caddy-stamped identity headers
+  (`X-Aiploy-Client-*`, generation) into the inner request; `mtlsBindingOK` skips
+  only the token-binding equality for dispatched requests (Caddy has no CRL — a
+  revoked browser certificate must not keep the dashboard open). `Dispatch` enforces
+  the `/v1/` prefix, the method set, a clean path and the 1 MiB body limit, and
+  parses the content type with `mime.ParseMediaType`. [B, A; the one line in
+  `mtlsBindingOK` is set by the orchestrator after lane A]
+- *Account.* The setup code is consumed atomically (`UPDATE … WHERE used_at='' AND
+  expires_at>now`, one row) before the account is touched; minting a code invalidates
+  the earlier ones; a reset (and `aiployd operator set`) revokes every session **and**
+  rotates the `dashboard` token (a leaked dashboard token must not survive a password
+  reset); at most one active token named `dashboard`; a reset keeps the username.
+  argon2id (64 MiB) sits behind a gate of two concurrent verifications, an unknown
+  username runs a dummy verification with the same parameters; counters and the
+  per-IP map are bounded; the per-IP check runs before the hash (HTTP layer, Pass 4).
+  `last_seen_at` is written at most once a minute. A `401` of the inner `auth()` ends
+  the session (token revoked), it is never shown as a session expiry. [B; Pass 4 H]
+- *Pages.* The CSP gains `connect-src 'self'` (the pages poll JSON endpoints with
+  `fetch()`); every dashboard response carries `Referrer-Policy: no-referrer`,
+  `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`. No GET changes
+  state; the only exception is the GitHub return, which needs a session and a `state`
+  bound to it. Two `__Host-` cookies (session and CSRF pre-session), rotated on
+  login, setup and reset. [H]
+- *Attached hosts.* For `mtls_mode: required` the attach enrolls a certificate for
+  the pasted token, creates the dedicated token, mints an enrollment token **for the
+  dedicated token** and enrolls a second certificate for it (the first is bound to
+  the pasted token and would fail the binding); at most 32 hosts; the root
+  fingerprint is compared over the DER certificate in constant time. [F]
+- *Production and names.* A reserved project name gets no production environment
+  (its URL would be the dashboard site); `Render` skips a route whose host is a
+  platform host and logs it. [C, G]
+- *Migrations.* v9 (`hosts`) is added together with v10 in Pass 2; a test pins
+  `migrations[i].Version == i+1`. [orchestrator]
+
 ## 3. Passes and lanes
 
 Shared files (`internal/store/migrations.go`, the route block of
