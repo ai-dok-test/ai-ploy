@@ -296,9 +296,12 @@ trap 'aiploy_cleanup; exit 143' TERM
 # BEGIN pinned release keys (keep in sync with install/release-keys.pub;
 # scripts/check-release-keys.sh fails when this list diverges)
 AIPLOY_MINISIGN_PUBKEYS=(
-  # One raw Minisign public-key line per entry, single-quoted, e.g.:
-  #   'RWS…'
+  # One raw Minisign public-key line per entry, single-quoted.
   # An empty list means: no signed release can be verified (fail-closed).
+  # Key created 2026-12-21 on test-01; the secret key is stored there
+  # (0700) and as the MINISIGN_SECRET_KEY repository secret. Keep in sync
+  # with install/release-keys.pub (scripts/check-release-keys.sh).
+  'RWQdmvCXXMOc/I0JzF14JrmGtuQeloNqf1wbw3FsoKTynjH93E1vv0fJ'
 )
 # END pinned release keys
 

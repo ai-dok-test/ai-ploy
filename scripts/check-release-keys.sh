@@ -23,7 +23,7 @@ installer_keys() {
   local f
   for f in "$ROOT/install/install-host.sh" "$ROOT/install/install-agent.sh"; do
     sed -n '/^AIPLOY_MINISIGN_PUBKEYS=(/,/^)/p' "$f" | sed -n "s/^[[:space:]]*'\(.*\)'[[:space:]]*\$/\1/p"
-  done | sort || true
+  done | sort -u || true
 }
 inst_keys=$(installer_keys)
 

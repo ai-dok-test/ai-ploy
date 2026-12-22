@@ -4,3 +4,4 @@ untrusted comment: aiploy release signing public keys (one raw Minisign public-k
 # scripts/check-release-keys.sh (run in CI) fails when they diverge.
 # An empty list is valid only as the initial state: until the operator adds
 # a key here, installers refuse every signed release (fail-closed).
+RWQdmvCXXMOc/I0JzF14JrmGtuQeloNqf1wbw3FsoKTynjH93E1vv0fJ
