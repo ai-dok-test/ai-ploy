@@ -37,6 +37,12 @@ var (
 	ErrWrongPassword      = errors.New("wrong password")
 	ErrSession            = errors.New("session unknown, expired or revoked")
 	ErrBusy               = errors.New("too many concurrent verifications")
+	// ErrConcurrentReset is returned by Setup when a reset of the account
+	// ran between the reset this call made and the insert of its session
+	// (an `operator set` in another process, a second setup with a newer
+	// code). Nothing is broken: the caller repeats the setup with a fresh
+	// code. The HTTP layer of Pass 4 answers 409 conflict.
+	ErrConcurrentReset = errors.New("the account was reset in between; repeat the setup with a fresh code")
 )
 
 // operatorRowID is the id of the single dashboard account row; sessions
@@ -416,6 +422,12 @@ func (a *Accounts) Setup(code, username, password, ip string) (Session, error) {
 		}
 		return Session{}, err
 	}
+	// The setup code comes from the host: a successful reset clears the
+	// lockout of the account, so the operator can log in with the new
+	// password at once. (The CLI `operator set` runs in its own process
+	// and cannot clear a running daemon's in-memory lock — recovery: a
+	// setup-code session, wait out the 15 minutes, or restart.)
+	a.lock.reset()
 	row, exists, err = a.st.DashboardOperator()
 	if err != nil {
 		return Session{}, err
@@ -423,7 +435,17 @@ func (a *Accounts) Setup(code, username, password, ip string) (Session, error) {
 	if !exists {
 		return Session{}, ErrNoAccount
 	}
-	return a.createSession(row, ip, now)
+	s, err := a.createSession(row, ip, now, hash)
+	if err != nil {
+		if errors.Is(err, errStalePassword) {
+			// The reset this call made was superseded in between (another
+			// reset wrote a different hash). Nothing is broken: the
+			// caller repeats the setup with a fresh code.
+			return Session{}, ErrConcurrentReset
+		}
+		return Session{}, err
+	}
+	return s, nil
 }
 
 // Set creates or updates the account without a code (root on the host:
@@ -486,7 +508,17 @@ func (a *Accounts) Login(username, password, ip string) (Session, error) {
 		return Session{}, ErrInvalidCredentials
 	}
 	a.lock.reset()
-	return a.createSession(row, ip, now)
+	s, err := a.createSession(row, ip, now, row.PasswordHash)
+	if err != nil {
+		if errors.Is(err, errStalePassword) {
+			// A reset ran between the verification of the password and the
+			// insert of the session: the password this login presented is
+			// no longer the account's.
+			return Session{}, ErrInvalidCredentials
+		}
+		return Session{}, err
+	}
+	return s, nil
 }
 
 // ChangePassword verifies the old password, sets the new one and ends

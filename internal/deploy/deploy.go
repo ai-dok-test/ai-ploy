@@ -81,7 +81,17 @@ func (m *Manager) UseSettings(set *settings.Manager) { m.set = set }
 // snapshot. Every pass reloads through this helper (Pass 3 adds the
 // pending guarded-switch logic here).
 func (m *Manager) ReloadProxy() error {
-	return proxy.ReloadFromStore(m.Cfg(), m.st)
+	return m.ReloadProxyCfg(m.Cfg())
+}
+
+// ReloadProxyCfg renders and loads the proxy configuration from the given
+// snapshot. A caller that already holds the snapshot of its pass (the
+// blue-green switch) reloads with exactly that snapshot, so that render
+// and route verification judge the same TLS mode during a confirmed
+// guarded switch (Pass 3 puts the pending-switch logic behind this entry
+// point).
+func (m *Manager) ReloadProxyCfg(cfg config.Config) error {
+	return proxy.ReloadFromStore(cfg, m.st)
 }
 
 // gitLock returns the mutex of a checkout directory. Every git command that
@@ -748,10 +758,13 @@ func (m *Manager) RunDeployment(depID string) {
 		return
 	}
 	repoDir := m.checkoutDir(dep.Project, dep.Env, dep.Branch)
-	// A rollback targets a stored SHA; ref resolution would take the current
-	// branch tip (e.g. the broken commit) and miss the target.
+	// A rollback and a promote target a stored SHA: ref resolution would
+	// take whatever the ref points to now, so a tag moved between the
+	// validation (the promote listed it) and this checkout would deploy an
+	// unvalidated commit while the pin columns describe the validated one
+	// (spec 07 §4.3). An empty stored SHA resolves as before.
 	sha := dep.SHA
-	if dep.Source != "rollback" || sha == "" {
+	if sha == "" || (dep.Source != "rollback" && dep.Source != "promote") {
 		resolved, rerr := m.resolveRefCtx(ctx, dep.Project, dep.Env, dep.Branch, dep.Ref)
 		if rerr != nil {
 			fail("ref_not_found", rerr.Error(), "")
@@ -1193,7 +1206,10 @@ func (m *Manager) RunDeployment(depID string) {
 	target.State = "ready"
 	target.CurrentDeploymentID = dep.ID
 	target.LastGoodDeploymentID = dep.ID
-	if dep.Source != "rollback" {
+	// A promote keeps the pin as well (spec 07 §4.3): the environment stays
+	// at the promoted tag until the next promote — the reconciler has no
+	// say in production, so nothing would lift the pin.
+	if dep.Source != "rollback" && dep.Source != "promote" {
 		target.DesiredRef = dep.Ref
 		target.DesiredSHA = sha
 		target.PinnedSHA = ""

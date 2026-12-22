@@ -487,6 +487,13 @@ func (c *Collector) Start(interval func() time.Duration) {
 		last := time.Duration(0)
 		for {
 			iv := interval()
+			// A non-positive interval would busy-loop the collector;
+			// the production wiring reads metrics_interval_sec, which
+			// is normalized to at least 30 s, so this only guards a
+			// misconfigured interval function.
+			if iv <= 0 {
+				iv = 30 * time.Second
+			}
 			if last != 0 && iv != last {
 				log.Printf("metrics: interval now %s", iv)
 			}

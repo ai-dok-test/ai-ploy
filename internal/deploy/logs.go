@@ -95,7 +95,9 @@ func JournalLogs(unit, sinceRFC3339 string, tail int) (string, error) {
 // EnvLogText returns the raw runtime log text of an environment. It is a
 // package variable so that the api tests inject canned compose output (the
 // test hosts have no docker); production reads the existing compose logs
-// call of the pipeline — base project or active slot — through Logs.
+// call of the pipeline — base project or active slot — through Logs. The
+// api handlers mask the raw text BEFORE capping it (a value cut by the byte
+// cap must never survive partially), so the cap stays in the handler.
 var EnvLogText = func(m *Manager, project, envKind, branch, service string, tail int) (string, error) {
 	return m.Logs(project, envKind, branch, service, tail)
 }

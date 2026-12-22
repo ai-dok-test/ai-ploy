@@ -127,13 +127,17 @@ func TestInnerRequestCopiesIdentityHeaders(t *testing.T) {
 	if got := s.innerRequest(outer3, "t").Header.Get("Content-Type"); got != "" {
 		t.Fatalf("malformed content type copied: %q", got)
 	}
-	// Absent identity headers stay absent (a direct call without a
-	// certificate must not look like "<nil>" or empty — the mtls binding
-	// treats a missing header as a direct/loopback request).
+	// An absent serial stamp becomes "<nil>" unconditionally (a dispatch
+	// always stands for a browser request; an absent header would be
+	// treated by the binding as a direct loopback request and allowed —
+	// oracle gate Pass 2). The fingerprint stays absent.
 	outer4 := httptest.NewRequest(http.MethodGet, "/v1/ping", nil)
 	inner4 := s.innerRequest(outer4, "t")
-	if _, present := inner4.Header["X-Aiploy-Client-Serial"]; present {
-		t.Fatal("absent X-Aiploy-Client-Serial was set on the inner request")
+	if got := inner4.Header.Get("X-Aiploy-Client-Serial"); got != "<nil>" {
+		t.Fatalf("absent X-Aiploy-Client-Serial: %q, want <nil>", got)
+	}
+	if _, present := inner4.Header["X-Aiploy-Client-Fingerprint"]; present {
+		t.Fatal("absent X-Aiploy-Client-Fingerprint was set on the inner request")
 	}
 }
 
@@ -409,9 +413,11 @@ func TestInnerRequestUsesTheGivenSnapshot(t *testing.T) {
 	if inner.Host != "api.test-03.lan" {
 		t.Fatalf("inner Host: %q", inner.Host)
 	}
-	// The server's own snapshot (mTLS off) does not add the stamp.
+	// The stamp is unconditional: with mTLS off the binding returns before
+	// it looks at the header, and a switch confirmed between dispatch and
+	// auth must not leave the request unstamped.
 	inner2 := s.innerRequest(outer, "tok")
-	if got := inner2.Header.Get("X-Aiploy-Client-Serial"); got != "" {
-		t.Fatalf("X-Aiploy-Client-Serial without mTLS: %q", got)
+	if got := inner2.Header.Get("X-Aiploy-Client-Serial"); got != "<nil>" {
+		t.Fatalf("X-Aiploy-Client-Serial without mTLS: %q, want <nil>", got)
 	}
 }

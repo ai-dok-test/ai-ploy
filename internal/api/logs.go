@@ -7,8 +7,10 @@ package api
 
 import (
 	"fmt"
+	"log"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +25,18 @@ import (
 func (s *Server) registerLogsRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/projects/{p}/environments/{env}/logs", s.auth(s.getEnvLogs, false))
 	mux.HandleFunc("GET /v1/platform/logs", s.auth(s.getPlatformLogs, false))
+}
+
+// logServiceRE is the strict shape of a compose service name. A value that
+// does not match is refused by the handlers before any command runs: docker
+// compose would otherwise parse a leading-dash value ("-f", "--tail=9") as
+// its own flag.
+var logServiceRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+
+// validLogService reports whether the service query parameter may be passed
+// to the compose logs call. The empty value (all services) stays allowed.
+func validLogService(service string) bool {
+	return service == "" || logServiceRE.MatchString(service)
 }
 
 // logTailParam parses the tail query parameter of the log endpoints
@@ -75,32 +89,53 @@ func maskSecretValues(text string, values []string) string {
 	return text
 }
 
-// envSecretValues returns the secret values of one environment (for the
-// masking of its logs).
-func (s *Server) envSecretValues(env store.Environment) []string {
-	sm, err := s.st.SecretsMap(env.ID)
+// envSecretValues returns the secret values of one environment. A store
+// error is returned, never swallowed: the callers fail closed (500) instead
+// of returning log text unmasked.
+func envSecretValues(st *store.Store, env store.Environment) ([]string, error) {
+	sm, err := st.SecretsMap(env.ID)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	values := make([]string, 0, len(sm))
 	for _, v := range sm {
 		values = append(values, v)
 	}
-	return values
+	return values, nil
 }
 
-// allSecretValues returns the secret values of every environment: the
-// platform journals can mention the secret of any environment (§4.4).
-func (s *Server) allSecretValues() []string {
-	envs, err := s.st.ListEnvironments()
-	if err != nil {
-		return nil
+// The two reads behind the masking are package variables so that the tests
+// can simulate a failing store read: masking must fail closed (500, no log
+// text in the body), never return the text unmasked. Production reads the
+// store directly.
+var (
+	// envMaskingValues reads the secrets of one environment.
+	envMaskingValues = func(st *store.Store, env store.Environment) ([]string, error) {
+		return envSecretValues(st, env)
 	}
-	var values []string
-	for _, e := range envs {
-		values = append(values, s.envSecretValues(e)...)
+	// allMaskingValues reads the secrets of every environment (including
+	// destroyed ones) — platform logs and the fallback for a deployment of
+	// an environment whose row is gone.
+	allMaskingValues = func(st *store.Store) ([]string, error) {
+		return st.AllSecretValues()
 	}
-	return values
+)
+
+// maskingFailed answers the fail-closed error: no log text leaves the
+// handler when the secret values for the masking could not be read. The
+// store error itself goes to the journal (it names the store, never log
+// text).
+func maskingFailed(w http.ResponseWriter, err error) {
+	log.Printf("logs: reading the secrets for masking failed: %v", err)
+	writeErr(w, http.StatusInternalServerError, "internal", "Reading the secrets for masking failed", "", nil)
+}
+
+// maskThenCap masks first and caps second (spec 07 §4.4/§10): the byte cap
+// cuts whole lines from the front, but can cut inside a line. With the
+// masking applied before the cut, no part of a secret value can survive the
+// boundary — the masked "***" may split, the value may not.
+func maskThenCap(raw string, values []string, tail int) (string, bool) {
+	return deploy.CapLogText(maskSecretValues(raw, values), tail, deploy.MaxLogBytes)
 }
 
 // writeLogDownload streams a log text as a file download (§4.4). The file
@@ -131,25 +166,34 @@ func (s *Server) getEnvLogs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return
 	}
-	// Production is hidden from everyone but the operator (§4.3). The check
-	// reads the kind of the environment, so it holds as soon as the name
-	// parser of api.go knows the kind production.
+	// Production is hidden from everyone but the operator (§4.3).
 	if productionHidden(tok, env.Kind) {
 		writeErr(w, 403, "forbidden", "Production is reserved to the operator", "", nil)
 		return
 	}
 	q := r.URL.Query()
-	tail := logTailParam(q.Get("tail"))
+	// The service name reaches the docker compose argument list: a
+	// leading-dash value would be parsed as a compose flag.
 	service := q.Get("service")
+	if !validLogService(service) {
+		writeErr(w, 400, "invalid_request", "service is not a valid compose service name", "", nil)
+		return
+	}
+	tail := logTailParam(q.Get("tail"))
+	// The masking values are read before the log text is fetched: a failed
+	// read fails closed (500) and never runs the compose call.
+	values, err := envMaskingValues(s.st, env)
+	if err != nil {
+		maskingFailed(w, err)
+		return
+	}
 	raw, err := deploy.EnvLogText(s.mgr, project, env.Kind, env.Branch, service, tail)
 	if err != nil {
 		writeErr(w, 404, "not_found", err.Error(), "", nil)
 		return
 	}
 	source := project + "/" + r.PathValue("env")
-	// Mask first, cap second: the byte cap cuts in the middle of a line,
-	// and a secret value must never be split into two visible halves.
-	text, truncated := deploy.CapLogText(maskSecretValues(raw, s.envSecretValues(env)), tail, deploy.MaxLogBytes)
+	text, truncated := maskThenCap(raw, values, tail)
 	if q.Get("download") == "1" {
 		s.writeLogDownload(w, r, tok, text, project+"-"+r.PathValue("env")+"-logs-"+logStamp()+".txt", source)
 		return
@@ -159,8 +203,9 @@ func (s *Server) getEnvLogs(w http.ResponseWriter, r *http.Request) {
 
 // getPlatformLogs serves GET /v1/platform/logs (§4.4, operator only): the
 // journal of a platform unit via journalctl, masked with the secret values
-// of all environments. The unit names are fixed; only the validated since
-// and tail values are interpolated into the arguments.
+// of all environments (including destroyed ones). The unit names are fixed;
+// only the validated since and tail values are interpolated into the
+// arguments.
 func (s *Server) getPlatformLogs(w http.ResponseWriter, r *http.Request) {
 	if !requireOperator(w, r) {
 		return
@@ -184,13 +229,19 @@ func (s *Server) getPlatformLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tail := logTailParam(q.Get("tail"))
-	text, err := deploy.JournalLogs(unit, start.UTC().Format(time.RFC3339), tail)
+	// The masking values are read before the journal runs: a failed read
+	// fails closed (500) and never runs the command.
+	values, err := allMaskingValues(s.st)
+	if err != nil {
+		maskingFailed(w, err)
+		return
+	}
+	raw, err := deploy.JournalLogs(unit, start.UTC().Format(time.RFC3339), tail)
 	if err != nil {
 		writeErr(w, 500, "internal", "Reading the journal failed: "+err.Error(), "", nil)
 		return
 	}
-	// Mask first, cap second (see getEnvLogs).
-	text, truncated := deploy.CapLogText(maskSecretValues(text, s.allSecretValues()), tail, deploy.MaxLogBytes)
+	text, truncated := maskThenCap(raw, values, tail)
 	if q.Get("download") == "1" {
 		s.writeLogDownload(w, r, tok, text, "aiploy-"+source+"-"+logStamp()+".log", source)
 		return
@@ -213,7 +264,20 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "Deployment not found", "", nil)
 		return
 	}
+	// Production logs are operator only (§4.3), also by deployment id: the
+	// project scope alone does not protect them.
+	if productionHidden(tok, d.Env) {
+		writeErr(w, 403, "forbidden", "Production is reserved to the operator", "", nil)
+		return
+	}
 	q := r.URL.Query()
+	// The service name reaches the docker compose argument list: a
+	// leading-dash value would be parsed as a compose flag.
+	service := q.Get("service")
+	if !validLogService(service) {
+		writeErr(w, 400, "invalid_request", "service is not a valid compose service name", "", nil)
+		return
+	}
 	stream := q.Get("stream")
 	// As in the first release the default is 200 lines; the caps of §10 are
 	// 5000 lines and 2 MiB.
@@ -225,23 +289,40 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
 		tail = 200
 	}
 	var raw string
+	var text string
+	var truncated bool
 	if stream == "build" {
 		data, _ := os.ReadFile(d.BuildLogPath)
 		raw = string(data)
 	} else {
 		var err error
-		raw, err = deploy.EnvLogText(s.mgr, d.Project, d.Env, d.Branch, q.Get("service"), tail)
+		raw, err = deploy.EnvLogText(s.mgr, d.Project, d.Env, d.Branch, service, tail)
 		if err != nil {
 			writeErr(w, 404, "not_found", err.Error(), "", nil)
 			return
 		}
 	}
 	// Secret-Werte in Logs maskieren (Defense-in-depth gegen versehentliche
-	// Ausgabe) — before the caps, so that a cut cannot split a value.
+	// Ausgabe) — vor dem Kappen, damit ein Wert an der Byte-Grenze nie
+	// teilweise sichtbar wird. A deployment of a destroyed (or unknown)
+	// environment has no environment row anymore: mask against the secrets
+	// of every environment instead of returning the text unmasked. A failed
+	// read fails closed.
 	if env2, ok2 := s.st.EnvironmentByBranch(d.Project, d.Env, d.Branch); ok2 {
-		raw = maskSecretValues(raw, s.envSecretValues(env2))
+		values, err := envMaskingValues(s.st, env2)
+		if err != nil {
+			maskingFailed(w, err)
+			return
+		}
+		text, truncated = maskThenCap(raw, values, tail)
+	} else {
+		all, err := allMaskingValues(s.st)
+		if err != nil {
+			maskingFailed(w, err)
+			return
+		}
+		text, truncated = maskThenCap(raw, all, tail)
 	}
-	text, truncated := deploy.CapLogText(raw, tail, deploy.MaxLogBytes)
 	if q.Get("download") == "1" {
 		kind := "logs"
 		if stream == "build" {

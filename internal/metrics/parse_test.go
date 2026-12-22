@@ -295,3 +295,22 @@ func TestAssignStatsBranchAndSlots(t *testing.T) {
 		t.Errorf("slot candidates wrong: %v", groups)
 	}
 }
+
+// TestParseRejectsNonFiniteAndNegative: a NaN or negative docker value
+// must drop the record, never poison the sums (JSON encoding of
+// /metrics/now would fail mid-response).
+func TestParseRejectsNonFiniteAndNegative(t *testing.T) {
+	for _, s := range []string{"NaN%", "Inf%", "-Inf%", "-1%", "-0.5%"} {
+		if v, ok := parsePercent(s); ok {
+			t.Errorf("parsePercent(%q) = %v, want rejected", s, v)
+		}
+	}
+	for _, s := range []string{"-3", "-1"} {
+		if v, ok := parseCount(s); ok {
+			t.Errorf("parseCount(%q) = %d, want rejected", s, v)
+		}
+	}
+	if v, ok := parsePercent("0.00%"); !ok || v != 0 {
+		t.Errorf("parsePercent(0%%) = %v %v", v, ok)
+	}
+}

@@ -142,14 +142,26 @@ func (s *Server) createProductionEnv(w http.ResponseWriter, r *http.Request) {
 // backupBeforePromote runs the backup before a promote (spec 07 §4.3): a
 // production environment with named volumes is backed up first, a failed
 // backup refuses the promote. The variable lets the tests inject a failing
-// backup; volumes is empty when the environment has none (docker could not
-// be asked) — then no backup runs.
+// backup; volumes is empty when the environment has none.
 var backupBeforePromote = func(s *Server, project string, volumes []string, requested bool) error {
 	if !requested || len(volumes) == 0 {
 		return nil
 	}
 	_, err := s.mgr.CreateBackupKind(project, "production")
 	return err
+}
+
+// productionVolumes asks the manager for the named volumes of the
+// production environment. A variable so the tests can inject a failure.
+var productionVolumes = func(s *Server, project string) ([]string, error) {
+	return s.mgr.EnvVolumes(project, "production")
+}
+
+// updatePromotedEnv persists the pin columns of a promote. A variable so
+// the tests can inject a write failure: a failed pin write must not leave
+// a queued deployment behind (restart recovery would run it).
+var updatePromotedEnv = func(s *Server, env store.Environment) error {
+	return s.st.UpdateEnvironment(env)
 }
 
 // promoteProduction rolls a stable tag out to production (operator only,
@@ -197,14 +209,15 @@ func (s *Server) promoteProduction(w http.ResponseWriter, r *http.Request) {
 			"list the tags with GET /v1/projects/{p}/releases", nil)
 		return
 	}
-	// The backup runs before anything is created; a failed backup refuses
-	// the promote (spec 07 §4.3).
-	vols, verr := s.mgr.EnvVolumes(projName, "production")
-	var volumes []string
-	if verr == nil {
-		volumes = vols
+	// Fail closed: a docker or store hiccup must not skip the mandatory
+	// pre-promote backup (spec 07 §4.3) — an undetermined volume list is
+	// refused, not treated as "no volumes".
+	vols, verr := productionVolumes(s, projName)
+	if verr != nil {
+		writeErr(w, 409, "backup_failed", "The volumes of the environment could not be determined", verr.Error(), nil)
+		return
 	}
-	if err := backupBeforePromote(s, projName, volumes, body.Backup == nil || *body.Backup); err != nil {
+	if err := backupBeforePromote(s, projName, vols, body.Backup == nil || *body.Backup); err != nil {
 		writeErr(w, 409, "backup_failed", "The backup before the promote failed", err.Error(), nil)
 		return
 	}
@@ -222,30 +235,39 @@ func (s *Server) promoteProduction(w http.ResponseWriter, r *http.Request) {
 			env.DesiredRef = tag
 			env.DesiredSHA = sha
 			env.PinnedSHA = sha
-			_ = s.st.UpdateEnvironment(env)
+			// The pin write is part of the answer: an ignored failure would
+			// leave the environment unpinned while the operator believes
+			// the promote succeeded.
+			if err := updatePromotedEnv(s, env); err != nil {
+				writeErr(w, 500, "internal", err.Error(), "", nil)
+				return
+			}
 			s.audit(r, tok, "production.promote", envResource(projName, "production", ""), 200)
 			writeJSON(w, 200, map[string]any{"deployment": s.depJSON(cur)})
 			return
 		}
+	}
+	// The pin columns are written before the deployment exists: a failure
+	// here must not leave an orphaned queued promote that restart recovery
+	// would run — the environment stays as it is and the operator retries.
+	env.DesiredRef = tag
+	env.DesiredSHA = sha
+	env.PinnedSHA = sha
+	if err := updatePromotedEnv(s, env); err != nil {
+		writeErr(w, 500, "internal", err.Error(), "", nil)
+		return
+	}
+	// Older active deployments of the environment are superseded (the new
+	// deployment does not exist yet, nothing needs an exception).
+	if err := s.mgr.SupersedeOlder(projName, "production", "", ""); err != nil {
+		writeErr(w, 500, "internal", err.Error(), "", nil)
+		return
 	}
 	dep := store.Deployment{
 		ID: store.RandID("dep_"), Project: projName, Env: "production", Ref: tag, SHA: sha,
 		Source: "promote", State: "queued", Phase: "queued", TriggeredBy: tok.ID,
 	}
 	if err := s.st.CreateDeployment(dep); err != nil {
-		writeErr(w, 500, "internal", err.Error(), "", nil)
-		return
-	}
-	// Older active deployments of the environment are superseded.
-	if err := s.mgr.SupersedeOlder(projName, "production", "", dep.ID); err != nil {
-		writeErr(w, 500, "internal", err.Error(), "", nil)
-		return
-	}
-	// The tag pins the environment: the reconciler has no say in production.
-	env.DesiredRef = tag
-	env.DesiredSHA = sha
-	env.PinnedSHA = sha
-	if err := s.st.UpdateEnvironment(env); err != nil {
 		writeErr(w, 500, "internal", err.Error(), "", nil)
 		return
 	}
@@ -319,23 +341,25 @@ func (s *Server) rollbackProduction(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid_sha", "Target must be a deployment ID or a hex SHA", "", nil)
 		return
 	}
+	// The pin is written before the deployment exists (same rule as the
+	// promote): a failure here must not leave an orphaned queued rollback.
+	// The pin holds until the next promote; the desired state stays the
+	// last promoted tag so the drift stays visible.
+	env.PinnedSHA = prev.SHA
+	if err := s.st.UpdateEnvironment(env); err != nil {
+		writeErr(w, 500, "internal", err.Error(), "", nil)
+		return
+	}
+	if err := s.mgr.SupersedeOlder(projName, "production", env.Branch, ""); err != nil {
+		writeErr(w, 500, "internal", err.Error(), "", nil)
+		return
+	}
 	dep := store.Deployment{
 		ID: store.RandID("dep_"), Project: projName, Env: "production", Branch: env.Branch,
 		Ref: prev.Ref, SHA: prev.SHA, Source: "rollback", State: "queued", Phase: "queued",
 		TriggeredBy: tok.ID, ImageRefs: prev.ImageRefs,
 	}
 	if err := s.st.CreateDeployment(dep); err != nil {
-		writeErr(w, 500, "internal", err.Error(), "", nil)
-		return
-	}
-	if err := s.mgr.SupersedeOlder(projName, "production", env.Branch, dep.ID); err != nil {
-		writeErr(w, 500, "internal", err.Error(), "", nil)
-		return
-	}
-	// The pin holds until the next promote; the desired state stays the
-	// last promoted tag so the drift stays visible.
-	env.PinnedSHA = prev.SHA
-	if err := s.st.UpdateEnvironment(env); err != nil {
 		writeErr(w, 500, "internal", err.Error(), "", nil)
 		return
 	}

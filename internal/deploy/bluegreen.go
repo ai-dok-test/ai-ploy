@@ -490,8 +490,10 @@ func (m *Manager) switchRoute(project, kind, branch string, portNum int, slot st
 	// snapshot is read once at the start of the switch — after a
 	// confirmed switch to ACME a blue-green switch must verify against
 	// the ACME configuration, not against the start-up copy (which would
-	// probe the internal CA and fail). From Pass 3 the loader mutex
-	// decides which snapshot a render (ReloadProxy) uses.
+	// probe the internal CA and fail). The reload below renders from the
+	// same snapshot, so render and verification cannot judge different
+	// TLS modes. From Pass 3 the loader mutex decides which snapshot a
+	// render uses while a switch is pending.
 	cfg := m.Cfg()
 	start := time.Now()
 	env, ok := m.st.EnvironmentByBranch(project, kind, branch)
@@ -502,7 +504,7 @@ func (m *Manager) switchRoute(project, kind, branch string, portNum int, slot st
 		return 0, 0, err
 	}
 	reloadStart := time.Now()
-	reloadErr := m.ReloadProxy()
+	reloadErr := m.ReloadProxyCfg(cfg)
 	reloadDur := time.Since(reloadStart)
 	if reloadErr != nil {
 		return reloadDur, time.Since(start), reloadErr

@@ -698,3 +698,107 @@ func TestSetupWithFailingResetDoesNotBurnTheCode(t *testing.T) {
 		t.Fatalf("the account was written by the failed reset: %d row(s)", n)
 	}
 }
+
+// TestCreateSessionRejectsStalePassword: the session of a login is
+// inserted only while the operator row still carries the hash the login
+// verified against — a reset between verify and insert writes nothing
+// (the in-flight login must not survive the reset meant to defeat it).
+func TestCreateSessionRejectsStalePassword(t *testing.T) {
+	a, st, clock := newAccounts(t)
+	seedAccount(t, st)
+	row, ok, err := st.DashboardOperator()
+	if err != nil || !ok {
+		t.Fatalf("account: ok=%v err=%v", ok, err)
+	}
+	now := *clock
+	// The matching hash inserts exactly one session.
+	s, err := a.createSession(row, "10.0.0.1", now, row.PasswordHash)
+	if err != nil {
+		t.Fatalf("matching hash: %v", err)
+	}
+	if _, _, err := st.DashboardSessionByIDHash(store.HashToken(s.ID)); err != nil {
+		t.Fatalf("the session is missing: %v", err)
+	}
+	// A stale hash (the reset changed the stored hash after the
+	// verification) writes nothing.
+	before, err := st.CountDashboardSessions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.createSession(row, "10.0.0.1", now, "stale-hash"); !errors.Is(err, errStalePassword) {
+		t.Fatalf("stale hash: %v", err)
+	}
+	after, err := st.CountDashboardSessions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("the stale insert wrote %d session(s)", after-before)
+	}
+}
+
+// TestSetupClearsTheLockout: a successful setup-code reset clears the
+// lockout of the account (the code comes from the host), so the operator
+// logs in with the new password at once — not after the 15 minutes.
+func TestSetupClearsTheLockout(t *testing.T) {
+	a, st, _ := newAccounts(t)
+	seedAccount(t, st)
+	newPassword := "the passphrase set by the reset"
+	for i := 0; i < LockoutFailures; i++ {
+		if _, err := a.Login("operator", "wrong password indeed", ""); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("failure %d: %v", i, err)
+		}
+	}
+	if _, err := a.Login("operator", testPassword, ""); !errors.Is(err, ErrAccountLocked) {
+		t.Fatalf("the account is not locked: %v", err)
+	}
+	code, _, err := a.MintSetupCode(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Setup(code, "operator", newPassword, ""); err != nil {
+		t.Fatalf("setup while locked: %v", err)
+	}
+	s, err := a.Login("operator", newPassword, "")
+	if err != nil {
+		t.Fatalf("login immediately after the reset: %v", err)
+	}
+	if s.ID == "" || s.Username != "operator" {
+		t.Fatalf("session: %+v", s)
+	}
+}
+
+// TestLoginLosesAgainstAConcurrentReset: a login whose session insert
+// races a reset answers ErrInvalidCredentials — the verified password is
+// no longer the account's, and no session of the old password survives
+// the reset.
+func TestLoginLosesAgainstAConcurrentReset(t *testing.T) {
+	a, st, clock := newAccounts(t)
+	seedAccount(t, st)
+	row, ok, err := st.DashboardOperator()
+	if err != nil || !ok {
+		t.Fatalf("account: ok=%v err=%v", ok, err)
+	}
+	// The reset between the verification and the insert: the stored hash
+	// no longer matches what the login verified.
+	if err := st.ResetOperator("operator", "the-new-hash-of-the-reset"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := st.CountDashboardSessions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The in-flight login: the insert with the hash it verified against
+	// (row.PasswordHash) must write nothing.
+	s, err := a.createSession(row, "10.0.0.1", *clock, row.PasswordHash)
+	if !errors.Is(err, errStalePassword) {
+		t.Fatalf("the in-flight login created a session: s=%+v err=%v", s, err)
+	}
+	after, err := st.CountDashboardSessions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("the in-flight login wrote %d session(s)", after-before)
+	}
+}

@@ -706,7 +706,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	}
 	pub, _ := s.mgr.EnsureDeployKey(body.Name)
 	created, _ := s.st.ProjectByName(body.Name)
-	resp := map[string]any{"project": s.projectJSON(created)}
+	resp := map[string]any{"project": s.projectJSONFor(created, tok)}
 	if pub != "" && (IsScpLikeURL(body.RepoURL) || strings.Contains(body.RepoURL, "ssh://")) {
 		resp["deploy_key"] = map[string]any{
 			"public_key": pub,
@@ -748,6 +748,7 @@ func (s *Server) getProject(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) verifyProject(w http.ResponseWriter, r *http.Request) {
+	tok, _ := tokenFrom(r)
 	name := r.PathValue("p")
 	if !scopeOK(w, r, name) {
 		return
@@ -786,7 +787,10 @@ func (s *Server) verifyProject(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.st.UpdateProjectState(name, "active")
 	created, _ := s.st.ProjectByName(name)
-	writeJSON(w, 200, map[string]any{"ok": true, "project": s.projectJSON(created), "head": strings.TrimSpace(strings.Split(string(out), "\n")[0])})
+	// The visibility filter applies here as well: an agent verifying its
+	// project must not learn the production environment or the deployment
+	// id of it (the logs hole worked exactly through such an id).
+	writeJSON(w, 200, map[string]any{"ok": true, "project": s.projectJSONFor(created, tok), "head": strings.TrimSpace(strings.Split(string(out), "\n")[0])})
 }
 
 func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
@@ -839,6 +843,19 @@ func (s *Server) createEnv(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kind := en.kind
+	if kind == "production" {
+		// Defense in depth behind the ServeMux precedence: the dedicated
+		// route POST /v1/projects/{p}/environments/production is the only
+		// way in (reserved-name check, access rules). Agents have no access
+		// to production at all.
+		if productionHidden(tok, kind) {
+			writeErr(w, 403, "forbidden", "Agents have no access to production", "", nil)
+			return
+		}
+		writeErr(w, 409, "ref_not_allowed", "Production is created through its own route",
+			"use POST /v1/projects/{p}/environments/production", nil)
+		return
+	}
 	if _, ok := s.st.ProjectByName(projName); !ok {
 		writeErr(w, 404, "not_found", "Project not found", "", nil)
 		return
@@ -994,8 +1011,15 @@ func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if env.Kind == "production" {
+		// Agents have no access to production at all (spec 07 §4.3): the
+		// check runs first so the answer does not even confirm that the
+		// environment exists.
+		if productionHidden(tok, env.Kind) {
+			writeErr(w, 403, "forbidden", "Agents have no access to production", "", nil)
+			return
+		}
 		// Production is rolled out only by promote (spec 07 §4.3): a ref
-		// deployment is refused for everyone, the operator included.
+		// deployment is refused for the operator as well.
 		writeErr(w, 409, "ref_not_allowed", "Production is not deployed by ref",
 			"use POST /v1/projects/{p}/environments/production/promote", nil)
 		return
@@ -1081,8 +1105,13 @@ func (s *Server) reconcile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if env.Kind == "production" {
-		// Production is never reconciled (spec 07 §4.3): only a promote or
-		// a rollback of the operator deploys there.
+		// Agents have no access to production (spec 07 §4.3); the operator
+		// is refused as well: production is never reconciled, only a
+		// promote or a rollback of the operator deploys there.
+		if productionHidden(tok, env.Kind) {
+			writeErr(w, 403, "forbidden", "Agents have no access to production", "", nil)
+			return
+		}
 		writeErr(w, 409, "ref_not_allowed", "Production is not reconciled",
 			"use POST /v1/projects/{p}/environments/production/promote", nil)
 		return
@@ -1197,6 +1226,20 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 	env, ok := s.resolveEnv(projName, envKindFromPath(r))
 	if !ok {
 		writeErr(w, 404, "not_found", "Environment not found", "", nil)
+		return
+	}
+	if env.Kind == "production" {
+		// Defense in depth behind the ServeMux precedence: the dedicated
+		// production rollback route handles production, this generic one
+		// must never — agents have no access to production at all, and the
+		// operator is sent to the production rules (the target must have
+		// succeeded in production).
+		if productionHidden(tok, env.Kind) {
+			writeErr(w, 403, "forbidden", "Agents have no access to production", "", nil)
+			return
+		}
+		writeErr(w, 409, "ref_not_allowed", "Production rolls back through its own route",
+			"use POST /v1/projects/{p}/environments/production/rollback", nil)
 		return
 	}
 	var body struct {

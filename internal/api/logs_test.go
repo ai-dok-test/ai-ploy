@@ -522,3 +522,239 @@ func TestSecretSplitByCapIsNeverVisible(t *testing.T) {
 	// is visible.
 	check("cut inside the line", filler+"A"+secret+"B\n"+strings.Repeat("z", 2097139)+"\n")
 }
+
+// TestDeploymentLogsProductionForbidden: production logs are operator only,
+// also by deployment id (plain, download and build stream). A global agent
+// and a project-scoped agent of the same project are refused; the operator
+// reads the logs.
+func TestDeploymentLogsProductionForbidden(t *testing.T) {
+	e := setup(t)
+	buildLog := filepath.Join(t.TempDir(), "build.log")
+	if err := os.WriteFile(buildLog, []byte("prod build line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dep := store.Deployment{ID: "dep_prod001", Project: "shop", Env: "production", Ref: "v1.0.0",
+		Source: "promote", State: "succeeded", BuildLogPath: buildLog}
+	if err := e.st.CreateDeployment(dep); err != nil {
+		t.Fatal(err)
+	}
+	scoped, _, _ := e.st.NewToken("prodscoped", "agent", "shop")
+	for _, tok := range []string{e.agent, scoped} {
+		for _, q := range []string{"", "?download=1", "?stream=build", "?stream=build&download=1"} {
+			code, _, body := logTestRaw(t, e, "GET", "/v1/deployments/dep_prod001/logs"+q, tok)
+			if code != 403 {
+				t.Errorf("agent query %q: code=%d, want 403", q, code)
+			}
+			if strings.Contains(body, "prod build line") {
+				t.Errorf("agent query %q: the production log text is in the body", q)
+			}
+		}
+	}
+	// The operator succeeds.
+	code, _, body := logTestRaw(t, e, "GET", "/v1/deployments/dep_prod001/logs?stream=build", e.oper)
+	if code != 200 || !strings.Contains(body, "prod build line") {
+		t.Errorf("operator code=%d body=%.60s, want 200 with the log text", code, body)
+	}
+}
+
+// TestLogServiceValidation: the service parameter reaches the docker compose
+// argument list — a leading-dash value would be parsed as a compose flag.
+// Invalid values answer 400 before the log source runs; a valid one passes.
+func TestLogServiceValidation(t *testing.T) {
+	e := setup(t)
+	logTestSeedEnv(t, e, "shop", logTestMarker1)
+	calls := 0
+	old := deploy.EnvLogText
+	deploy.EnvLogText = func(m *deploy.Manager, project, envKind, branch, service string, tail int) (string, error) {
+		calls++
+		return "canned line\n", nil
+	}
+	t.Cleanup(func() { deploy.EnvLogText = old })
+
+	for _, svc := range []string{"-f", "--tail=9", "a b", "a;rm"} {
+		q := url.Values{"service": {svc}}
+		code, m := logTestEnvLogs(t, e, e.oper, "?"+q.Encode())
+		if code != 400 {
+			t.Errorf("service %q: code=%d m=%v, want 400 invalid_request", svc, code, m)
+		}
+	}
+	if calls != 0 {
+		t.Errorf("the invalid service values reached the log source %d times", calls)
+	}
+	// A valid service passes and reaches the source.
+	if code, m := logTestEnvLogs(t, e, e.oper, "?"+url.Values{"service": {"web_1"}}.Encode()); code != 200 {
+		t.Fatalf("valid service code=%d m=%v, want 200", code, m)
+	}
+	if calls != 1 {
+		t.Errorf("calls = %d, want exactly 1", calls)
+	}
+	// The deployment logs endpoint validates the service as well.
+	dep := store.Deployment{ID: "dep_svc0001", Project: "shop", Env: "dev", Ref: "main",
+		Source: "agent", State: "succeeded"}
+	if err := e.st.CreateDeployment(dep); err != nil {
+		t.Fatal(err)
+	}
+	before := calls
+	if code, _, _ := logTestRaw(t, e, "GET", "/v1/deployments/dep_svc0001/logs?service=--follow", e.oper); code != 400 {
+		t.Errorf("deployment service validation code=%d, want 400", code)
+	}
+	if calls != before {
+		t.Errorf("the invalid deployment service reached the log source (%d extra calls)", calls-before)
+	}
+}
+
+// TestLogMaskingFailsClosed: when the store read for the masking values
+// fails, the handlers answer 500 and no log text leaves them — masking
+// never fails open.
+func TestLogMaskingFailsClosed(t *testing.T) {
+	e := setup(t)
+	logTestSeedEnv(t, e, "shop", logTestMarker1)
+	oldSrc := deploy.EnvLogText
+	deploy.EnvLogText = func(m *deploy.Manager, project, envKind, branch, service string, tail int) (string, error) {
+		return "final line\nsecret " + logTestMarker1 + "\n", nil
+	}
+	t.Cleanup(func() { deploy.EnvLogText = oldSrc })
+
+	oldVals := envMaskingValues
+	envMaskingValues = func(st *store.Store, env store.Environment) ([]string, error) {
+		return nil, fmt.Errorf("secrets read failed (test)")
+	}
+	t.Cleanup(func() { envMaskingValues = oldVals })
+
+	code, _, body := logTestRaw(t, e, "GET", "/v1/projects/shop/environments/dev/logs", e.oper)
+	if code != 500 {
+		t.Fatalf("env logs code=%d, want 500", code)
+	}
+	if strings.Contains(body, "final line") || strings.Contains(body, logTestMarker1) {
+		t.Error("the log text is in the body although the masking read failed")
+	}
+	// The download fails closed as well.
+	code, _, body = logTestRaw(t, e, "GET", "/v1/projects/shop/environments/dev/logs?download=1", e.oper)
+	if code != 500 || strings.Contains(body, "final line") {
+		t.Errorf("download code=%d, want 500 without log text", code)
+	}
+	// A deployment's logs fail closed the same way (the environment exists,
+	// so the per-environment read is the one that fails).
+	buildLog := filepath.Join(t.TempDir(), "build.log")
+	if err := os.WriteFile(buildLog, []byte("build marker "+logTestMarker1+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dep := store.Deployment{ID: "dep_mask001", Project: "shop", Env: "dev", Ref: "main",
+		Source: "agent", State: "succeeded", BuildLogPath: buildLog}
+	if err := e.st.CreateDeployment(dep); err != nil {
+		t.Fatal(err)
+	}
+	code, _, body = logTestRaw(t, e, "GET", "/v1/deployments/dep_mask001/logs?stream=build", e.oper)
+	if code != 500 || strings.Contains(body, "build marker") {
+		t.Errorf("deployment logs code=%d, want 500 without log text", code)
+	}
+	// The platform logs fail closed when the all-values read fails.
+	envMaskingValues = oldVals
+	oldAll := allMaskingValues
+	allMaskingValues = func(st *store.Store) ([]string, error) {
+		return nil, fmt.Errorf("all secrets read failed (test)")
+	}
+	t.Cleanup(func() { allMaskingValues = oldAll })
+	oldJR := deploy.JournalRunner
+	deploy.JournalRunner = func(name string, args ...string) (string, error) {
+		return "journal line that must not appear\n", nil
+	}
+	t.Cleanup(func() { deploy.JournalRunner = oldJR })
+	code, _, body = logTestRaw(t, e, "GET", "/v1/platform/logs", e.oper)
+	if code != 500 {
+		t.Fatalf("platform logs code=%d, want 500", code)
+	}
+	if strings.Contains(body, "journal line") {
+		t.Error("the journal text is in the body although the masking read failed")
+	}
+}
+
+// TestDestroyedEnvironmentSecretsMasked: a deployment of a destroyed
+// environment has no environment row anymore — its logs are masked with the
+// secret values of ALL environments; the platform journal masks them too.
+func TestDestroyedEnvironmentSecretsMasked(t *testing.T) {
+	e := setup(t)
+	env := logTestSeedEnv(t, e, "shop", logTestMarker1)
+	// Destroy the environment: the row leaves the live lists, its secret
+	// rows stay in the database.
+	env.DestroyedAt = time.Now().UTC().Format(time.RFC3339)
+	if err := e.st.UpdateEnvironment(env); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := e.st.EnvironmentByKind("shop", "dev"); ok {
+		t.Fatal("the destroyed environment is still in the live list")
+	}
+	buildLog := filepath.Join(t.TempDir(), "build.log")
+	if err := os.WriteFile(buildLog, []byte("step: push "+logTestMarker1+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dep := store.Deployment{ID: "dep_dead001", Project: "shop", Env: "dev", Ref: "main",
+		Source: "agent", State: "succeeded", BuildLogPath: buildLog}
+	if err := e.st.CreateDeployment(dep); err != nil {
+		t.Fatal(err)
+	}
+	code, _, body := logTestRaw(t, e, "GET", "/v1/deployments/dep_dead001/logs?stream=build", e.oper)
+	if code != 200 {
+		t.Fatalf("destroyed env logs code=%d body=%.80s, want 200", code, body)
+	}
+	if strings.Contains(body, logTestMarker1) {
+		t.Error("the secret value of the destroyed environment is not masked")
+	}
+	if !strings.Contains(body, "***") {
+		t.Errorf("the build log is not masked: %.80s", body)
+	}
+	// The platform journal masks the destroyed environment's secret as well.
+	old := deploy.JournalRunner
+	deploy.JournalRunner = func(name string, args ...string) (string, error) {
+		return "journal mentions " + logTestMarker1 + "\n", nil
+	}
+	t.Cleanup(func() { deploy.JournalRunner = old })
+	code, m := e.do(t, "GET", "/v1/platform/logs", e.oper, nil)
+	if code != 200 {
+		t.Fatalf("platform logs code=%d m=%v", code, m)
+	}
+	logs := m["logs"].(string)
+	if strings.Contains(logs, logTestMarker1) || !strings.Contains(logs, "***") {
+		t.Errorf("the platform journal does not mask the destroyed environment's secret: %q", logs)
+	}
+}
+
+// TestLogSecretCutByCapNeverVisible pins the order of masking and capping
+// in the handlers: the byte cap can cut inside a line, and the tail of that
+// line becomes the head of the output. The value is masked BEFORE the cut,
+// so no part of it can survive; masked after the cut, the partial tail
+// would be visible.
+func TestLogSecretCutByCapNeverVisible(t *testing.T) {
+	e := setup(t)
+	const marker = "sec8-cut-marker-value-aa11"
+	old := deploy.JournalRunner
+	// 2,100,000 bytes of filler, the secret line, then a line that pushes
+	// the byte boundary into the middle of the secret line.
+	deploy.JournalRunner = func(name string, args ...string) (string, error) {
+		var b strings.Builder
+		for i := 0; i < 4000; i++ {
+			b.WriteString(strings.Repeat("x", 524) + "\n")
+		}
+		b.WriteString("A" + marker + "B\n")
+		b.WriteString(strings.Repeat("z", 2097139) + "\n")
+		return b.String(), nil
+	}
+	t.Cleanup(func() { deploy.JournalRunner = old })
+
+	// A secret of an environment so the masking read has a value to mask.
+	logTestSeedEnv(t, e, "shop", marker)
+
+	code, m := e.do(t, "GET", "/v1/platform/logs?tail=5000", e.oper, nil)
+	if code != 200 {
+		t.Fatalf("platform logs code=%d m=%v", code, m)
+	}
+	logs := m["logs"].(string)
+	if len(logs) > deploy.MaxLogBytes {
+		t.Fatalf("logs are %d bytes, want at most %d", len(logs), deploy.MaxLogBytes)
+	}
+	for _, part := range []string{marker, marker[:10], marker[10:]} {
+		if strings.Contains(logs, part) {
+			t.Errorf("a part of the secret value survived the cut: %q", part)
+		}
+	}
+}

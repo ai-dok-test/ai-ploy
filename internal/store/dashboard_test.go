@@ -407,5 +407,50 @@ func mustListTokens(t *testing.T, st *Store) []Token {
 	return list
 }
 
+// TestCreateDashboardSessionForHash: the conditional insert writes a
+// session only while the operator row carries the expected password hash —
+// a reset that runs between the verification of a password and the insert
+// of its session must not leave that session behind.
+func TestCreateDashboardSessionForHash(t *testing.T) {
+	st := testStore(t)
+	t0 := time.Now().UTC().Truncate(time.Second)
+	if err := st.SetDashboardOperator("operator", "hash1"); err != nil {
+		t.Fatal(err)
+	}
+	// The matching hash inserts exactly one row.
+	ok, err := st.CreateDashboardSessionForHash("h1", "c", "10.0.0.1", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour)), "hash1")
+	if err != nil || !ok {
+		t.Fatalf("matching hash: ok=%v err=%v", ok, err)
+	}
+	if n, _ := st.CountDashboardSessions(); n != 1 {
+		t.Fatalf("session count after the matching insert: %d", n)
+	}
+	// A hash that is not the account's (the reset already changed it)
+	// writes nothing.
+	ok, err = st.CreateDashboardSessionForHash("h2", "c", "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour)), "stale-hash")
+	if err != nil || ok {
+		t.Fatalf("stale hash accepted: ok=%v err=%v", ok, err)
+	}
+	if n, _ := st.CountDashboardSessions(); n != 1 {
+		t.Fatalf("a session was inserted with a stale hash: %d", n)
+	}
+	// After the reset the old hash is stale and the new one matches.
+	if err := st.SetDashboardOperator("operator", "hash2"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.CreateDashboardSessionForHash("h3", "c", "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour)), "hash1"); err != nil || ok {
+		t.Fatalf("the old hash was accepted after the reset: ok=%v err=%v", ok, err)
+	}
+	ok, err = st.CreateDashboardSessionForHash("h4", "c", "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour)), "hash2")
+	if err != nil || !ok {
+		t.Fatalf("new hash: ok=%v err=%v", ok, err)
+	}
+	// h1 (verified against hash1) and h4 (against hash2) exist; the stale
+	// attempts left nothing behind.
+	if n, _ := st.CountDashboardSessions(); n != 2 {
+		t.Fatalf("session count: %d, want 2", n)
+	}
+}
+
 // rfc formats a time like the store's now().
 func rfc(t time.Time) string { return t.UTC().Format(time.RFC3339) }

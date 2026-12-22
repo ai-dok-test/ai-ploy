@@ -593,17 +593,32 @@ func TestSetPlaceholderKeepsStored(t *testing.T) {
 	if rows["monitor_webhook_url"] != "https://hook.example/x?token=secret" {
 		t.Errorf("stored row = %q, want the real URL", rows["monitor_webhook_url"])
 	}
-	// The same for the password of a URL.
+	// The password of a URL: submitting the value exactly as shown keeps
+	// it; changing the host while keeping the placeholder splices the
+	// stored password into the new URL (the change takes effect, the
+	// secret is kept — oracle gate Pass 2: silently keeping the whole
+	// stored value would swallow the host change).
 	if _, _, err := m.Set(map[string]string{"backup_repo": "rest:https://user:pass@host/repo"}); err != nil {
 		t.Fatalf("Set: %v", err)
 	}
-	_, changed, err = m.Set(map[string]string{"backup_repo": "rest:https://user:***@otherhost/repo"})
+	_, changed, err = m.Set(map[string]string{"backup_repo": "rest:https://user:***@host/repo"})
 	if err != nil || len(changed) != 0 {
-		t.Fatalf("Set (*** password): changed = %v err = %v, want none", changed, err)
+		t.Fatalf("Set (exact round trip): changed = %v err = %v, want none", changed, err)
+	}
+	_, changed, err = m.Set(map[string]string{"backup_repo": "rest:https://user:***@otherhost/repo"})
+	if err != nil || len(changed) != 1 || changed[0] != "backup_repo" {
+		t.Fatalf("Set (host change with placeholder): changed = %v err = %v, want [backup_repo]", changed, err)
 	}
 	rows, _ = st.SettingsAll()
-	if rows["backup_repo"] != "rest:https://user:pass@host/repo" {
-		t.Errorf("stored row = %q, want the real repository", rows["backup_repo"])
+	if rows["backup_repo"] != "rest:https://user:pass@otherhost/repo" {
+		t.Errorf("stored row = %q, want the new host with the stored password spliced in", rows["backup_repo"])
+	}
+	// The placeholder anywhere else is rejected and changes nothing.
+	if _, _, err := m.Set(map[string]string{"backup_repo": "***"}); err == nil {
+		t.Fatal("Set (bare placeholder): want an error")
+	}
+	if rows, _ = st.SettingsAll(); rows["backup_repo"] != "rest:https://user:pass@otherhost/repo" {
+		t.Errorf("stored row changed by a rejected value: %q", rows["backup_repo"])
 	}
 	// An empty webhook URL clears it.
 	_, changed, err = m.Set(map[string]string{"monitor_webhook_url": ""})
@@ -637,5 +652,43 @@ func TestNewEnvironmentWithoutEffectKeepsLayer(t *testing.T) {
 	m2 := seededManager(t, config.Defaults(), nil, func(k string) string { return env2[k] }, nil)
 	if _, _, err := m2.Set(map[string]string{"volume_default_quota": "3G"}); err == nil {
 		t.Error("a key with an effective environment variable was changeable")
+	}
+}
+
+// TestRedactRoundTripEncodedPassword: a password with characters that
+// percent-encoding changes must round-trip through Redact → Set (exact
+// match keeps it, a host change splices it) and must never appear in the
+// redacted form (oracle gate Pass 2: the old string replacement could
+// miss the raw userinfo and leak the password into every display path).
+func TestRedactRoundTripEncodedPassword(t *testing.T) {
+	const stored = "https://user:p%40ss%3Aword%2Fwith@host.example/repo"
+	redacted := Redact("github_api_url", stored)
+	if strings.Contains(redacted, "p%40ss") || strings.Contains(redacted, "p@ss") {
+		t.Fatalf("Redact leaks the password: %q", redacted)
+	}
+	m, st := newManagerWithStore(t, config.Defaults(), nil, func(string) string { return "" })
+	if _, _, err := m.Set(map[string]string{"github_api_url": stored}); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	_, changed, err := m.Set(map[string]string{"github_api_url": redacted})
+	if err != nil || len(changed) != 0 {
+		t.Fatalf("exact round trip: changed = %v err = %v, want none", changed, err)
+	}
+	// Host change with the placeholder splices the stored password.
+	changedURL := strings.Replace(redacted, "host.example", "other.example", 1)
+	_, changed, err = m.Set(map[string]string{"github_api_url": changedURL})
+	if err != nil || len(changed) != 1 {
+		t.Fatalf("host change: changed = %v err = %v", changed, err)
+	}
+	rows, _ := st.SettingsAll()
+	got := rows["github_api_url"]
+	if !strings.Contains(got, "other.example") {
+		t.Fatalf("stored row %q does not carry the new host", got)
+	}
+	if pw, ok := urlPassword(got); !ok || pw != "p@ss:word/with" {
+		t.Fatalf("spliced password = %q (%v), want the stored one", pw, ok)
+	}
+	if strings.Contains(Redact("github_api_url", got), "ss%3A") || strings.Contains(Redact("github_api_url", got), "p@ss") {
+		t.Fatal("Redact of the spliced value leaks the password")
 	}
 }

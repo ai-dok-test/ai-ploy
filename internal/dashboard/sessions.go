@@ -3,6 +3,7 @@ package dashboard
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"time"
 
 	"aiploy/internal/store"
@@ -29,9 +30,19 @@ func randomToken() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
+// errStalePassword is returned when the conditional insert of a session
+// found no operator row with the expected password hash: a reset ran
+// between the verification of the credentials and this insert, so the
+// session of the old password must not be created.
+var errStalePassword = errors.New("the password hash of the account changed in between")
+
 // createSession mints a fresh session (a new random id, never a reuse)
-// and stores it hashed.
-func (a *Accounts) createSession(row store.DashboardOperatorRow, ip string, now time.Time) (Session, error) {
+// and stores it hashed. The insert is conditional on the operator row
+// still carrying expectedPasswordHash — the hash the login verified
+// against, or the hash a reset just wrote: a reset in between must not
+// leave a session that the old password authenticated. errStalePassword
+// answers (and nothing is written) when the hash no longer matches.
+func (a *Accounts) createSession(row store.DashboardOperatorRow, ip string, now time.Time, expectedPasswordHash string) (Session, error) {
 	id, err := randomToken()
 	if err != nil {
 		return Session{}, err
@@ -41,8 +52,12 @@ func (a *Accounts) createSession(row store.DashboardOperatorRow, ip string, now 
 		return Session{}, err
 	}
 	expires := now.Add(SessionLifetime)
-	if err := a.st.CreateDashboardSession(store.HashToken(id), csrf, operatorRowID, ip, rfc3339(now), rfc3339(now), rfc3339(expires)); err != nil {
+	ok, err := a.st.CreateDashboardSessionForHash(store.HashToken(id), csrf, ip, rfc3339(now), rfc3339(now), rfc3339(expires), expectedPasswordHash)
+	if err != nil {
 		return Session{}, err
+	}
+	if !ok {
+		return Session{}, errStalePassword
 	}
 	return Session{ID: id, CSRF: csrf, Username: row.Username, IP: ip, CreatedAt: now, LastSeenAt: now, ExpiresAt: expires}, nil
 }

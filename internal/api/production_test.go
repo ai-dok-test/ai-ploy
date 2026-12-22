@@ -5,8 +5,11 @@ package api
 // PATCH. The local git repositories make the tag resolution hermetic.
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -19,6 +22,53 @@ import (
 	"aiploy/internal/deploy"
 	"aiploy/internal/store"
 )
+
+// stubDockerVolumes puts a fake docker in PATH: `volume ls -q` answers
+// with the given volume names, everything else exits 0. The promote asks
+// for the volumes of the environment; in the test environment there is no
+// docker, and the check refuses the promote when it cannot be answered.
+func stubDockerVolumes(t *testing.T, volumes ...string) {
+	t.Helper()
+	dir := t.TempDir()
+	script := filepath.Join(dir, "docker")
+	content := `#!/bin/sh
+case "$1 $2" in
+  "volume ls")
+    for v in $STUB_DOCKER_VOLUMES; do echo "$v"; done
+    ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatalf("write docker stub: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("STUB_DOCKER_VOLUMES", strings.Join(volumes, " "))
+}
+
+// callHandler invokes a handler directly with path values and a token in
+// the context — for the guards behind the ServeMux precedence, where the
+// dedicated routes shadow the generic ones over HTTP.
+func callHandler(t *testing.T, e testEnv, h http.HandlerFunc, method, path string, vals map[string]string, tok store.Token, body any) (int, map[string]any) {
+	t.Helper()
+	var rdr io.Reader
+	if body != nil {
+		data, _ := json.Marshal(body)
+		rdr = bytes.NewReader(data)
+	} else {
+		rdr = bytes.NewReader(nil)
+	}
+	req := httptest.NewRequest(method, path, rdr)
+	for k, v := range vals {
+		req.SetPathValue(k, v)
+	}
+	req = req.WithContext(reqWithToken(req, tok))
+	rec := httptest.NewRecorder()
+	h(rec, req)
+	var m map[string]any
+	_ = json.NewDecoder(rec.Body).Decode(&m)
+	return rec.Code, m
+}
 
 // initTagRepo builds a local git repository with stable, annotated and
 // unstable tags; the map holds the commit of every tag (for the annotated
@@ -248,28 +298,38 @@ func names2Has(t *testing.T, project map[string]any, kind string) bool {
 	return envNames(t, project)[kind]
 }
 
-// POST deployments and POST reconcile on production answer 409
-// ref_not_allowed for everyone, with the hint to use promote.
+// POST deployments and POST reconcile on production: agents (global and
+// project-scoped) get 403 — they have no access to production at all and
+// must not learn that it exists; the operator gets 409 ref_not_allowed
+// with the hint to use promote.
 func TestProductionDeployAndReconcileRefused(t *testing.T) {
 	e := setup(t)
 	seedProjectAndProduction(t, e, "shop", "/tmp/shop")
-	for _, tok := range []string{e.agent, e.oper, e.scoped} {
-		for _, path := range []string{
-			"/v1/projects/shop/environments/production/deployments",
-			"/v1/projects/shop/environments/production/reconcile",
-		} {
+	for _, path := range []string{
+		"/v1/projects/shop/environments/production/deployments",
+		"/v1/projects/shop/environments/production/reconcile",
+	} {
+		for _, tok := range []string{e.agent, e.scoped} {
 			code, m := e.do(t, "POST", path, tok, map[string]any{})
-			if code != 409 {
-				t.Errorf("POST %s code=%d, want 409 (token %v)", path, code, tok != "")
+			if code != 403 {
+				t.Errorf("POST %s as agent code=%d m=%v, want 403", path, code, m)
 				continue
 			}
-			if errCode(t, m) != "ref_not_allowed" {
-				t.Errorf("error code = %v, want ref_not_allowed", errCode(t, m))
+			if errCode(t, m) != "forbidden" {
+				t.Errorf("error code = %v, want forbidden", errCode(t, m))
 			}
-			obj, _ := m["error"].(map[string]any)
-			if hint, _ := obj["hint"].(string); !strings.Contains(hint, "promote") {
-				t.Errorf("hint = %q, want a hint to use promote", hint)
-			}
+		}
+		code, m := e.do(t, "POST", path, e.oper, map[string]any{})
+		if code != 409 {
+			t.Errorf("POST %s as operator code=%d m=%v, want 409", path, code, m)
+			continue
+		}
+		if errCode(t, m) != "ref_not_allowed" {
+			t.Errorf("error code = %v, want ref_not_allowed", errCode(t, m))
+		}
+		obj, _ := m["error"].(map[string]any)
+		if hint, _ := obj["hint"].(string); !strings.Contains(hint, "promote") {
+			t.Errorf("hint = %q, want a hint to use promote", hint)
 		}
 	}
 }
@@ -302,6 +362,9 @@ func TestPromoteLifecycle(t *testing.T) {
 	e := setup(t)
 	repo, commits := initTagRepo(t)
 	seedProjectAndProduction(t, e, "shop", repo)
+	// The promote asks for the volumes of the environment and refuses when
+	// it cannot answer; the stub docker has none (no backup runs).
+	stubDockerVolumes(t)
 
 	// Releases: agents may read them, newest first, stable only.
 	code, m := e.do(t, "GET", "/v1/projects/shop/releases", e.agent, nil)
@@ -770,6 +833,168 @@ func TestPublicAccessModeOnlyForProduction(t *testing.T) {
 		access, _ := envObj["access"].(map[string]any)
 		if access["mode"] != "public" {
 			t.Errorf("mode = %v, want public", access["mode"])
+		}
+	}
+}
+
+// The pre-promote backup fails closed: an environment whose volumes cannot
+// be determined (docker or store hiccup) refuses the promote with 409
+// backup_failed instead of silently skipping the mandatory backup.
+func TestPromoteVolumeCheckFailsClosed(t *testing.T) {
+	e := setup(t)
+	repo, _ := initTagRepo(t)
+	seedProjectAndProduction(t, e, "shop", repo)
+	oldVolumes := productionVolumes
+	productionVolumes = func(s *Server, project string) ([]string, error) {
+		return nil, errors.New("docker is down")
+	}
+	t.Cleanup(func() { productionVolumes = oldVolumes })
+
+	before := len(mustDeployments(t, e.st, "shop", "production"))
+	code, m := e.do(t, "POST", "/v1/projects/shop/environments/production/promote", e.oper, map[string]any{"tag": "v1.2.3"})
+	if code != 409 || errCode(t, m) != "backup_failed" {
+		t.Fatalf("promote with a broken volume check code=%d m=%v, want 409 backup_failed", code, m)
+	}
+	if after := len(mustDeployments(t, e.st, "shop", "production")); after != before {
+		t.Errorf("the refused promote created %d deployment(s), want none", after-before)
+	}
+}
+
+// A failed pin write answers 500 and creates no deployment: the promote
+// steps are ordered so a failure before the start cannot leave an orphaned
+// queued promote that restart recovery would run.
+func TestPromoteEnvWriteFailureCreatesNoDeployment(t *testing.T) {
+	e := setup(t)
+	repo, commits := initTagRepo(t)
+	seedProjectAndProduction(t, e, "shop", repo)
+	stubDockerVolumes(t)
+	oldWrite := updatePromotedEnv
+	updatePromotedEnv = func(s *Server, env store.Environment) error {
+		return errors.New("disk on fire")
+	}
+	t.Cleanup(func() { updatePromotedEnv = oldWrite })
+	promote := "/v1/projects/shop/environments/production/promote"
+
+	// The create path (202): the pin write fails, nothing else happens.
+	before := len(mustDeployments(t, e.st, "shop", "production"))
+	code, m := e.do(t, "POST", promote, e.oper, map[string]any{"tag": "v1.2.3"})
+	if code != 500 {
+		t.Fatalf("promote with a failing pin write code=%d m=%v, want 500", code, m)
+	}
+	if after := len(mustDeployments(t, e.st, "shop", "production")); after != before {
+		t.Errorf("the failed promote left %d deployment(s) behind, want none", after-before)
+	}
+	env, _ := e.st.EnvironmentByKind("shop", "production")
+	if env.DesiredRef != "" || env.DesiredSHA != "" || env.PinnedSHA != "" {
+		t.Errorf("the pin columns were written: ref=%q sha=%q pinned=%q", env.DesiredRef, env.DesiredSHA, env.PinnedSHA)
+	}
+
+	// The already-at-SHA path (200) answers 500 as well and creates
+	// nothing.
+	cur := store.Deployment{ID: "dep_cur00101", Project: "shop", Env: "production", Ref: "v1.0.0",
+		SHA: commits["c1"], Source: "promote", State: "succeeded", FinishedAt: "2026-12-21T00:00:00Z"}
+	if err := e.st.CreateDeployment(cur); err != nil {
+		t.Fatal(err)
+	}
+	env, _ = e.st.EnvironmentByKind("shop", "production")
+	env.CurrentDeploymentID = cur.ID
+	if err := e.st.UpdateEnvironment(env); err != nil {
+		t.Fatal(err)
+	}
+	code, m = e.do(t, "POST", promote, e.oper, map[string]any{"tag": "v1.0.0"})
+	if code != 500 {
+		t.Fatalf("200 promote with a failing pin write code=%d m=%v, want 500", code, m)
+	}
+	if after := len(mustDeployments(t, e.st, "shop", "production")); after != before+1 {
+		t.Errorf("the failed 200 promote changed the deployments: %d, want %d", after, before+1)
+	}
+}
+
+// verifyProject answers with the visibility-filtered project: an agent
+// verifying its project must not learn the production environment or the
+// deployment id of it.
+func TestVerifyProjectHidesProduction(t *testing.T) {
+	e := setup(t)
+	repo, _ := initTagRepo(t)
+	if code, m := e.do(t, "POST", "/v1/projects", e.agent, map[string]any{"name": "shop", "repo_url": repo}); code != 201 {
+		t.Fatalf("create project code=%d m=%v", code, m)
+	}
+	if code, m := e.do(t, "POST", "/v1/projects/shop/environments/production", e.oper, map[string]any{}); code != 201 {
+		t.Fatalf("create production code=%d m=%v", code, m)
+	}
+	dep := store.Deployment{ID: "dep_prodle01", Project: "shop", Env: "production", Ref: "v1.2.3",
+		SHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Source: "promote", State: "succeeded", FinishedAt: "2026-12-21T00:00:00Z"}
+	if err := e.st.CreateDeployment(dep); err != nil {
+		t.Fatal(err)
+	}
+	env, _ := e.st.EnvironmentByKind("shop", "production")
+	env.CurrentDeploymentID = dep.ID
+	if err := e.st.UpdateEnvironment(env); err != nil {
+		t.Fatal(err)
+	}
+
+	code, m := e.do(t, "POST", "/v1/projects/shop/verify", e.agent, nil)
+	if code != 200 {
+		t.Fatalf("agent verifies code=%d m=%v, want 200 (the repo is readable)", code, m)
+	}
+	raw, _ := json.Marshal(m)
+	if strings.Contains(string(raw), "production") || strings.Contains(string(raw), dep.ID) {
+		t.Errorf("the verify answer leaks production to the agent: %s", raw)
+	}
+	// The operator sees everything as before.
+	code, m = e.do(t, "POST", "/v1/projects/shop/verify", e.oper, nil)
+	if code != 200 {
+		t.Fatalf("operator verifies code=%d m=%v, want 200", code, m)
+	}
+	if raw, _ := json.Marshal(m); !strings.Contains(string(raw), "production") {
+		t.Error("the operator no longer sees production in the verify answer")
+	}
+}
+
+// The generic handlers keep their production guards even though the
+// dedicated routes shadow them over HTTP: a future route refactor must not
+// reopen them. The handlers are invoked directly here.
+func TestProductionGenericHandlerGuards(t *testing.T) {
+	e := setup(t)
+	seedProjectAndProduction(t, e, "shop", "/tmp/shop")
+	agent := store.Token{ID: "tok_agent1", Role: "agent"}
+	oper := store.Token{ID: "tok_oper01", Role: "operator"}
+
+	// The generic rollback refuses production for everyone.
+	code, m := callHandler(t, e, e.api.rollback, "POST",
+		"/v1/projects/shop/environments/production/rollback",
+		map[string]string{"p": "shop", "env": "production"}, agent, map[string]any{"to": "previous"})
+	if code != 403 || errCode(t, m) != "forbidden" {
+		t.Errorf("generic rollback as agent code=%d m=%v, want 403 forbidden", code, m)
+	}
+	code, m = callHandler(t, e, e.api.rollback, "POST",
+		"/v1/projects/shop/environments/production/rollback",
+		map[string]string{"p": "shop", "env": "production"}, oper, map[string]any{"to": "previous"})
+	if code != 409 || errCode(t, m) != "ref_not_allowed" {
+		t.Errorf("generic rollback as operator code=%d m=%v, want 409 ref_not_allowed", code, m)
+	}
+	if obj, _ := m["error"].(map[string]any); obj != nil {
+		if hint, _ := obj["hint"].(string); !strings.Contains(hint, "production/rollback") {
+			t.Errorf("hint = %q, want a hint to the production route", hint)
+		}
+	}
+
+	// The generic createEnv refuses production for everyone.
+	code, m = callHandler(t, e, e.api.createEnv, "POST",
+		"/v1/projects/shop/environments/production",
+		map[string]string{"p": "shop", "env": "production"}, agent, map[string]any{})
+	if code != 403 || errCode(t, m) != "forbidden" {
+		t.Errorf("generic createEnv as agent code=%d m=%v, want 403 forbidden", code, m)
+	}
+	code, m = callHandler(t, e, e.api.createEnv, "POST",
+		"/v1/projects/shop/environments/production",
+		map[string]string{"p": "shop", "env": "production"}, oper, map[string]any{})
+	if code != 409 || errCode(t, m) != "ref_not_allowed" {
+		t.Errorf("generic createEnv as operator code=%d m=%v, want 409 ref_not_allowed", code, m)
+	}
+	if obj, _ := m["error"].(map[string]any); obj != nil {
+		if hint, _ := obj["hint"].(string); !strings.Contains(hint, "environments/production") {
+			t.Errorf("hint = %q, want a hint to the dedicated production route", hint)
 		}
 	}
 }

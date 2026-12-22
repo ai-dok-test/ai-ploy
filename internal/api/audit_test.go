@@ -254,3 +254,77 @@ func TestAuditDownloadJSON(t *testing.T) {
 		t.Fatalf("json entries = %v, want the filtered entry", entries)
 	}
 }
+
+// TestAuditExplicitInvalidLimitAfterRange: an explicitly invalid limit or
+// after, and an inverted range, answer 400 invalid_request instead of
+// silently degrading to a default or an empty result. Absent parameters
+// keep the defaults (newest 100 / 200).
+func TestAuditExplicitInvalidLimitAfterRange(t *testing.T) {
+	e := setup(t)
+	for _, q := range []string{
+		"limit=0", "limit=-5",
+		"after=0", "after=-1",
+		"from=2026-01-02T00%3A00%3A00Z&to=2026-01-01T00%3A00%3A00Z",
+	} {
+		code, m := e.do(t, "GET", "/v1/audit?"+q, e.oper, nil)
+		if code != 400 {
+			t.Errorf("%s: code=%d m=%v, want 400 invalid_request", q, code, m)
+			continue
+		}
+		errObj, _ := m["error"].(map[string]any)
+		if errObj == nil || errObj["code"] != "invalid_request" {
+			t.Errorf("%s: error = %v, want invalid_request", q, m["error"])
+		}
+	}
+	// from == to stays a valid (single point) range.
+	q := url.Values{"from": {"2026-01-01T00:00:00Z"}, "to": {"2026-01-01T00:00:00Z"}}
+	if code, m := e.do(t, "GET", "/v1/audit?"+q.Encode(), e.oper, nil); code != 200 {
+		t.Errorf("from==to code=%d m=%v, want 200", code, m)
+	}
+}
+
+// TestAuditDownloadCSVFormulaInjection: cells whose first character (after
+// a leading tab or CR) is one of = + - @ are prefixed with a single quote,
+// so opening the export in a spreadsheet does not evaluate them as
+// formulas. Plain cells stay unchanged.
+func TestAuditDownloadCSVFormulaInjection(t *testing.T) {
+	e := setup(t)
+	e.st.Audit("tok_f", `=HYPERLINK("http://evil")`, "=1+1", 200, `=cmd|' /C calc'!A0`)
+	e.st.Audit("tok_f", "plain.action", "plain-res", 200, "10.0.0.5")
+	e.st.Audit("tok_f", "tab.action", "\t=evil", 200, "\t-suffix")
+
+	code, _, body := logTestRaw(t, e, "GET", "/v1/audit?download=csv", e.oper)
+	if code != 200 {
+		t.Fatalf("csv download code=%d", code)
+	}
+	rows, err := csv.NewReader(strings.NewReader(body)).ReadAll()
+	if err != nil {
+		t.Fatalf("parse csv: %v %s", err, body)
+	}
+	byResource := map[string][]string{}
+	for _, row := range rows[1:] {
+		byResource[row[4]] = row
+	}
+	// The formula-looking cells carry the neutralizing quote (id, action,
+	// resource and ip columns).
+	row := byResource["'=1+1"]
+	if row == nil {
+		t.Fatalf("the =1+1 resource is not neutralized:\n%s", body)
+	}
+	if row[3] != `'=HYPERLINK("http://evil")` {
+		t.Errorf("action cell = %q, want the quoted formula", row[3])
+	}
+	if row[6] != `'=cmd|' /C calc'!A0` {
+		t.Errorf("ip cell = %q, want the quoted formula", row[6])
+	}
+	// A tab before the formula character is neutralized as well.
+	if row := byResource["'\t=evil"]; row == nil {
+		t.Errorf("the tab-prefixed resource is not neutralized:\n%s", body)
+	} else if row[6] != "'\t-suffix" {
+		t.Errorf("the tab-prefixed ip is not neutralized: %q", row[6])
+	}
+	// Plain cells stay unchanged.
+	if row := byResource["plain-res"]; row == nil || row[3] != "plain.action" || row[6] != "10.0.0.5" {
+		t.Errorf("the plain row changed: %v", row)
+	}
+}

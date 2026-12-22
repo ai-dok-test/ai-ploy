@@ -506,3 +506,68 @@ func TestCleanupOnceNeverDestroysProduction(t *testing.T) {
 		t.Errorf("production was touched by the cleanup: state=%q destroyed_at=%q", stored.State, stored.DestroyedAt)
 	}
 }
+
+// gitCheckoutTargets returns the target of every git checkout the runner
+// saw (git checkout -f <sha>).
+func (f *pipelineFixture) gitCheckoutTargets() []string {
+	f.runner.mu.Lock()
+	defer f.runner.mu.Unlock()
+	var out []string
+	for _, c := range f.runner.calls {
+		if c.name == "git" && len(c.args) >= 3 && c.args[0] == "checkout" && c.args[1] == "-f" {
+			out = append(out, c.args[2])
+		}
+	}
+	return out
+}
+
+// A promote deployment checks out the stored SHA, not whatever the ref
+// points to now: a tag moved between the validation of the promote and the
+// checkout must not deploy an unvalidated commit while the pin columns
+// describe the validated one. A successful promote also keeps the pin:
+// the environment stays at the promoted tag until the next promote.
+func TestPromoteDeploysStoredSHAAndKeepsPin(t *testing.T) {
+	f := setupPipeline(t)
+	env := f.seed("shop", "production", envStateReady)
+	stored := "1111111111111111111111111111111111111111"
+	// What the promote handler writes before the deployment exists.
+	env.DesiredRef = "v1.2.3"
+	env.DesiredSHA = stored
+	env.PinnedSHA = stored
+	if err := f.st.UpdateEnvironment(env); err != nil {
+		t.Fatalf("update environment: %v", err)
+	}
+	// The ref points somewhere else than the stored SHA (the fake runner
+	// would resolve every ref to f.runner.sha).
+	dep := store.Deployment{
+		ID: store.RandID("dep_"), Project: "shop", Env: "production", Ref: "v1.2.3",
+		SHA: stored, Source: "promote", State: stateQueued, Phase: stateQueued,
+	}
+	if err := f.st.CreateDeployment(dep); err != nil {
+		t.Fatalf("create deployment: %v", err)
+	}
+
+	f.mgr.RunDeployment(dep.ID)
+
+	d := f.deployment(dep.ID)
+	if d.State != stateSucceeded {
+		t.Fatalf("state = %q, want succeeded (error %s)", d.State, d.ErrorCode)
+	}
+	if d.SHA != stored {
+		t.Errorf("deployed sha = %q, want the stored %q (the ref must not be re-resolved)", d.SHA, stored)
+	}
+	targets := f.gitCheckoutTargets()
+	if len(targets) == 0 || targets[len(targets)-1] != stored {
+		t.Errorf("checkouts = %v, want the stored sha %q", targets, stored)
+	}
+	e := f.environment("shop", "production")
+	if e.PinnedSHA != stored {
+		t.Errorf("pinned_sha = %q, want %q (a successful promote keeps the pin)", e.PinnedSHA, stored)
+	}
+	if e.DesiredRef != "v1.2.3" || e.DesiredSHA != stored {
+		t.Errorf("desired = %q/%q, want the promoted tag and its commit", e.DesiredRef, e.DesiredSHA)
+	}
+	if e.CurrentDeploymentID != dep.ID {
+		t.Errorf("current deployment = %q, want %q", e.CurrentDeploymentID, dep.ID)
+	}
+}

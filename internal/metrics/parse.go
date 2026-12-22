@@ -63,15 +63,25 @@ func parseDockerBytes(s string) (int64, bool) {
 }
 
 // parsePercent parses a docker stats percentage ("12.34%", 100 = one core).
+// parsePercent parses a docker percent value ("12.34%"). NaN, infinity
+// and negative values are rejected: a NaN sum would break the JSON
+// encoding of /metrics/now mid-response (oracle gate Pass 2), and docker
+// never reports a negative share.
 func parsePercent(s string) (float64, bool) {
 	v, err := strconv.ParseFloat(strings.TrimSuffix(strings.TrimSpace(s), "%"), 64)
-	return v, err == nil
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0, false
+	}
+	return v, true
 }
 
 // parseCount parses a plain non-negative integer ("5").
 func parseCount(s string) (int64, bool) {
 	v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
-	return v, err == nil
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return v, true
 }
 
 // containerStat is one row of `docker stats --no-stream --format '{{json .}}'`.

@@ -116,6 +116,46 @@ func (s *Store) CreateDashboardSession(idHash, csrf string, operatorID int, ip, 
 	return err
 }
 
+// CreateDashboardSessionForHash inserts a session in one transaction, but
+// only while the operator row still carries expectedPasswordHash — the
+// hash the login verified against. 0 rows (false) means the hash changed
+// in between: a reset (setup code, `operator set`, another process) ran
+// between the verification of the password and this insert, and the
+// session of the old password must not survive the reset. Nothing is
+// written then.
+func (s *Store) CreateDashboardSessionForHash(idHash, csrf, ip, createdAt, lastSeenAt, expiresAt, expectedPasswordHash string) (bool, error) {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return false, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		}
+	}()
+	res, err := conn.ExecContext(ctx, `INSERT INTO dashboard_sessions(id_hash,operator_id,csrf,ip,created_at,last_seen_at,expires_at,revoked_at)
+		SELECT ?,1,?,?,?,?,?,'' WHERE EXISTS(SELECT 1 FROM dashboard_operator WHERE id=1 AND password_hash=?)`,
+		idHash, csrf, ip, createdAt, lastSeenAt, expiresAt, expectedPasswordHash)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return false, err
+	}
+	committed = true
+	return n == 1, nil
+}
+
 // DashboardSessionByIDHash returns a session row by the hash of its id.
 func (s *Store) DashboardSessionByIDHash(idHash string) (DashboardSessionRow, bool, error) {
 	var row DashboardSessionRow

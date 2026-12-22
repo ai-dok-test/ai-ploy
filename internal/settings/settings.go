@@ -75,8 +75,35 @@ func redactURLPassword(value string) string {
 	if _, has := u.User.Password(); !has {
 		return value
 	}
-	return prefix + strings.Replace(rest, u.User.String(),
-		u.User.Username()+":"+redactionPlaceholder, 1)
+	// Rebuild the URL instead of replacing the raw userinfo substring: a
+	// password that the stored value carries percent-encoded (or raw)
+	// would not be found by a string replacement and would leak into
+	// every display path. The placeholder is written literally (Go would
+	// percent-encode it in userinfo), so a form round trip submits
+	// exactly what GET showed.
+	if u.Opaque != "" {
+		u.User = url.UserPassword(u.User.Username(), redactionPlaceholder)
+		return prefix + strings.Replace(u.String(), "%2A%2A%2A", redactionPlaceholder, 1)
+	}
+	var b strings.Builder
+	b.WriteString(prefix)
+	b.WriteString(u.Scheme)
+	b.WriteString("://")
+	b.WriteString(url.User(u.User.Username()).String())
+	b.WriteString(":")
+	b.WriteString(redactionPlaceholder)
+	b.WriteString("@")
+	b.WriteString(u.Host)
+	b.WriteString(u.EscapedPath())
+	if u.ForceQuery || u.RawQuery != "" {
+		b.WriteString("?")
+		b.WriteString(u.RawQuery)
+	}
+	if u.Fragment != "" {
+		b.WriteString("#")
+		b.WriteString(u.EscapedFragment())
+	}
+	return b.String()
 }
 
 // Setting is one entry of the snapshot as the API and the dashboard show
@@ -429,9 +456,13 @@ func (m *Manager) Set(changes map[string]string) (*Snapshot, []string, error) {
 		// overwrite a secret with the placeholder. An empty webhook URL
 		// clears it as usual.
 		value := changes[key]
-		if kept, keep := keepStoredValue(cur.Config(), key, value); keep {
-			value = kept
+		resolved, invalid := resolveRedactedValue(cur.Config(), key, value)
+		if invalid {
+			return nil, nil, &Error{Status: 400, Code: "invalid_setting",
+				Message: key + ": the redaction placeholder *** is only accepted as the whole value exactly as shown by GET /v1/settings, or as the password of a URL",
+				Hint:    "submit the value exactly as displayed, or with the stored password spliced in"}
 		}
+		value = resolved
 		if err := config.ApplySetting(&next, key, value); err != nil {
 			return nil, nil, &Error{Status: 400, Code: "invalid_setting",
 				Message: key + ": " + err.Error()}
@@ -494,32 +525,82 @@ func (m *Manager) Set(changes map[string]string) (*Snapshot, []string, error) {
 	return snap, changed, nil
 }
 
-// keepStoredValue reports whether a submitted value still contains the
-// redaction placeholder (the whole webhook value, or the password of a
-// URL) and returns the stored value to keep instead.
-func keepStoredValue(cfg config.Config, key, value string) (string, bool) {
+// resolveRedactedValue resolves a submitted value that still carries the
+// redaction placeholder (a form round trip: GET shows ***, PUT sends it
+// back):
+//
+//   - exactly the shown (redacted) stored value: keep the stored value;
+//   - a URL whose password is the placeholder but which differs elsewhere
+//     (e.g. a changed host): splice the stored password into the submitted
+//     URL, so the change takes effect and the secret is kept;
+//   - the placeholder anywhere else, or a stored value without a password
+//     to splice: invalid (the caller answers 400 and changes nothing).
+//
+// The webhook URL is redacted as a whole: only the exact placeholder
+// keeps the stored value (an empty value clears it, as usual).
+func resolveRedactedValue(cfg config.Config, key, value string) (string, bool) {
 	raw, _ := config.ReadSetting(cfg, key)
 	switch key {
 	case "monitor_webhook_url":
 		if value == redactionPlaceholder {
-			return raw, true
+			return raw, false
 		}
 	case "backup_repo", "github_api_url":
+		if value == Redact(key, raw) {
+			return raw, false
+		}
 		if hasPasswordPlaceholder(value) {
-			return raw, true
+			if spliced, ok := spliceURLPassword(raw, value); ok {
+				return spliced, false
+			}
+			return value, true
+		}
+		if strings.Contains(value, redactionPlaceholder) {
+			return value, true
 		}
 	}
 	return value, false
 }
 
+// spliceURLPassword puts the password of the stored URL into the submitted
+// one (which carries the placeholder as its password) and returns the
+// result. The restic "rest:" prefix of either value is preserved. ok is
+// false when the stored value has no password or either value does not
+// parse as a URL with userinfo.
+func spliceURLPassword(stored, submitted string) (string, bool) {
+	storedPW, ok := urlPassword(stored)
+	if !ok {
+		return "", false
+	}
+	prefix := ""
+	rest := submitted
+	if strings.HasPrefix(rest, "rest:") {
+		prefix, rest = "rest:", rest[len("rest:"):]
+	}
+	u, err := url.Parse(rest)
+	if err != nil || u.User == nil {
+		return "", false
+	}
+	if pw, has := u.User.Password(); !has || pw != redactionPlaceholder {
+		return "", false
+	}
+	u.User = url.UserPassword(u.User.Username(), storedPW)
+	return prefix + u.String(), true
+}
+
+// urlPassword returns the password of a (possibly rest:-prefixed) URL
+// value.
+func urlPassword(value string) (string, bool) {
+	u, err := url.Parse(strings.TrimPrefix(value, "rest:"))
+	if err != nil || u.User == nil {
+		return "", false
+	}
+	return u.User.Password()
+}
+
 // hasPasswordPlaceholder reports whether a URL value carries the redaction
 // placeholder as its password (same rest: handling as redactURLPassword).
 func hasPasswordPlaceholder(value string) bool {
-	rest := strings.TrimPrefix(value, "rest:")
-	u, err := url.Parse(rest)
-	if err != nil || u.User == nil {
-		return false
-	}
-	pw, ok := u.User.Password()
+	pw, ok := urlPassword(value)
 	return ok && pw == redactionPlaceholder
 }

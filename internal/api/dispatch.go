@@ -74,17 +74,18 @@ var dispatchMethods = map[string]bool{
 //     by Caddy for the dashboard site) or, when absent, from outer's
 //     RemoteAddr — so audit entries of dashboard actions show the operator's
 //     address and never an address the browser sent;
-//   - X-Aiploy-Client-Serial, X-Aiploy-Client-Fingerprint and
-//     X-Aiploy-Proxy-Generation when Caddy stamped them on the outer
-//     request: the dashboard listener is loopback-only and Caddy overwrites
+//   - X-Aiploy-Client-Serial (always, "<nil>" when Caddy stamped none),
+//     X-Aiploy-Client-Fingerprint and X-Aiploy-Proxy-Generation when Caddy
+//     stamped them on the outer request: the dashboard listener is
+//     loopback-only and Caddy overwrites
 //     these headers for its site, so the values are trusted exactly like on
 //     the loopback API listener (client certificate binding and the
-//     generation marker of a pending guarded switch). With mTLS enabled a
-//     request without a serial stamp counts as "no certificate presented"
-//     (<nil>): the binding then decides (401 client_certificate_required in
-//     the required mode); only the equality of certificate and token is not
-//     checked for a dispatched request (the browser certificate belongs to
-//     one of the operator's API tokens, see mtlsBindingOK);
+//     generation marker of a pending guarded switch). The binding then
+//     decides on the stamp (401 client_certificate_required in the required
+//     mode when the browser presented none); only the equality of
+//     certificate and token is not checked for a dispatched request (the
+//     browser certificate belongs to one of the operator's API tokens, see
+//     mtlsBindingOK);
 //   - Content-Type of outer, but only when it parses (mime.ParseMediaType)
 //     as application/json — the original string is copied, so a
 //     "; charset=utf-8" suffix is kept;
@@ -196,14 +197,14 @@ func (s *Server) innerRequestCfg(outer *http.Request, token string, cfg config.C
 			inner.Header.Set(h, v)
 		}
 	}
-	// A dispatch always stands for a browser request. With mTLS enabled such
-	// a request always carries the serial stamp — "<nil>" when the browser
-	// presented no certificate — so the binding decides as it does for a
-	// request that came through Caddy (required: 401
-	// client_certificate_required). Only a peer that connected directly to
-	// the loopback listener sends no header, and it is not trusted more
-	// than a browser here.
-	if _, present := outer.Header["X-Aiploy-Client-Serial"]; !present && cfg.MTLSEnabled() {
+	// A dispatch always stands for a browser request, so it always carries
+	// the serial stamp: "<nil>" when the browser presented no certificate.
+	// Unconditional on purpose: the snapshot read here and the one
+	// mtlsBindingOK reads in auth() can differ (a guarded switch confirmed
+	// in between), and an absent header would be treated there as a direct
+	// loopback request and allowed (oracle gate Pass 2). With mTLS off the
+	// binding returns before it ever looks at the header.
+	if _, present := outer.Header["X-Aiploy-Client-Serial"]; !present {
 		inner.Header.Set("X-Aiploy-Client-Serial", "<nil>")
 	}
 	// Parsed, not compared as a string: only a JSON body is forwarded, with

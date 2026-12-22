@@ -55,7 +55,11 @@ func (s *Server) auditList(w http.ResponseWriter, r *http.Request) {
 // parseAuditFilter reads and validates the filter parameters of §4.5. Times
 // are normalized to UTC RFC 3339: the audit writes store UTC, so the store
 // compares the strings lexically. Invalid values answer 400 invalid_request
-// (§6: an invalid time range is an invalid_request).
+// (§6: an invalid time range is an invalid_request) — including an empty or
+// negative limit and after, and an inverted range, so a mistyped filter
+// never silently degrades to a default or an empty result. Absent
+// parameters keep the defaults: newest 100 without any parameter, 200 with
+// filters.
 func parseAuditFilter(w http.ResponseWriter, q url.Values) (store.AuditFilter, bool) {
 	bad := func(msg string) bool {
 		writeErr(w, 400, "invalid_request", msg, "", nil)
@@ -65,12 +69,14 @@ func parseAuditFilter(w http.ResponseWriter, q url.Values) (store.AuditFilter, b
 		Action:         q.Get("action"),
 		ResourcePrefix: q.Get("resource"),
 	}
+	var fromT, toT time.Time
 	if v := q.Get("from"); v != "" {
 		t, err := time.Parse(time.RFC3339, v)
 		if err != nil {
 			bad("from must be an RFC 3339 time")
 			return store.AuditFilter{}, false
 		}
+		fromT = t
 		f.From = t.UTC().Format(time.RFC3339)
 	}
 	if v := q.Get("to"); v != "" {
@@ -79,11 +85,18 @@ func parseAuditFilter(w http.ResponseWriter, q url.Values) (store.AuditFilter, b
 			bad("to must be an RFC 3339 time")
 			return store.AuditFilter{}, false
 		}
+		toT = t
 		f.To = t.UTC().Format(time.RFC3339)
+	}
+	// An inverted range would be an empty result that looks like "nothing
+	// happened": refuse it instead.
+	if !fromT.IsZero() && !toT.IsZero() && fromT.After(toT) {
+		bad("from must not be after to")
+		return store.AuditFilter{}, false
 	}
 	if v := q.Get("after"); v != "" {
 		id, err := strconv.ParseInt(v, 10, 64)
-		if err != nil || id < 0 {
+		if err != nil || id <= 0 {
 			bad("after must be an audit entry id")
 			return store.AuditFilter{}, false
 		}
@@ -98,14 +111,33 @@ func parseAuditFilter(w http.ResponseWriter, q url.Values) (store.AuditFilter, b
 		f.Limit = 200
 		if v := q.Get("limit"); v != "" {
 			n, err := strconv.Atoi(v)
-			if err != nil {
-				bad("limit must be a number")
+			if err != nil || n <= 0 {
+				bad("limit must be a positive number")
 				return store.AuditFilter{}, false
 			}
 			f.Limit = n
 		}
 	}
 	return f, true
+}
+
+// csvSafeCell neutralizes spreadsheet formula injection: a cell that begins
+// (after a leading tab or CR) with one of = + - @ is prefixed with a single
+// quote, so Excel and LibreOffice do not evaluate it as a formula when the
+// exported CSV is opened. Applied to the free-text columns of the audit
+// export (action, resource, ip — and the id for symmetry).
+func csvSafeCell(s string) string {
+	i := 0
+	for i < len(s) && (s[i] == '\t' || s[i] == '\r') {
+		i++
+	}
+	if i < len(s) {
+		switch s[i] {
+		case '=', '+', '-', '@':
+			return "'" + s
+		}
+	}
+	return s
 }
 
 // writeAuditDownload streams the filtered entries as a file (§4.5). The
@@ -121,9 +153,9 @@ func (s *Server) writeAuditDownload(w http.ResponseWriter, r *http.Request, tok 
 		_ = cw.Write([]string{"id", "ts", "token_id", "action", "resource", "status", "ip"})
 		for _, e := range entries {
 			_ = cw.Write([]string{
-				fmt.Sprint(e["id"]), fmt.Sprint(e["ts"]), fmt.Sprint(e["token_id"]),
-				fmt.Sprint(e["action"]), fmt.Sprint(e["resource"]), fmt.Sprint(e["status"]),
-				fmt.Sprint(e["ip"]),
+				csvSafeCell(fmt.Sprint(e["id"])), fmt.Sprint(e["ts"]), fmt.Sprint(e["token_id"]),
+				csvSafeCell(fmt.Sprint(e["action"])), csvSafeCell(fmt.Sprint(e["resource"])), fmt.Sprint(e["status"]),
+				csvSafeCell(fmt.Sprint(e["ip"])),
 			})
 		}
 		cw.Flush()
