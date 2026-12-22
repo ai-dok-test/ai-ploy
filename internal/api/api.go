@@ -310,6 +310,17 @@ func (s *Server) lookupClientCert(serialHdr string) (store.ClientCert, bool) {
 	return cert, true
 }
 
+// productionHidden reports whether the token must not see a production
+// environment at all (spec 07 §4.3): agents get 403 and production is left
+// out of every list.
+func productionHidden(tok store.Token, kind string) bool {
+	return kind == "production" && tok.Role != "operator"
+}
+
+// kindOperatorOnly reports the environments whose secrets, backups and
+// destruction are reserved to the operator: beta (as today) and production.
+func kindOperatorOnly(kind string) bool { return kind == "beta" || kind == "production" }
+
 // scopeOK checks a project token against the path parameter.
 func scopeOK(w http.ResponseWriter, r *http.Request, project string) bool {
 	tok, _ := tokenFrom(r)
