@@ -11,9 +11,11 @@ third machine. `test-03` (`test-03.lan`) is the hosting host with the dashboard;
 hosting installation with its own domain for attaching (checked on 2026-12-22: ports
 80 and 443 free there, neither Docker nor Caddy installed, 4 GiB RAM, 18 GB free).
 
-**Status 2026-12-22: spikes S-D2–S-D4 done, design review done, Passes 1–3 implemented and
-verified live (test-03; test-04 attached)** (S-D1 open — operator's browser, decides lane H0).
-Every pass ends
+**Status 2026-12-22 (end of the first implementation run): Passes 1–5 implemented and verified
+live on test-03 (test-04 attached); final oracle gate over Pass 3/4 done, its blockers repaired.**
+Open by decision: S-D1 (operator's browser) and with it lane H0 (manifest registration,
+FEAS-11); ACME/public operation until there is a real domain; the Pass-2/3/4 "can wait" lists
+in `docs/plan/phase1-fortschritt.md`. No release published. Every pass ends
 with `go vet ./...` and `go test ./...` exit 0, a live check where the pass touches the
 platform, an oracle gate, a commit and a line in `docs/plan/phase1-fortschritt.md`. No
 release is published without the operator's go-ahead.
@@ -311,6 +313,13 @@ Why this order:
 - **The browser certificate for public operation is imported by hand.**
 - `GET /v1/overview` answers `null` for an empty store today; the pages handle it, and
   lane H may return `[]` instead.
+- **Residual (final gate):** the generation marker of a pending switch can be forged by a
+  local process that holds an operator token and talks to the loopback listener — such a
+  process can start a switch anyway; through Caddy the marker is always overwritten.
+  The installer's host line carries the bootstrap operator token; after attaching, the page
+  asks to revoke it, which also disables the installer's account detection (mint a code by
+  hand then). One-time values are shown once per session and redirect target path (a second
+  tab on the same path would be that one display).
 - **test-04 is agent machine and attached hosting host at the same time during the
   tests.** The host one-liner installs Docker, Caddy and the firewall rules there; the
   agent client keeps its own configuration and certificate for test-03. 4 GiB RAM are

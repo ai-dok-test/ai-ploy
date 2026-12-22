@@ -520,6 +520,11 @@ runbook). This step is manual in this version.
   compromised operator machine or a phishing page is not mitigated.
 - This host holds operator tokens for every attached host (§4.7).
 - Lockout counters are in memory and reset with the daemon.
+- The generation marker of a pending switch can be forged by a local process that holds an
+  operator token and talks to the loopback listener; through Caddy the marker is always
+  overwritten, and such a process can start a switch anyway.
+- `POST /v1/projects/{p}/github/check` is operator only (new endpoints are operator only
+  unless stated); agents get the automatic resolution at creation, verify and deployment.
 - ACME and public operation are untested until there is a real domain; the guarded
   switch limits the damage of a wrong switch to the time until the revert.
 
