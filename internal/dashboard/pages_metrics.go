@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"aiploy/internal/hosts"
 )
 
 // RegisterMetricsPages registers the metrics page and its export routes.
@@ -416,9 +418,9 @@ func metricsExport(cx *Context, kind string) (any, error) {
 	}
 	q.Set("kind", kind)
 	q.Set("format", exportFormatOf(cx))
-	st, hdr, body, err := callAPIStream(cx, http.MethodGet, "metrics/export", q, nil)
+	st, hdr, body, err := callAPIStreamLimit(cx, http.MethodGet, "metrics/export", q, nil, hosts.DefaultMaxResponse)
 	if err != nil {
-		return nil, err
+		return nil, downloadErr(cx, err)
 	}
 	if st != http.StatusOK {
 		e := parseAPIError(st, body)

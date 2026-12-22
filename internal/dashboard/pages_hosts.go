@@ -23,6 +23,7 @@ func RegisterHostPages(s *Server) {
 	s.Action("/hosts/attach", actionAttachHost)
 	s.Action("/hosts/{id}/check", actionCheckHost)
 	s.Action("/hosts/{id}/detach", actionDetachHost)
+	s.Action("/hosts/{id}/enroll", actionEnrollHost)
 }
 
 // hostRow is one row of the hosts table.
@@ -105,12 +106,17 @@ func actionAttachHost(cx *Context) (string, error) {
 }
 
 // actionCheckHost probes reachability and health now (POST /v1/hosts/{id}/check).
+//
+// The call belongs to the LOCAL API: the host rows live here, the subtree
+// /v1/hosts is local-only and the allowlist refuses it on an attached host
+// (there the call would answer "host_unreachable" instead of doing the
+// work). The probe of the health itself is the manager's business.
 func actionCheckHost(cx *Context) (string, error) {
 	id := cx.Params["id"]
 	if !validOpaqueID(id) {
 		return "", cx.Fail(http.StatusNotFound, "not_found", failFlash("not_found", "Unbekannter Host."), "")
 	}
-	status, out, err := cx.API(http.MethodPost, "hosts/"+id+"/check", nil, nil)
+	status, out, err := cx.APIOn("local", http.MethodPost, "hosts/"+id+"/check", nil, nil)
 	if err != nil || status >= 300 {
 		return "", actionFail(cx, status, out, err)
 	}
@@ -144,7 +150,7 @@ func actionDetachHost(cx *Context) (string, error) {
 	if confirm != name {
 		return "", cx.Fail(http.StatusBadRequest, "invalid_request", failFlash("invalid_request", "Bitte den Host-Namen exakt eintippen, um abzukoppeln."), "")
 	}
-	status, out, err := cx.API(http.MethodDelete, "hosts/"+id, nil, nil)
+	status, out, err := cx.APIOn("local", http.MethodDelete, "hosts/"+id, nil, nil)
 	if err != nil || status >= 300 {
 		return "", actionFail(cx, status, out, err)
 	}
@@ -157,5 +163,27 @@ func actionDetachHost(cx *Context) (string, error) {
 	} else {
 		cx.Flash("info", "Host abgekoppelt. Das Token konnte auf dem Host nicht widerrufen werden — dort von Hand löschen (DELETE /v1/tokens/{id}).")
 	}
+	return "/hosts", nil
+}
+
+// actionEnrollHost enrolls a client certificate for an attached host (POST
+// /v1/hosts/{id}/enroll, spec 07 §4.7). Like check and detach the call
+// belongs to the LOCAL API: the enrollment token is minted on that host
+// and redeemed by the manager here — the subtree /v1/hosts is local-only.
+func actionEnrollHost(cx *Context) (string, error) {
+	id := cx.Params["id"]
+	if !validOpaqueID(id) || id == "local" {
+		return "", cx.Fail(http.StatusBadRequest, "invalid_request", failFlash("invalid_request", "Unbekannter Host."), "")
+	}
+	token := strings.TrimSpace(cx.R.PostForm.Get("enroll_token"))
+	if token == "" {
+		return "", cx.Fail(http.StatusBadRequest, "invalid_request", failFlash("invalid_request", "Es wird ein Enrollment-Token des Hosts benötigt."), "")
+	}
+	body := map[string]any{"enroll_token": token}
+	status, out, err := cx.APIOn("local", http.MethodPost, "hosts/"+id+"/enroll", nil, jsonBody(body))
+	if err != nil || status >= 300 {
+		return "", actionFail(cx, status, out, err)
+	}
+	cx.Flash("ok", "Client-Zertifikat für den Host eingeschrieben.")
 	return "/hosts", nil
 }

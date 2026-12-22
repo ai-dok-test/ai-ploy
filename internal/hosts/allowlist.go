@@ -71,7 +71,17 @@ func Allowed(method, rawPath string, query url.Values) bool {
 		return method == "GET" && len(rest) == 1
 	case "projects":
 		// The full project subtree incl. environments, deployments, secrets
-		// and backups (the dashboard operates a project there as here).
+		// and backups (the dashboard operates a project there as here) —
+		// except the GitHub registration of that host: PUT/DELETE of the
+		// installation stays operator-only ON the attached host, the
+		// dashboard only reads.
+		if method != "GET" {
+			for _, s := range rest {
+				if s == "github" {
+					return false
+				}
+			}
+		}
 		return allowedMethods[method]
 	case "deployments":
 		// GET the deployment and its logs, POST cancel (spec 02): a cancel

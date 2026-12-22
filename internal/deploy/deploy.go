@@ -86,24 +86,26 @@ func (m *Manager) UseSettings(set *settings.Manager) { m.set = set }
 // is loaded and persisted as before.
 func (m *Manager) ReloadProxy() error {
 	if m.set == nil {
-		return m.ReloadProxyCfg(m.cfg)
+		_, err := m.ReloadProxyCfg(m.cfg)
+		return err
 	}
 	return m.set.ReloadProxyFromStore(m.st)
 }
 
-// ReloadProxyCfg renders and loads the proxy configuration from the given
-// snapshot (the blue-green switch). With a pending guarded switch the
-// overlay wins over the caller's snapshot — the caller read it before the
-// switch started, and loading it would undo the switch — and the render is
-// loaded without persisting; otherwise the caller's snapshot is loaded and
-// persisted as before. The operation runs under the settings manager's
-// switch mutex, so render and verification of the blue-green switch cannot
-// interleave with a guarded switch, confirm or revert.
-func (m *Manager) ReloadProxyCfg(cfg config.Config) error {
+// ReloadProxyCfg renders and loads the proxy configuration for the
+// blue-green switch. The settings manager decides which snapshot is
+// rendered — the CURRENT confirmed snapshot plus the pending overlay, never
+// the caller's copy: the caller read its snapshot before the route switch
+// started, and a reachability switch confirmed in between must not be
+// undone by this reload. It returns the configuration that was rendered:
+// the caller (switchRoute) verifies the route against exactly it, so
+// render and verification always judge the same TLS mode. The operation
+// runs under the settings manager's switch mutex.
+func (m *Manager) ReloadProxyCfg(cfg config.Config) (config.Config, error) {
 	if m.set == nil {
-		return proxy.ReloadFromStore(cfg, m.st)
+		return cfg, proxy.ReloadFromStore(cfg, m.st)
 	}
-	return m.set.ReloadProxyCfgFromStore(cfg, m.st)
+	return m.set.ReloadProxyCfgFromStore(m.st)
 }
 
 // gitLock returns the mutex of a checkout directory. Every git command that

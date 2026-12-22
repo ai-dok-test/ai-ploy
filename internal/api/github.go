@@ -44,6 +44,8 @@ func (s *Server) registerGitHubRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /v1/projects/{p}/github", s.auth(s.putProjectGitHub, true))
 	mux.HandleFunc("GET /v1/projects/{p}/github", s.auth(s.getProjectGitHub, false))
 	mux.HandleFunc("DELETE /v1/projects/{p}/github", s.auth(s.deleteProjectGitHub, true))
+	// Operator only like PUT/DELETE (spec 07 §4.1): the check stores an
+	// installation and reads its id (see checkProjectGitHub).
 	mux.HandleFunc("POST /v1/projects/{p}/github/check", s.auth(s.checkProjectGitHub, true))
 }
 
@@ -313,8 +315,17 @@ func (s *Server) deleteProjectGitHub(w http.ResponseWriter, r *http.Request) {
 // page (phase D lane H1, spec 07 §4.8): it reports the stored installation
 // or resolves a missing one on demand. The answer never contains credentials;
 // a failed resolution is reported in "error" and is not fatal.
+//
+// Operator only (spec 07 §4.1: new endpoints are operator only unless
+// stated otherwise): the check resolves and STORES an installation and
+// exposes its id — exactly what PUT/DELETE of the same resource demand the
+// operator for. An agent would be able to write the installation mapping
+// (and read its id) with a project-scoped token.
 func (s *Server) checkProjectGitHub(w http.ResponseWriter, r *http.Request) {
 	tok, _ := tokenFrom(r)
+	if !requireOperator(w, r) {
+		return
+	}
 	name := r.PathValue("p")
 	if !scopeOK(w, r, name) {
 		return

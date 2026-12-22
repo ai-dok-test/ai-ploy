@@ -517,8 +517,35 @@ func TestSettingsProxySwitchFlow(t *testing.T) {
 	if code, _ = e.do(t, "POST", "/v1/settings/pending/revert", e.oper, nil); code != 409 {
 		t.Fatalf("second revert code = %d, want 409", code)
 	}
-	// The revert is audited with the reason.
+	// The confirm answer carries the operator's attribution: the audit rows
+	// of start, confirm and revert carry the operator's token id and
+	// address (never "daemon" for an operator action).
+	oper, ok := e.st.TokenByFull(e.oper)
+	if !ok {
+		t.Fatal("operator token not found")
+	}
 	entries, _ := e.st.ListAudit(50)
+	byAction := map[string]map[string]any{}
+	for _, row := range entries {
+		if a, _ := row["action"].(string); strings.HasPrefix(a, "settings.") {
+			if _, dup := byAction[a]; !dup {
+				byAction[a] = row
+			}
+		}
+	}
+	for _, action := range []string{"settings.proxy_pending", "settings.confirmed", "settings.reverted"} {
+		row, ok := byAction[action]
+		if !ok {
+			t.Fatalf("no audit row for %s", action)
+		}
+		if row["token_id"] != oper.ID {
+			t.Fatalf("%s audit token = %v, want the operator's token id %s", action, row["token_id"], oper.ID)
+		}
+		if ip, _ := row["ip"].(string); ip == "" || ip == "daemon" {
+			t.Fatalf("%s audit ip = %v, want the operator's address", action, row["ip"])
+		}
+	}
+	// The revert is audited with the reason.
 	found := false
 	for _, row := range entries {
 		if row["action"] == "settings.reverted" {

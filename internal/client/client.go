@@ -45,6 +45,13 @@ const ProbeTimeout = 30 * time.Second
 // ErrResponseTooLarge is returned when a capped response exceeds its limit.
 var ErrResponseTooLarge = errors.New("the response exceeds the size limit")
 
+// DefaultMaxResponse caps every response this package reads: the JSON calls
+// of the CLI and MCP, and the attach and renewal helpers (the shape the
+// dashboard uses for attached hosts carries its own, much smaller caps on
+// top; dashboard downloads pass an explicit 64 MiB limit). No read in this
+// package is unbounded — a compromised endpoint cannot stream into memory.
+const DefaultMaxResponse = 8 << 20
+
 // DialFunc opens the raw connection for a request. Production leaves it nil
 // (the transport dials normally); the tests map the platform names of a fake
 // host to local listeners.
@@ -394,7 +401,9 @@ func (c *Client) postRenew() (keyPEM, certPEM []byte, err error) {
 }
 
 // rebuildTransport rebuilds the HTTP client with the key pair currently
-// configured (files on disk or the in-memory pair).
+// configured: files on disk (CLI) or the in-memory pair, which the renewal
+// swapped (attached hosts). Called from New and from the renewal paths
+// (renewMu held), so the in-memory pair is read without an extra lock.
 func (c *Client) rebuildTransport() error {
 	tr, err := TransportWithRoots(c.cfg.RootPEM)
 	if err != nil {
@@ -411,6 +420,11 @@ func (c *Client) rebuildTransport() error {
 		if err != nil {
 			return fmt.Errorf("client key %s is not readable — run 'aiploy mtls enroll' first: %w", c.cfg.KeyFile, err)
 		}
+	} else if len(c.certPEM) > 0 {
+		// Memory mode: the renewal replaced the in-memory pair — the
+		// transport must present the CURRENT certificate, never the one the
+		// client was built with (it may already be expired).
+		certPEM, keyPEM = c.certPEM, c.keyPEM
 	}
 	pair, err := LoadClientPair(certPEM, keyPEM)
 	if err != nil {
@@ -467,7 +481,8 @@ func (c *Client) DoRaw(method, path string, body any) (Resp, error) {
 }
 
 // DoCapped is Do with an explicit query, raw JSON body and response size
-// cap (0: unlimited) — the shape the dashboard uses for attached hosts.
+// cap — the shape the dashboard uses for attached hosts. maxBytes <= 0
+// selects DefaultMaxResponse (no read is unbounded).
 func (c *Client) DoCapped(method, path string, query url.Values, body []byte, maxBytes int64) (Resp, error) {
 	if err := c.RenewIfNeeded(); err != nil {
 		return Resp{}, err
@@ -475,10 +490,13 @@ func (c *Client) DoCapped(method, path string, query url.Values, body []byte, ma
 	return c.send(method, path, query, body, maxBytes)
 }
 
-// send performs one request against base+path. maxBytes > 0 caps the
-// response (a longer answer is an error, the connection is not read past
-// the limit).
+// send performs one request against base+path. The response is always
+// capped (maxBytes, or DefaultMaxResponse for <= 0): a longer answer is
+// ErrResponseTooLarge and the connection is not read past the limit.
 func (c *Client) send(method, path string, query url.Values, body []byte, maxBytes int64) (Resp, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxResponse
+	}
 	u := strings.TrimRight(c.cfg.API, "/") + path
 	if len(query) > 0 {
 		u += "?" + query.Encode()
@@ -505,20 +523,12 @@ func (c *Client) send(method, path string, query url.Values, body []byte, maxByt
 		return Resp{}, &TransportError{Err: err}
 	}
 	defer resp.Body.Close()
-	var data []byte
-	if maxBytes > 0 {
-		data, err = io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-		if err != nil {
-			return Resp{}, err
-		}
-		if int64(len(data)) > maxBytes {
-			return Resp{}, ErrResponseTooLarge
-		}
-	} else {
-		data, err = io.ReadAll(resp.Body)
-		if err != nil {
-			return Resp{}, &TransportError{Err: err}
-		}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return Resp{}, &TransportError{Err: err}
+	}
+	if int64(len(data)) > maxBytes {
+		return Resp{}, ErrResponseTooLarge
 	}
 	return Resp{Status: resp.StatusCode, Body: data}, nil
 }
@@ -616,9 +626,14 @@ func PostJSONWithDial(base, path string, body any, rootPEM []byte, bearer string
 		return Resp{}, &TransportError{Err: err}
 	}
 	defer resp.Body.Close()
-	bodyBytes, err := io.ReadAll(resp.Body)
+	// Capped like every read in this package: the enrollment host is
+	// reached over the network and must not stream into memory.
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, DefaultMaxResponse+1))
 	if err != nil {
 		return Resp{}, &TransportError{Err: err}
+	}
+	if int64(len(bodyBytes)) > DefaultMaxResponse {
+		return Resp{}, ErrResponseTooLarge
 	}
 	return Resp{Status: resp.StatusCode, Body: bodyBytes}, nil
 }

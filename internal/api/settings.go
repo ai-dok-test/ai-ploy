@@ -143,6 +143,7 @@ func (s *Server) putProxySettings(w http.ResponseWriter, r *http.Request) {
 			"The live configuration is not active (no settings manager attached)", "", nil)
 		return
 	}
+	tok, _ := tokenFrom(r)
 	if !requireOperator(w, r) {
 		return
 	}
@@ -165,7 +166,11 @@ func (s *Server) putProxySettings(w http.ResponseWriter, r *http.Request) {
 		}
 		changes[k] = str
 	}
-	pending, err := s.set.StartSwitch(changes, body.ConfirmSeconds, time.Now())
+	// The audit row settings.proxy_pending carries the operator's token id
+	// and address (the daemon-side audits of the timer and the start path
+	// carry "daemon" instead).
+	pending, err := s.set.StartSwitch(changes, body.ConfirmSeconds, time.Now(),
+		settings.Actor{TokenID: tok.ID, IP: clientIP(r)})
 	if err != nil {
 		settingsError(w, err)
 		return
@@ -202,8 +207,9 @@ func (s *Server) confirmSettingsPending(w http.ResponseWriter, r *http.Request) 
 	if !requireOperator(w, r) {
 		return
 	}
+	tok, _ := tokenFrom(r)
 	generation := strings.TrimSpace(r.Header.Get("X-Aiploy-Proxy-Generation"))
-	snap, err := s.set.Confirm(generation, time.Now())
+	snap, err := s.set.Confirm(generation, time.Now(), settings.Actor{TokenID: tok.ID, IP: clientIP(r)})
 	if err != nil {
 		settingsError(w, err)
 		return
@@ -224,7 +230,8 @@ func (s *Server) revertSettingsPending(w http.ResponseWriter, r *http.Request) {
 	if !requireOperator(w, r) {
 		return
 	}
-	if err := s.set.Revert("operator", time.Now()); err != nil {
+	tok, _ := tokenFrom(r)
+	if err := s.set.Revert("operator", time.Now(), settings.Actor{TokenID: tok.ID, IP: clientIP(r)}); err != nil {
 		settingsError(w, err)
 		return
 	}

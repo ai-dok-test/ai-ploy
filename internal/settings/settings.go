@@ -266,6 +266,32 @@ type Pending struct {
 	CreatedAt    string                         `json:"created_at"`
 }
 
+// Actor is the audit attribution of a switch operation: the token id and
+// the address of the operator who started/confirmed/reverted it. The zero
+// value is the daemon (the revert timer, the discard at start) — its rows
+// carry no token id and the IP "daemon".
+type Actor struct {
+	TokenID string
+	IP      string
+}
+
+// actorOf resolves the optional actor argument: empty means daemon.
+func actorOf(actor []Actor) Actor {
+	if len(actor) > 0 {
+		return actor[0]
+	}
+	return Actor{}
+}
+
+// actorIP maps the audit IP of an actor: the daemon carries the literal
+// "daemon", an operator carries the address Caddy stamped (X-Real-IP).
+func actorIP(act Actor) string {
+	if act.IP == "" {
+		return "daemon"
+	}
+	return act.IP
+}
+
 // Redacted returns the pending object for display: every value passes
 // through Redact. The guarded keys carry no credentials today; the rule is
 // applied anyway so a future key cannot leak through a display path.
@@ -807,23 +833,29 @@ func (m *Manager) ReloadProxyFromStore(st *store.Store) error {
 }
 
 // ReloadProxyCfgFromStore is the loader path of deploy.Manager
-// .ReloadProxyCfg (the blue-green switch): with a pending switch the
-// overlay wins over the caller's snapshot (the caller's snapshot was read
-// before the switch started — loading it would undo the switch); otherwise
-// the caller's snapshot is loaded and persisted as before.
-func (m *Manager) ReloadProxyCfgFromStore(cfg config.Config, st *store.Store) error {
+// .ReloadProxyCfg (the blue-green switch). It IGNORES the caller's
+// snapshot for the reachability keys and renders from the CURRENT
+// confirmed snapshot plus the overlay: the caller read its snapshot before
+// the route switch started, and a reachability switch confirmed in
+// between must not be undone by a later reload — loading (and persisting!)
+// the stale caller snapshot would run the pre-switch configuration and,
+// with mtls_mode: required confirmed, make the next daemon start fail the
+// verification. The returned configuration is the one that was rendered:
+// the caller verifies the route against exactly it. The whole operation
+// runs under the switch mutex.
+func (m *Manager) ReloadProxyCfgFromStore(st *store.Store) (config.Config, error) {
 	m.switchMu.Lock()
 	defer m.switchMu.Unlock()
-	cfg, generation, pending := m.overlayLocked(cfg)
+	cfg, generation, pending := m.proxySnapshotLocked()
 	routes, err := proxy.RoutesFromStore(cfg, st)
 	if err != nil {
-		return err
+		return cfg, err
 	}
 	content := proxy.RenderGeneration(cfg, routes, generation)
 	if pending {
-		return proxy.LoadOnly(cfg, content)
+		return cfg, proxy.LoadOnly(cfg, content)
 	}
-	return proxy.Reload(cfg, content)
+	return cfg, proxy.Reload(cfg, content)
 }
 
 // sortedSettingKeys returns the keys in the stable registry order.
@@ -852,7 +884,7 @@ func randomGeneration() (string, error) {
 // persisting, publish the overlay and arm the revert timer. A rejected
 // load deletes the row again and answers 502 proxy_reload_failed — nothing
 // changed. The whole operation runs under the switch mutex.
-func (m *Manager) StartSwitch(changes map[string]string, confirmSeconds int, now time.Time) (*Pending, error) {
+func (m *Manager) StartSwitch(changes map[string]string, confirmSeconds int, now time.Time, actor ...Actor) (*Pending, error) {
 	m.switchMu.Lock()
 	defer m.switchMu.Unlock()
 	cur := m.snap.Load()
@@ -991,7 +1023,8 @@ func (m *Manager) StartSwitch(changes map[string]string, confirmSeconds int, now
 	}
 	// The audit carries the key names only (the values are in the pending
 	// object, shown by GET /v1/settings/pending).
-	m.st.Audit("", "settings.proxy_pending", strings.Join(sortedSettingKeys(values), ","), 202, "daemon")
+	act := actorOf(actor)
+	m.st.Audit(act.TokenID, "settings.proxy_pending", strings.Join(sortedSettingKeys(values), ","), 202, actorIP(act))
 	log.Printf("settings: guarded switch pending (%s), confirm until %s, generation %s",
 		strings.Join(sortedSettingKeys(values), ","), row.ConfirmUntil, gen)
 	m.armTimerLocked()
@@ -1045,7 +1078,7 @@ func (m *Manager) timerFired(gen string) {
 // and moves the changed rows into the settings table in one transaction
 // with the delete of the pending row. The caller holds no locks; the
 // operation runs under the switch mutex.
-func (m *Manager) Confirm(generation string, now time.Time) (*Snapshot, error) {
+func (m *Manager) Confirm(generation string, now time.Time, actor ...Actor) (*Snapshot, error) {
 	m.switchMu.Lock()
 	defer m.switchMu.Unlock()
 	p := m.pending
@@ -1070,7 +1103,8 @@ func (m *Manager) Confirm(generation string, now time.Time) (*Snapshot, error) {
 			return nil, &Error{Status: 502, Code: "proxy_reload_failed",
 				Message: "loading the pending configuration again failed: " + err.Error()}
 		}
-		m.st.Audit("", "settings.pending_reloaded", "", 409, "daemon")
+		act := actorOf(actor)
+		m.st.Audit(act.TokenID, "settings.pending_reloaded", "", 409, actorIP(act))
 		log.Printf("settings: confirm with a stale generation (Caddy was restarted in between); the pending configuration was loaded again")
 		return nil, &Error{Status: 409, Code: "pending_settings",
 			Message: "the generation does not match the pending switch (Caddy was restarted in between)",
@@ -1118,7 +1152,8 @@ func (m *Manager) Confirm(generation string, now time.Time) (*Snapshot, error) {
 
 	m.pending = nil
 	m.stopTimerLocked()
-	m.st.Audit("", "settings.confirmed", strings.Join(sortedSettingKeys(p.changes), ","), 200, "daemon")
+	act := actorOf(actor)
+	m.st.Audit(act.TokenID, "settings.confirmed", strings.Join(sortedSettingKeys(p.changes), ","), 200, actorIP(act))
 	// The changed keys come from the database from now on.
 	sources := map[string]Source{}
 	ignored := map[string]bool{}
@@ -1144,15 +1179,15 @@ func (m *Manager) Confirm(generation string, now time.Time) (*Snapshot, error) {
 // deleted, old row values restored), the pending row is deleted, the
 // confirmed render is loaded and persisted (idempotent), and the revert is
 // audited with the reason (operator, timeout, daemon_restart).
-func (m *Manager) Revert(reason string, now time.Time) error {
+func (m *Manager) Revert(reason string, now time.Time, actor ...Actor) error {
 	m.switchMu.Lock()
 	defer m.switchMu.Unlock()
-	return m.revertLocked(reason, now)
+	return m.revertLocked(reason, now, actor...)
 }
 
 // revertLocked is Revert for callers that hold the switch mutex (the
 // revert timer).
-func (m *Manager) revertLocked(reason string, now time.Time) error {
+func (m *Manager) revertLocked(reason string, now time.Time, actor ...Actor) error {
 	p := m.pending
 	if p == nil {
 		return &Error{Status: 409, Code: "pending_settings",
@@ -1173,20 +1208,21 @@ func (m *Manager) revertLocked(reason string, now time.Time) error {
 			Message: "loading the previous configuration failed: " + err.Error(),
 			Hint:    "the database and the pending row are restored; the next route refresh repairs the file"}
 	}
-	m.st.Audit("", "settings.reverted", reason, 200, "daemon")
+	act := actorOf(actor)
+	m.st.Audit(act.TokenID, "settings.reverted", reason, 200, actorIP(act))
 	log.Printf("settings: guarded switch reverted (%s)", reason)
 	return nil
 }
 
 // DiscardPendingAtStart handles a leftover pending switch at daemon start
 // (spec 07 §4.1.2): settings.New never adopts a pending row, so the
-// in-memory state is empty — the row on disk is audited as a revert with
-// the reason daemon_restart and deleted ONLY when the first reload
-// succeeded (the first reload loaded the confirmed configuration into the
-// running Caddy and persisted it). With a failed first reload the row is
-// KEPT: a later start retries the revert, and a Caddy that still runs the
-// switched configuration is repaired by the successful first reload then.
-// It takes the switch mutex, so it cannot run while a switch starts.
+// in-memory state is empty — when the first reload succeeded (the first
+// reload loaded the confirmed configuration into the running Caddy and
+// persisted it) the row is deleted and audited as a revert with the reason
+// daemon_restart. With a failed first reload the row is KEPT and NOT
+// audited: a later start retries the revert, and a Caddy that still runs
+// the switched configuration is repaired by the successful first reload
+// then. It takes the switch mutex, so it cannot run while a switch starts.
 func (m *Manager) DiscardPendingAtStart(now time.Time, firstReloadErr error) error {
 	m.switchMu.Lock()
 	defer m.switchMu.Unlock()
@@ -1197,11 +1233,15 @@ func (m *Manager) DiscardPendingAtStart(now time.Time, firstReloadErr error) err
 	if row == nil {
 		return nil
 	}
-	m.st.Audit("", "settings.reverted", "daemon_restart", 200, "daemon")
 	if firstReloadErr == nil {
+		// The first reload succeeded: the confirmed configuration runs in
+		// Caddy and is persisted. The switch is discarded — the audit row
+		// is written only now, because with a failed first reload the row
+		// is KEPT (the switch is not reverted, a later start retries).
 		if err := m.st.DeletePendingSettings(); err != nil {
 			return err
 		}
+		m.st.Audit("", "settings.reverted", "daemon_restart", 200, actorIP(Actor{}))
 		log.Printf("settings: leftover pending guarded switch discarded at daemon start (generation %s, changes %s)",
 			row.Generation, strings.Join(sortedSettingKeys(row.Changes), ","))
 	} else {

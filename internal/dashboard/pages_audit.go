@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"aiploy/internal/hosts"
 )
 
 // RegisterAuditPages registers the audit page and its two download routes.
@@ -176,9 +178,9 @@ func auditDownload(cx *Context, format string) (any, error) {
 	}
 	q := d.apiQuery("")
 	q.Set("download", format)
-	st, hdr, body, err := callAPIStream(cx, http.MethodGet, "audit", q, nil)
+	st, hdr, body, err := callAPIStreamLimit(cx, http.MethodGet, "audit", q, nil, hosts.DefaultMaxResponse)
 	if err != nil {
-		return nil, err
+		return nil, downloadErr(cx, err)
 	}
 	if st != http.StatusOK {
 		e := parseAPIError(st, body)

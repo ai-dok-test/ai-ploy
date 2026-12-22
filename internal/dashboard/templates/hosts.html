@@ -23,6 +23,11 @@
         <label>Namen bestätigen <input type="text" name="confirm"></label>
         <button type="submit">Ablösen</button>
       </form>
+      <form class="inline" method="post" action="/hosts/{{.ID}}/enroll">
+        <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+        <label>Enrollment-Token <input type="password" name="enroll_token" autocomplete="off"></label>
+        <button type="submit">Zertifikat einschreiben</button>
+      </form>
     </td>
   </tr>
   {{end}}

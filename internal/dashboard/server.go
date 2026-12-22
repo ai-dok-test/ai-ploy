@@ -126,6 +126,10 @@ type Server struct {
 	static     map[string]staticAsset
 	// hosts is cfg.Hosts (nil: only "local" works); tests may substitute it.
 	hosts hostsIface
+	// oneShots keeps the pending one-time secrets (server-side, keyed by
+	// the session): a new token or a generated password is shown exactly
+	// once — never through a cookie.
+	oneShots *oneShotStore
 	// handler wraps the mux with the security pipeline, built once —
 	// Page/Action/JSON register before Handler() is called.
 	handler     http.Handler
@@ -154,6 +158,7 @@ func NewServer(cfg Config) (*Server, error) {
 		mux:         http.NewServeMux(),
 		tmpl:        sets,
 		static:      loadStatic(),
+		oneShots:    newOneShotStore(),
 		sessionRate: newRateLimiter(perSessionLimit, rateWindow, rateMaxKeys),
 		loginRate:   newRateLimiter(loginIPLimit, rateWindow, rateMaxKeys),
 	}
@@ -245,8 +250,10 @@ func (s *Server) pipeline(next http.Handler) http.Handler {
 			case errors.Is(err, ErrSession):
 				// Unknown, revoked, idle or absolute-expired: forget the
 				// cookie (a login issues a fresh session), then behave like
-				// unauthenticated.
+				// unauthenticated. The pending one-time values of that
+				// session die with it.
 				deleteCookie(w, sessionCookie)
+				s.dropOneShots(c.Value, "")
 			case errors.Is(err, ErrNoAccount):
 				// The account vanished (purge); treat as unauthenticated.
 			default:
@@ -540,6 +547,28 @@ func (s *Server) renderSetupRequired(w http.ResponseWriter) {
 	s.plainError(w, http.StatusOK, "Einrichtung erforderlich", setupHintText)
 }
 
+// renderCertRequired shows the dedicated page for a missing or invalid
+// browser certificate: the session stays (the certificate belongs to the
+// operator's browser, not to the dashboard token).
+func (s *Server) renderCertRequired(w http.ResponseWriter, code, message string) {
+	title := "Client-Zertifikat erforderlich"
+	if code == "client_certificate_invalid" {
+		title = "Client-Zertifikat ungültig"
+	}
+	set := s.templateSet("cert.html")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusUnauthorized)
+	if set == nil {
+		return
+	}
+	_ = set.ExecuteTemplate(w, "cert.html", certPageData{Title: title, Message: message})
+}
+
+// certPageData is the model of cert.html.
+type certPageData struct {
+	Title, Message string
+}
+
 // setupHintText tells the operator how to get a working dashboard token
 // back (spec 07 §1: the setup code comes from the host).
 const setupHintText = "Das Dashboard kann die Plattform-API nicht benutzen: der Operator-Token „dashboard“ fehlt, wurde widerrufen oder hat keine Operator-Rolle. Minten Sie auf dem Host einen neuen Setup-Code (aiployd operator setup-code) und richten Sie das Dashboard über /setup neu ein."
@@ -655,9 +684,14 @@ func sessionFrom(r *http.Request) (Session, bool) {
 var paramNames = regexp.MustCompile(`\{([A-Za-z0-9_]+)\}`)
 
 // paramsOf collects the path values of a route pattern and rejects values
-// that could change the shape of a path (the dispatch and the host
+// that could change the shape of a path: the dispatch and the host
 // allowlist fail closed anyway — this keeps the pages from ever building a
-// crossed path).
+// crossed path.
+//
+// Refused inside a segment: the separators "/" and "\", the query and
+// fragment introducers "?" and "#" (the local dispatch would treat them as
+// path characters, the remote client as separators), the dot segments and
+// control characters.
 func paramsOf(r *http.Request, route string) (map[string]string, bool) {
 	names := paramNames.FindAllStringSubmatch(route, -1)
 	if len(names) == 0 {
@@ -666,7 +700,7 @@ func paramsOf(r *http.Request, route string) (map[string]string, bool) {
 	out := make(map[string]string, len(names))
 	for _, m := range names {
 		v := r.PathValue(m[1])
-		if v == "" || v == "." || v == ".." || strings.ContainsAny(v, "/\\") {
+		if v == "" || v == "." || v == ".." || strings.ContainsAny(v, "/\\?#") {
 			return nil, false
 		}
 		for i := 0; i < len(v); i++ {

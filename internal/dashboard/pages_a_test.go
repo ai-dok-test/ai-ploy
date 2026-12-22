@@ -549,15 +549,21 @@ func TestPagesAJSONEndpoint(t *testing.T) {
 
 // --- the generated access password appears exactly once ---------------------
 
-var accessPWRE = regexp.MustCompile(`Zugriffs-Passwort für ([a-z0-9-]+) \(nur jetzt sichtbar, bitte sofort speichern\): ([0-9a-f]+)`)
+// accessPWRE reads the generated access password out of the one-time block
+// (the value lives on the server and is shown exactly once — never in a
+// cookie).
+var accessPWRE = regexp.MustCompile(`<pre class="oneshot">([0-9a-f]+)</pre>`)
+
+// accessPWLabelRE reads the label of the one-time block.
+var accessPWLabelRE = regexp.MustCompile(`Neues Zugriffs-Passwort für ([a-z0-9-]+)`)
 
 func TestPagesAGeneratedAccessPasswordOnce(t *testing.T) {
 	e := newRealAPIEnv(t)
 	e.setup()
 	e.seedFull()
 
-	// token without a password: the API generates one, the action flashes it
-	// once on the redirect target.
+	// token without a password: the API generates one, the action stores it
+	// server-side and the page of the redirect target shows it once.
 	st, hdr, _ := e.postForm("/hosts/local/projects/shop/environments/dev/access", url.Values{"access_mode": {"token"}})
 	if st != http.StatusSeeOther || hdr.Get("Location") != "/hosts/local/projects/shop/environments/dev" {
 		t.Fatalf("access action: %d %q", st, hdr.Get("Location"))
@@ -567,21 +573,24 @@ func TestPagesAGeneratedAccessPasswordOnce(t *testing.T) {
 		t.Fatalf("env page: %d %s", st, body)
 	}
 	m := accessPWRE.FindStringSubmatch(body)
-	if m == nil || m[1] != "dev" {
-		t.Fatalf("the generated password was not flashed: %s", body)
+	if m == nil {
+		t.Fatalf("the generated password is not shown: %s", body)
 	}
-	if strings.Count(body, m[2]) != 1 {
-		t.Fatalf("the password appears %d times", strings.Count(body, m[2]))
+	if l := accessPWLabelRE.FindStringSubmatch(body); l == nil || l[1] != "dev" {
+		t.Errorf("the label of the one-time block is wrong: %s", body)
+	}
+	if strings.Count(body, m[1]) != 1 {
+		t.Fatalf("the password appears %d times", strings.Count(body, m[1]))
 	}
 	// In no later response.
 	st, _, body2 := e.c.get("/hosts/local/projects/shop/environments/dev", nil)
 	if st != http.StatusOK {
 		t.Fatalf("env page 2: %d %s", st, body2)
 	}
-	if strings.Contains(body2, m[2]) {
+	if strings.Contains(body2, m[1]) {
 		t.Error("the password was rendered again")
 	}
-	if _, _, body3 := e.c.get("/hosts/local/projects/shop", nil); strings.Contains(body3, m[2]) {
+	if _, _, body3 := e.c.get("/hosts/local/projects/shop", nil); strings.Contains(body3, m[1]) {
 		t.Error("the password leaked to another page")
 	}
 
@@ -592,13 +601,16 @@ func TestPagesAGeneratedAccessPasswordOnce(t *testing.T) {
 	}
 	st, _, body = e.c.get("/hosts/local/projects/blog/production", nil)
 	m2 := accessPWRE.FindStringSubmatch(body)
-	if m2 == nil || m2[1] != "production" {
-		t.Fatalf("the production password was not flashed: %s", body)
+	if m2 == nil {
+		t.Fatalf("the production password is not shown: %s", body)
 	}
-	if strings.Count(body, m2[2]) != 1 {
-		t.Fatalf("the production password appears %d times", strings.Count(body, m2[2]))
+	if l := accessPWLabelRE.FindStringSubmatch(body); l == nil || l[1] != "production" {
+		t.Errorf("the label of the one-time block is wrong: %s", body)
 	}
-	if _, _, body := e.c.get("/hosts/local/projects/blog/production", nil); strings.Contains(body, m2[2]) {
+	if strings.Count(body, m2[1]) != 1 {
+		t.Fatalf("the production password appears %d times", strings.Count(body, m2[1]))
+	}
+	if _, _, body := e.c.get("/hosts/local/projects/blog/production", nil); strings.Contains(body, m2[1]) {
 		t.Error("the production password was rendered again")
 	}
 }
@@ -1014,12 +1026,14 @@ func TestPagesAHostsActions(t *testing.T) {
 	env, fake := newFakeEnv(t, func(f *routeAPI) {
 		f.set(http.MethodGet, "/v1/hosts", 200, fakeHostsList)
 		f.set(http.MethodPost, "/v1/hosts", 201, `{"host":{"id":"host_new1","name":"alpha"},"hint":"The pasted operator token was not stored."}`)
+		// Check and detach belong to the LOCAL API (the subtree /v1/hosts
+		// is local-only — the allowlist refuses it on an attached host).
+		f.set(http.MethodPost, "/v1/hosts/host_abc123def456/check", 200, `{"ok":true}`)
+		f.set(http.MethodDelete, "/v1/hosts/host_abc123def456", 200, `{"ok":true,"revoked_remote":true}`)
 	})
-	// The check/detach actions carry an attached host id: their calls go
-	// through the hosts manager (hosts.Do), so the test substitutes one.
+	// The hosts manager of the test: the check/detach calls must NOT go
+	// through it (they would be refused by the allowlist there).
 	rh := newRouteHosts()
-	rh.set(http.MethodPost, "/v1/hosts/host_abc123def456/check", 200, `{"ok":true}`)
-	rh.set(http.MethodDelete, "/v1/hosts/host_abc123def456", 200, `{"ok":true,"revoked_remote":true}`)
 	env.srv.hosts = rh
 	st, _, body := env.c.get("/hosts", nil)
 	if st != http.StatusOK || !strings.Contains(body, "edge") || !strings.Contains(body, "erreicht") || !strings.Contains(body, "Operatortoken") {
@@ -1056,19 +1070,25 @@ func TestPagesAHostsActions(t *testing.T) {
 	if !strings.Contains(body, "wurde nicht gespeichert") || strings.Contains(body, "pastetoken1") || strings.Contains(body, "linetok9") {
 		t.Errorf("attach flash/token: %s", body)
 	}
-	// Check (through the manager).
+	// Check: the call goes to the LOCAL API, never to the attached host.
 	if st, _, _ := postAction(env, "/hosts/host_abc123def456/check", nil); st != http.StatusSeeOther {
 		t.Fatalf("check: %d", st)
 	}
-	if n := rh.count(http.MethodPost, "/v1/hosts/host_abc123def456/check"); n != 1 {
-		t.Errorf("check: %d call(s) through the manager", n)
+	if n := fake.countCalls(http.MethodPost, "/v1/hosts/host_abc123def456/check"); n != 1 {
+		t.Errorf("check: %d call(s) to the local API", n)
+	}
+	if n := rh.count(http.MethodPost, "/v1/hosts/host_abc123def456/check"); n != 0 {
+		t.Errorf("check: %d call(s) to the attached host", n)
 	}
 	// Detach: wrong name → no call; right name → DELETE with the result.
 	if st, _, _ := postAction(env, "/hosts/host_abc123def456/detach", url.Values{"confirm": {"wrong"}}); st != http.StatusSeeOther {
 		t.Fatalf("detach wrong: %d", st)
 	}
-	if n := rh.count(http.MethodDelete, "/v1/hosts/host_abc123def456"); n != 0 {
+	if n := fake.countCalls(http.MethodDelete, "/v1/hosts/host_abc123def456"); n != 0 {
 		t.Fatalf("detach without the name dispatched %d DELETE(s)", n)
+	}
+	if n := rh.count(http.MethodDelete, "/v1/hosts/host_abc123def456"); n != 0 {
+		t.Fatalf("detach without the name reached the attached host (%d DELETE(s))", n)
 	}
 	st, _, body = env.c.get("/hosts", nil)
 	if !strings.Contains(body, "exakt eintippen") {
@@ -1077,8 +1097,11 @@ func TestPagesAHostsActions(t *testing.T) {
 	if st, _, _ := postAction(env, "/hosts/host_abc123def456/detach", url.Values{"confirm": {"edge"}}); st != http.StatusSeeOther {
 		t.Fatalf("detach: %d", st)
 	}
-	if n := rh.count(http.MethodDelete, "/v1/hosts/host_abc123def456"); n != 1 {
-		t.Fatalf("detach: %d DELETE(s)", n)
+	if n := fake.countCalls(http.MethodDelete, "/v1/hosts/host_abc123def456"); n != 1 {
+		t.Fatalf("detach: %d DELETE(s) to the local API", n)
+	}
+	if n := rh.count(http.MethodDelete, "/v1/hosts/host_abc123def456"); n != 0 {
+		t.Fatalf("detach: %d DELETE(s) to the attached host", n)
 	}
 	st, _, body = env.c.get("/hosts", nil)
 	if !strings.Contains(body, "wurde auf dem Host widerrufen") {
@@ -1091,5 +1114,8 @@ func TestPagesAHostsActions(t *testing.T) {
 	}
 	if n := rh.count(http.MethodDelete, "/v1/hosts/local"); n != 0 {
 		t.Errorf("local was detached")
+	}
+	if n := fake.countCalls(http.MethodDelete, "/v1/hosts/local"); n != 0 {
+		t.Errorf("local was detached through the local API")
 	}
 }

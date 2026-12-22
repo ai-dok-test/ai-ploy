@@ -152,8 +152,10 @@ func TestGuardedSwitchRouteRefreshDuringPending(t *testing.T) {
 	}
 }
 
-// TestGuardedSwitchReloadProxyCfgOverlayWins: the blue-green switch
-// reloads with its own snapshot; a pending overlay wins over it.
+// TestGuardedSwitchReloadProxyCfgOverlayWins: the blue-green switch reload
+// renders from the CURRENT confirmed snapshot plus the pending overlay —
+// never from the caller's (possibly stale) copy — and returns exactly that
+// configuration.
 func TestGuardedSwitchReloadProxyCfgOverlayWins(t *testing.T) {
 	f := newGuardedFixture(t, map[string]string{"mtls_mode": "optional"})
 	now := time.Now().UTC()
@@ -162,12 +164,14 @@ func TestGuardedSwitchReloadProxyCfgOverlayWins(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartSwitch: %v", err)
 	}
-	// The caller's snapshot still carries optional; the overlay (off) wins.
+	// The caller's snapshot still carries optional; the render (confirmed
+	// optional + overlay off) wins.
 	caller := f.mgr.Cfg()
 	if caller.MTLSMode != config.MTLSOptional {
 		t.Fatalf("the caller's snapshot = %q, want optional", caller.MTLSMode)
 	}
-	if err := f.mgr.ReloadProxyCfg(caller); err != nil {
+	used, err := f.mgr.ReloadProxyCfg(caller)
+	if err != nil {
 		t.Fatalf("ReloadProxyCfg: %v", err)
 	}
 	body := f.lastBody()
@@ -175,9 +179,106 @@ func TestGuardedSwitchReloadProxyCfgOverlayWins(t *testing.T) {
 		strings.Contains(body, "client_auth") {
 		t.Fatalf("the overlay did not win over the caller's snapshot\n%s", body)
 	}
+	if used.MTLSMode != config.MTLSOff {
+		t.Fatalf("ReloadProxyCfg returned %q, want the rendered overlay (off)", used.MTLSMode)
+	}
 	if _, err := os.Stat(f.cfg.CaddyConfigPath); !os.IsNotExist(err) {
 		t.Fatalf("ReloadProxyCfg persisted the pending render: %v", err)
 	}
+}
+
+// TestGuardedSwitchSwitchRouteVerifiesConfirmedTLSMode (blocker
+// regression): while a guarded switch is pending (internal → acme), a
+// deployment's switchRoute holds the confirmed internal snapshot — but the
+// reload renders (and Caddy runs) the acme overlay. The route verification
+// must judge exactly the configuration the reload rendered and returned
+// (`used`), not the caller's stale snapshot: with the stale internal
+// configuration the verification would probe the internal CA while Caddy
+// runs ACME. After the confirm the same wiring guarantees the verification
+// sees the new tls_mode.
+func TestGuardedSwitchSwitchRouteVerifiesConfirmedTLSMode(t *testing.T) {
+	f := setupBlueGreen(t)
+	f.seedSlotReady("shop", "dev", "a")
+	set, err := settings.New(config.File{Config: f.cfg, Present: map[string]bool{}}, f.st, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("settings.New: %v", err)
+	}
+	f.mgr.UseSettings(set)
+
+	now := time.Now().UTC()
+	// The deployment's switchRoute reads this (confirmed internal).
+	stale := f.mgr.Cfg()
+	if stale.TLSMode != "internal" {
+		t.Fatalf("the stale snapshot tls_mode = %q, want internal", stale.TLSMode)
+	}
+	if _, err := set.StartSwitch(map[string]string{"tls_mode": "acme", "acme_email": "ops@example.com"}, 120, now); err != nil {
+		t.Fatalf("StartSwitch: %v", err)
+	}
+
+	// The route verification records the snapshot it judges.
+	verified := make(chan config.Config, 1)
+	oldVerify := verifyRoute
+	verifyRoute = func(cfg config.Config, host, path string) error {
+		verified <- cfg
+		return nil
+	}
+	t.Cleanup(func() { verifyRoute = oldVerify })
+	oldAttempts, oldDelay := verifyRouteAttempts, verifyRouteDelay
+	verifyRouteAttempts, verifyRouteDelay = 1, time.Millisecond
+	t.Cleanup(func() { verifyRouteAttempts, verifyRouteDelay = oldAttempts, oldDelay })
+
+	if _, _, err := f.mgr.switchRoute("shop", "dev", "", 32768, "b", "shop.dev.guarded.example.com", "/"); err != nil {
+		t.Fatalf("switchRoute: %v", err)
+	}
+	select {
+	case got := <-verified:
+		if got.TLSMode != "acme" {
+			t.Fatalf("the route verification judged tls_mode %q, want the rendered acme (not the stale internal %q)", got.TLSMode, stale.TLSMode)
+		}
+	default:
+		t.Fatal("the route verification was not called")
+	}
+	// During the window the file was never touched with the stale
+	// configuration (the pending render is LoadOnly).
+	if _, err := os.Stat(f.cfg.CaddyConfigPath); !os.IsNotExist(err) {
+		t.Fatalf("the deployment's reload persisted during the pending window: %v", err)
+	}
+	// After the confirm the next switchRoute judges the new tls_mode as
+	// well (the returned `used` snapshot is the confirmed one).
+	p := f.mgr.Cfg() // reads the LIVE snapshot: acme (the stale one is gone)
+	_ = p
+	if _, err := set.Confirm(mustPendingGeneration(t, set), now.Add(time.Second)); err != nil {
+		t.Fatalf("Confirm: %v", err)
+	}
+	if _, _, err := f.mgr.switchRoute("shop", "dev", "", 32769, "a", "shop.dev.guarded.example.com", "/"); err != nil {
+		t.Fatalf("switchRoute after the confirm: %v", err)
+	}
+	select {
+	case got := <-verified:
+		if got.TLSMode != "acme" {
+			t.Fatalf("after the confirm the verification judged tls_mode %q, want acme", got.TLSMode)
+		}
+	default:
+		t.Fatal("the route verification was not called after the confirm")
+	}
+	data, err := os.ReadFile(f.cfg.CaddyConfigPath)
+	if err != nil {
+		t.Fatalf("reading the Caddyfile: %v", err)
+	}
+	if !strings.Contains(string(data), "email ops@example.com") {
+		t.Fatalf("the persisted Caddyfile does not carry the confirmed ACME configuration\n%s", data)
+	}
+}
+
+// mustPendingGeneration returns the generation of the pending switch (test
+// helper).
+func mustPendingGeneration(t *testing.T, set *settings.Manager) string {
+	t.Helper()
+	p := set.Pending()
+	if p == nil {
+		t.Fatal("no switch is pending")
+	}
+	return p.Generation
 }
 
 // TestGuardedSwitchConcurrentReloads: two concurrent route refreshes do

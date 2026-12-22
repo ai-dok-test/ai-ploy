@@ -117,6 +117,14 @@ done
 [ "$LEAK" = 0 ] && ok "marker test: the secret value appears in no page" || bad "marker leaked"
 [ -n "$PROJ" ] && curl -sS -o /dev/null -X PUT -H "Authorization: Bearer $OPER" -H 'Content-Type: application/json' -d '{"secrets":{"E2E_MARKER":null}}' "$API/projects/$PROJ/environments/dev/secrets"
 C=$(page "$BASE/hosts/local/settings/pending"); expect "$C" 303 "pending page redirects while nothing is pending"
+# Host actions go to the LOCAL API (the attached host's allowlist refuses
+# /v1/hosts there — final-gate finding): check through the page.
+if [ -n "$HOSTID" ]; then
+  page "$BASE/hosts" >/dev/null
+  C=$(form "$BASE/hosts/$HOSTID/check"); expect "$C" "303 $BASE/hosts" "host check through the page"
+  C=$(page "$BASE/hosts"); expect "$C" 200 "hosts page after the check"
+  grep -q "Erreichbar" "$D/page" && ok "host shown as reachable" || bad "host not shown as reachable"
+fi
 C=$(page "$BASE/hosts/local/does-not-exist"); expect "$C" 404 "unknown project answers 404"
 C=$(page "$BASE/hosts/local/projects/%2e%2e"); [ "$C" = 404 ] || [ "$C" = 400 ] && ok "dot segment in the path refused ($C)" || bad "dot segment answered $C"
 

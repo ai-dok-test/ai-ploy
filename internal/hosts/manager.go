@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -277,6 +278,19 @@ func (m *Manager) Attach(in AttachInput) (store.Host, error) {
 	if err != nil {
 		return store.Host{}, err
 	}
+	// From here on a failure would leave the dedicated token (and its unused
+	// enrollment credential) on the remote host with the secret lost — it is
+	// revoked best-effort with the pasted token (and its certificate, when
+	// the host required one). The error says whether that succeeded.
+	cleanup := func(err error) (store.Host, error) {
+		if m.revokeOnHost(in.Domain, rootPEM, in.OperatorToken, cert1PEM, key1PEM, tokID) {
+			return store.Host{}, err
+		}
+		// The identifier is not a secret (the local audit log carries it as
+		// well); the token itself is never logged.
+		log.Printf("hosts: attach of %s@%s failed and the dedicated token %s could not be revoked on that host — revoke it there manually", in.Name, in.Domain, tokID)
+		return store.Host{}, fmt.Errorf("%w (the dedicated token %s could not be revoked on that host — revoke it there)", err, tokID)
+	}
 
 	certPEM, keyPEM := "", ""
 	mtls := false
@@ -285,21 +299,21 @@ func (m *Manager) Attach(in AttachInput) (store.Host, error) {
 		// bound to the pasted token and would fail the binding of the
 		// dedicated one. An enrollment token for the DEDICATED token is
 		// minted and a second certificate enrolled; a failure here fails the
-		// whole attach (nothing is stored).
+		// whole attach (nothing is stored, the dedicated token is revoked).
 		et, err := m.mintEnrollToken(in.Domain, rootPEM, in.OperatorToken, cert1PEM, key1PEM, tokID)
 		if err != nil {
-			return store.Host{}, err
+			return cleanup(err)
 		}
 		res2, err := m.enrollCert(in.Domain, rootPEM, et, "dashboard@"+m.cfg.Domain())
 		if err != nil {
-			return store.Host{}, err
+			return cleanup(err)
 		}
 		role, certRequired, err := m.whoami(in.Domain, rootPEM, secret, res2.Certificate, string(res2.KeyPEM))
 		if err != nil {
-			return store.Host{}, err
+			return cleanup(err)
 		}
 		if certRequired || role != "operator" {
-			return store.Host{}, fmt.Errorf("%w: the certificate for the dedicated token was not accepted", ErrUnauthorized)
+			return cleanup(fmt.Errorf("%w: the certificate for the dedicated token was not accepted", ErrUnauthorized))
 		}
 		certPEM, keyPEM, mtls = res2.Certificate, string(res2.KeyPEM), true
 	}
@@ -310,7 +324,7 @@ func (m *Manager) Attach(in AttachInput) (store.Host, error) {
 		ClientCert: certPEM, ClientKey: keyPEM, MTLS: mtls,
 	})
 	if err != nil {
-		return store.Host{}, err
+		return cleanup(err)
 	}
 	return stored, nil
 }
@@ -374,6 +388,9 @@ func (m *Manager) whoami(domain string, rootPEM []byte, token, certPEM, keyPEM s
 		if isCertRequiredErr(err) {
 			return "", true, nil
 		}
+		if errors.Is(err, client.ErrResponseTooLarge) {
+			return "", false, ErrTooLarge
+		}
 		return "", false, fmt.Errorf("%w: %v", ErrUnreachable, err)
 	}
 	if r.Status == http.StatusUnauthorized {
@@ -412,6 +429,9 @@ func (m *Manager) createTokenOn(domain string, rootPEM []byte, bearer, certPEM, 
 	}
 	r, err := c.Do("POST", "/v1/tokens", map[string]any{"name": name, "role": "operator"})
 	if err != nil {
+		if errors.Is(err, client.ErrResponseTooLarge) {
+			return "", "", ErrTooLarge
+		}
 		return "", "", fmt.Errorf("%w: %v", ErrUnreachable, err)
 	}
 	if r.Status >= 400 {
@@ -438,6 +458,9 @@ func (m *Manager) mintEnrollToken(domain string, rootPEM []byte, bearer, certPEM
 		"token_id": tokenID, "label": "dashboard@" + m.cfg.Domain(), "ttl_minutes": 60,
 	})
 	if err != nil {
+		if errors.Is(err, client.ErrResponseTooLarge) {
+			return "", ErrTooLarge
+		}
 		return "", fmt.Errorf("%w: %v", ErrUnreachable, err)
 	}
 	if r.Status >= 400 {
@@ -456,6 +479,18 @@ func (m *Manager) mintEnrollToken(domain string, rootPEM []byte, bearer, certPEM
 // attached host (key generated inside the call, never sent).
 func (m *Manager) enrollCert(domain string, rootPEM []byte, enrollToken, label string) (client.EnrollResult, error) {
 	return client.EnrollWithDial(enrollURL(domain), enrollToken, label, rootPEM, m.cfg.DialContext)
+}
+
+// revokeOnHost deletes a token on the host best-effort — the cleanup of a
+// failed attach, with the pasted token (and its certificate, when the host
+// required one). 404 counts as revoked: the token is already gone.
+func (m *Manager) revokeOnHost(domain string, rootPEM []byte, bearer, certPEM, keyPEM, tokenID string) bool {
+	c, err := m.newSessionClient(domain, rootPEM, bearer, certPEM, keyPEM)
+	if err != nil {
+		return false
+	}
+	r, err := c.Do("DELETE", "/v1/tokens/"+tokenID, nil)
+	return err == nil && (r.Status == http.StatusOK || r.Status == http.StatusNoContent || r.Status == http.StatusNotFound)
 }
 
 // Entry is the API shape of an attached host (no secrets).

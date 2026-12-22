@@ -143,7 +143,12 @@ func tokenCreate(cx *Context) (string, error) {
 	if !decodeJSON(out, &res) || res.Token == "" {
 		return back, cx.Fail(http.StatusInternalServerError, "internal", "Die Antwort der API konnte nicht gelesen werden.", "")
 	}
-	cx.Flash("ok", "Neuer API-Token — jetzt kopieren, er wird nie wieder angezeigt: "+res.Token)
+	// The secret is shown exactly once: it is kept on the server (keyed by
+	// the session) and rendered in the page of the redirect target — never
+	// in a cookie (a cookie is readable by every tab and stays in the
+	// browser).
+	cx.OneShot(back, "Neuer API-Token", res.Token)
+	cx.Flash("ok", "Neuer API-Token erstellt — bitte jetzt kopieren, er wird nur einmal angezeigt.")
 	return back, nil
 }
 
@@ -224,8 +229,11 @@ func enrollTokenMint(cx *Context) (string, error) {
 	if !decodeJSON(out, &res) || res.EnrollToken == "" {
 		return back, cx.Fail(http.StatusInternalServerError, "internal", "Die Antwort der API konnte nicht gelesen werden.", "")
 	}
-	cx.Flash("ok", "Enrollment-Token — jetzt kopieren, er wird nie wieder angezeigt: "+res.EnrollToken+
-		" | Einsatz: "+enrollHint+" (gültig bis "+res.ExpiresAt+")")
+	// The enrollment secret is shown exactly once (server-side, in the page
+	// of the redirect target — never in a cookie).
+	cx.OneShot(back, "Enrollment-Token", res.EnrollToken)
+	cx.Flash("ok", "Enrollment-Token erstellt — bitte jetzt kopieren, er wird nur einmal angezeigt. Einsatz: "+
+		enrollHint+" (gültig bis "+res.ExpiresAt+")")
 	return back, nil
 }
 

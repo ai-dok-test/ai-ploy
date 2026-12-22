@@ -713,19 +713,29 @@ func TestProjectGitHubCheck(t *testing.T) {
 		t.Errorf("github_installation.auto audit rows = %d, want 1 (failures audit nothing)", n)
 	}
 
-	// Scope: the project-scoped agent of its own project may check, a
-	// foreign project is 404 as usual; the unscoped agent may check too.
+	// Operator only (spec 07 §4.1: new endpoints are operator only unless
+	// stated otherwise): the check resolves and stores an installation and
+	// reads its id — the same write the PUT/DELETE routes demand the
+	// operator for. Agents (scoped and unscoped) get 403, a foreign
+	// project of a scoped token is 404 as usual (checked behind the role).
 	gh.failResolutions(0)
-	if code, _ := e.do(t, "POST", "/v1/projects/shop/github/check", e.scoped, nil); code != 200 {
-		t.Errorf("scoped own check code=%d, want 200", code)
+	if code, _ := e.do(t, "POST", "/v1/projects/shop/github/check", e.scoped, nil); code != 403 {
+		t.Errorf("scoped agent check code=%d, want 403", code)
 	}
-	if code, _ := e.do(t, "POST", "/v1/projects/blog/github/check", e.scoped, nil); code != 404 {
-		t.Errorf("scoped foreign check code=%d, want 404", code)
+	if code, _ := e.do(t, "POST", "/v1/projects/blog/github/check", e.scoped, nil); code != 403 {
+		t.Errorf("scoped foreign check code=%d, want 403 (role before scope)", code)
 	}
-	if code, _ := e.do(t, "POST", "/v1/projects/shop/github/check", e.agent, nil); code != 200 {
-		t.Errorf("unscoped agent check code=%d, want 200", code)
+	if code, _ := e.do(t, "POST", "/v1/projects/shop/github/check", e.agent, nil); code != 403 {
+		t.Errorf("unscoped agent check code=%d, want 403", code)
 	}
 	if code, _ := e.do(t, "POST", "/v1/projects/shop/github/check", "", nil); code != 401 {
 		t.Errorf("anonymous check code=%d, want 401", code)
+	}
+	// An agent's refused check must not have resolved or stored anything.
+	if n := ghAuditCount(t, e, "github_installation.auto"); n != 1 {
+		t.Errorf("github_installation.auto audit rows = %d, want 1 (a refused agent check writes nothing)", n)
+	}
+	if _, stored, _ := e.st.GitHubInstallation("shop"); stored {
+		t.Error("a refused agent check stored an installation")
 	}
 }

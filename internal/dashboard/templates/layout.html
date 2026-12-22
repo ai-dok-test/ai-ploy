@@ -25,6 +25,13 @@
 </nav>
 {{template "pending-banner" .}}
 {{template "flash" .}}
+{{with .OneShot}}
+<section class="oneshot">
+  <h2>{{.Label}}</h2>
+  <p>{{.Note}}</p>
+  <pre class="oneshot">{{.Value}}</pre>
+</section>
+{{end}}
 <main>
 {{template "content" .}}
 </main>

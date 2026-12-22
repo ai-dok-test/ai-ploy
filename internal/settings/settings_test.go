@@ -869,6 +869,21 @@ func (f *switchFixture) auditActions() []string {
 	return out
 }
 
+// auditRow returns the newest audit row of the given action (or nil).
+func (f *switchFixture) auditRow(action string) map[string]any {
+	f.t.Helper()
+	entries, err := f.st.ListAudit(100)
+	if err != nil {
+		f.t.Fatalf("ListAudit: %v", err)
+	}
+	for _, row := range entries {
+		if a, _ := row["action"].(string); a == action {
+			return row
+		}
+	}
+	return nil
+}
+
 // seedClientCert inserts an active client certificate (the precondition of
 // a switch to required/public).
 func seedClientCert(t *testing.T, st *store.Store) {
@@ -1002,10 +1017,20 @@ func TestSwitchRevertByOperator(t *testing.T) {
 	if got := f.m.Get().Config().MTLSMode; got != config.MTLSOptional {
 		t.Fatalf("Get().MTLSMode = %q, want the confirmed optional", got)
 	}
+	// An operator-attributed revert carries the actor's token id and
+	// address in the audit row (the daemon keeps "daemon").
+	f.start(map[string]string{"mtls_mode": "off"}, 60, now)
+	if err := f.m.Revert("operator", now.Add(time.Second), Actor{TokenID: "tok_op", IP: "10.1.2.3"}); err != nil {
+		t.Fatalf("Revert (operator): %v", err)
+	}
+	if row := f.auditRow("settings.reverted"); row == nil || row["token_id"] != "tok_op" || row["ip"] != "10.1.2.3" {
+		t.Fatalf("the operator's revert audit = %v, want token tok_op and ip 10.1.2.3", row)
+	}
 }
 
 // TestSwitchRevertByTimer: the revert timer fires at the deadline (fake
 // clock), reverts and rewrites the file; a confirm after the timer is 409.
+// The timer's audit row carries no token id and the IP "daemon".
 func TestSwitchRevertByTimer(t *testing.T) {
 	f := newSwitchFixture(t, map[string]string{"mtls_mode": "optional"}, func(string) string { return "" })
 	now := time.Now().UTC()
@@ -1024,6 +1049,9 @@ func TestSwitchRevertByTimer(t *testing.T) {
 	}
 	if !contains(f.auditActions(), "settings.reverted") {
 		t.Fatalf("audit actions = %v, want settings.reverted", f.auditActions())
+	}
+	if row := f.auditRow("settings.reverted"); row == nil || row["ip"] != "daemon" || row["token_id"] != "" {
+		t.Fatalf("the timer's revert audit = %v, want ip daemon and no token id", row)
 	}
 	// A confirm after the timer won is 409.
 	if _, err := f.m.Confirm("whatever", now.Add(time.Minute)); err == nil {
@@ -1198,8 +1226,8 @@ func TestDiscardPendingAtStart(t *testing.T) {
 		t.Fatal("DiscardPendingAtStart published a pending state")
 	}
 
-	// A row exists, the first reload failed: audited and KEPT (the next
-	// start retries).
+	// A row exists, the first reload failed: KEPT and NOT audited (the
+	// switch was not reverted; a later start retries).
 	if err := f.st.PutPendingSettings(store.PendingSwitch{
 		Generation: "abcdef02", Changes: map[string]string{"mtls_mode": "optional"},
 		Previous:     map[string]store.PreviousValue{},
@@ -1212,6 +1240,15 @@ func TestDiscardPendingAtStart(t *testing.T) {
 	}
 	if f.row() == nil {
 		t.Fatal("the row was deleted although the first reload failed")
+	}
+	// No NEW revert was audited: only the discard of a deleted row is one
+	// (the audit rows from the successful discard above stay).
+	before := len(f.auditActions())
+	if err := f.m.DiscardPendingAtStart(now, errors.New("caddy admin: dial failed")); err != nil {
+		t.Fatalf("second DiscardPendingAtStart with a reload error: %v", err)
+	}
+	if after := len(f.auditActions()); after != before {
+		t.Fatalf("a revert was audited although the row was kept: %d -> %d rows", before, after)
 	}
 }
 
@@ -1455,20 +1492,23 @@ func TestLoaderSerialization(t *testing.T) {
 	}
 }
 
-// TestReloadProxyCfgOverlayWins: the blue-green switch reloads with its own
-// snapshot, but a pending overlay wins over it (loading the caller's
-// snapshot would undo the switch).
+// TestReloadProxyCfgOverlayWins: the blue-green switch reload renders from
+// the CURRENT confirmed snapshot plus the pending overlay — the caller's
+// (possibly stale) snapshot is never used, with and without a pending
+// switch (loading it would undo a confirmed switch).
 func TestReloadProxyCfgOverlayWins(t *testing.T) {
 	f := newSwitchFixture(t, map[string]string{"mtls_mode": "optional"}, func(string) string { return "" })
 	now := time.Now().UTC()
 	p := f.start(map[string]string{"mtls_mode": "off"}, 120, now)
 
-	// The caller's snapshot still carries optional; the overlay (off) wins.
+	// The caller's snapshot still carries optional; the render (confirmed
+	// optional + overlay off) wins: marker, no client_auth at all.
 	caller := f.m.Get().Config()
 	if caller.MTLSMode != config.MTLSOptional {
 		t.Fatalf("the caller's snapshot = %q, want optional", caller.MTLSMode)
 	}
-	if err := f.m.ReloadProxyCfgFromStore(caller, f.st); err != nil {
+	used, err := f.m.ReloadProxyCfgFromStore(f.st)
+	if err != nil {
 		t.Fatalf("ReloadProxyCfgFromStore: %v", err)
 	}
 	body := f.admin.lastBody()
@@ -1476,16 +1516,64 @@ func TestReloadProxyCfgOverlayWins(t *testing.T) {
 		strings.Contains(body, "client_auth") {
 		t.Fatalf("the overlay did not win over the caller's snapshot\n%s", body)
 	}
-	// Without a pending switch the caller's snapshot is used as before.
-	if err := f.m.Revert("operator", now.Add(time.Second)); err != nil {
-		t.Fatalf("Revert: %v", err)
+	if used.MTLSMode != config.MTLSOff {
+		t.Fatalf("the returned configuration = %q, want the rendered overlay (off)", used.MTLSMode)
 	}
-	if err := f.m.ReloadProxyCfgFromStore(caller, f.st); err != nil {
-		t.Fatalf("ReloadProxyCfgFromStore after the revert: %v", err)
+	// Without a pending switch the CURRENT confirmed snapshot is rendered —
+	// a stale caller snapshot (here: the optional copy taken before the
+	// confirm) is ignored. Confirm to off first: the caller keeps its old
+	// optional copy.
+	caller2 := f.m.Get().Config() // optional (before the confirm)
+	if _, err := f.m.Confirm(p.Generation, now.Add(time.Second)); err != nil {
+		t.Fatalf("Confirm: %v", err)
+	}
+	used, err = f.m.ReloadProxyCfgFromStore(f.st)
+	if err != nil {
+		t.Fatalf("ReloadProxyCfgFromStore after the confirm: %v", err)
 	}
 	if body = f.admin.lastBody(); strings.Contains(body, "header_up X-Aiploy-Proxy-Generation \"") ||
-		!strings.Contains(body, "verify_if_given") {
-		t.Fatalf("the caller's snapshot was not used after the revert\n%s", body)
+		strings.Contains(body, "verify_if_given") {
+		t.Fatalf("after the confirm the stale snapshot was rendered\n%s", body)
+	}
+	if used.MTLSMode != config.MTLSOff || caller2.MTLSMode != config.MTLSOptional {
+		t.Fatalf("used = %q caller = %q, want off/optional (the stale copy must be ignored)", used.MTLSMode, caller2.MTLSMode)
+	}
+	// Nothing was persisted from the stale snapshot: the file carries the
+	// confirmed off mode (no client_auth anywhere).
+	if file := f.caddyfile(); strings.Contains(file, "client_auth") {
+		t.Fatalf("the persisted Caddyfile carries the stale optional mode\n%s", file)
+	}
+	_ = caller
+}
+
+// TestReloadProxyCfgUsesCurrentConfirmedSnapshot (blocker regression): a
+// caller with a stale snapshot (mtls_mode off) while the confirmed snapshot
+// says required gets the required render loaded and persisted — never the
+// off render (which, persisted after a confirmed required switch, would
+// make the next daemon start fail VerifyMTLSRendered).
+func TestReloadProxyCfgUsesCurrentConfirmedSnapshot(t *testing.T) {
+	f := newSwitchFixture(t, map[string]string{"mtls_mode": "required"}, func(string) string { return "" })
+	// The caller's stale snapshot: off (e.g. read before the confirmed
+	// switch), with the fixture's paths.
+	caller := f.cfg
+	caller.MTLSMode = config.MTLSOff
+
+	used, err := f.m.ReloadProxyCfgFromStore(f.st)
+	if err != nil {
+		t.Fatalf("ReloadProxyCfgFromStore: %v", err)
+	}
+	if used.MTLSMode != config.MTLSRequired {
+		t.Fatalf("used = %q, want the current confirmed required", used.MTLSMode)
+	}
+	body := f.admin.lastBody()
+	if !strings.Contains(body, "require_and_verify") {
+		t.Fatalf("the loaded render does not carry the confirmed required mode\n%s", body)
+	}
+	// Nothing was persisted with the stale off mode: the file carries the
+	// client_auth block (an off render would not).
+	file := f.caddyfile()
+	if !strings.Contains(file, "client_auth") || !strings.Contains(file, "require_and_verify") {
+		t.Fatalf("the stale off render was persisted\n%s", file)
 	}
 }
 

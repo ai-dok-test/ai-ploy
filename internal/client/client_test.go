@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -273,6 +274,162 @@ func TestEnrollFlow(t *testing.T) {
 	}
 }
 
+// verifyClientIfGiven makes the test TLS server request (and verify) a
+// client certificate without requiring one.
+var verifyClientIfGiven = tls.VerifyClientCertIfGiven
+
+// issueTestPair issues a client certificate pair from the test client CA in
+// dir and returns cert PEM, key PEM and the serial (hex, like the renew
+// responses and the Caddy stamp).
+func issueTestPair(t *testing.T, dir, tokenID string, ttl time.Duration) ([]byte, []byte, string) {
+	t.Helper()
+	caCertPEM, err := os.ReadFile(filepath.Join(dir, pki.ClientCACertFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	caKeyPEM, err := os.ReadFile(filepath.Join(dir, pki.ClientCAKeyFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrPEM, err := pki.NewCSRPEM(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := pki.ParseCSRPEM(csrPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, certPEM, err := pki.IssueClientCertificate(caCertPEM, caKeyPEM, csr, tokenID, ttl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	cert, err := pki.ParseCertificatePEM(certPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return certPEM, keyPEM, pki.SerialHex(cert)
+}
+
+// TestRenewalPresentedToServer (blocker 1): after the renewal the client
+// presents the NEW certificate — in memory mode and in file mode. The test
+// server only accepts the renewed serial, so a client that still presented
+// the original certificate would fail here.
+func TestRenewalPresentedToServer(t *testing.T) {
+	for _, mode := range []string{"memory", "file"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := pki.EnsureClientCA(dir); err != nil {
+				t.Fatal(err)
+			}
+			caCertPEM, err := os.ReadFile(filepath.Join(dir, pki.ClientCACertFile))
+			if err != nil {
+				t.Fatal(err)
+			}
+			caKeyPEM, err := os.ReadFile(filepath.Join(dir, pki.ClientCAKeyFile))
+			if err != nil {
+				t.Fatal(err)
+			}
+			firstCertPEM, firstKeyPEM, firstSerial := issueTestPair(t, dir, "tok_renew", 10*time.Minute) // below the threshold
+
+			var mu sync.Mutex
+			renewedSerial := ""
+			var whoamiSerials []string
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /v1/mtls/renew", func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					CSR string `json:"csr"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				csr, err := pki.ParseCSRPEM([]byte(body.CSR))
+				if err != nil {
+					http.Error(w, "bad csr", http.StatusBadRequest)
+					return
+				}
+				_, certPEM, err := pki.IssueClientCertificate(caCertPEM, caKeyPEM, csr, "tok_renew", 168*time.Hour)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				cert, err := pki.ParseCertificatePEM(certPEM)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				mu.Lock()
+				renewedSerial = pki.SerialHex(cert)
+				mu.Unlock()
+				_, _ = w.Write(mustJSON(t, map[string]any{
+					"certificate": string(certPEM),
+					"serial":      renewedSerial,
+					"expires_at":  time.Now().Add(168 * time.Hour).UTC().Format(time.RFC3339),
+				}))
+			})
+			mux.HandleFunc("GET /v1/whoami", func(w http.ResponseWriter, r *http.Request) {
+				if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = w.Write([]byte(`{"error":{"code":"client_certificate_required","message":"no cert"}}`))
+					return
+				}
+				seen := r.TLS.PeerCertificates[0].SerialNumber.Text(16)
+				mu.Lock()
+				whoamiSerials = append(whoamiSerials, seen)
+				accepted := seen == renewedSerial
+				mu.Unlock()
+				if !accepted {
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = w.Write([]byte(`{"error":{"code":"client_certificate_invalid","message":"old cert"}}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"ok":true,"role":"operator"}`))
+			})
+			rootPEM, rootKeyPEM := testRootCA(t, "ai-ploy test root")
+			srv := startTLSTestServer(t, testServerCert(t, rootPEM, rootKeyPEM, "api.test.lan"), mux, &verifyClientIfGiven, caCertPEM)
+
+			dial := nameDialer(map[string]string{"api.test.lan": listenerAddr(t, srv)})
+			var c *Client
+			if mode == "memory" {
+				c, err = New(Config{API: "https://api.test.lan", Token: "tok", RootPEM: rootPEM, CertPEM: firstCertPEM, KeyPEM: firstKeyPEM, DialContext: dial})
+			} else {
+				pairDir := t.TempDir()
+				certPath := filepath.Join(pairDir, "client.crt")
+				keyPath := filepath.Join(pairDir, "client.key")
+				if err := os.WriteFile(certPath, firstCertPEM, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(keyPath, firstKeyPEM, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				c, err = New(Config{API: "https://api.test.lan", Token: "tok", RootPEM: rootPEM, CertFile: certPath, KeyFile: keyPath, DialContext: dial})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The renewal happens before the request: the very first request
+			// must already present the renewed certificate.
+			if r, err := c.Do("GET", "/v1/whoami", nil); err != nil || r.Status != 200 {
+				t.Fatalf("the renewed certificate was not presented: status=%d err=%v", r.Status, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if renewedSerial == "" || renewedSerial == firstSerial {
+				t.Fatalf("renewed serial %q (first %q)", renewedSerial, firstSerial)
+			}
+			if len(whoamiSerials) == 0 || whoamiSerials[0] != renewedSerial {
+				t.Fatalf("the server saw serials %v, want [%s]", whoamiSerials, renewedSerial)
+			}
+		})
+	}
+}
+
 // TestRenewMemoryMode: below a third of the lifetime the in-memory client
 // renews before the request, the hook sees the fresh pair, and the throttle
 // prevents a second renewal within the minute.
@@ -386,6 +543,102 @@ func TestRenewMemoryMode(t *testing.T) {
 	}
 	if renews != 1 {
 		t.Fatalf("a fresh certificate was renewed (renews=%d)", renews)
+	}
+}
+
+// TestSendCapsResponseStopsReading (blocker 2): an answer one byte over the
+// cap is ErrResponseTooLarge and the client stops reading — the server,
+// blocked after writing exactly cap+1 bytes, is not waited for.
+func TestSendCapsResponseStopsReading(t *testing.T) {
+	const limit = int64(512 << 10)
+	releaseCh := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCh) }) }
+	var written atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		f := w.(http.Flusher)
+		chunk := make([]byte, 32<<10)
+		for i := 0; i < 16; i++ { // exactly the cap
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+			written.Add(int64(len(chunk)))
+			f.Flush()
+		}
+		if _, err := w.Write([]byte("x")); err != nil { // one byte over the cap
+			return
+		}
+		written.Add(1)
+		f.Flush()
+		<-releaseCh // never reached by a capped client
+	}))
+	t.Cleanup(srv.Close) // runs after the release (LIFO)
+	t.Cleanup(release)
+
+	c, err := New(Config{API: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		r   Resp
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		r, err := c.DoCapped("GET", "/v1/big", nil, nil, limit)
+		ch <- result{r, err}
+	}()
+	select {
+	case res := <-ch:
+		if !errors.Is(res.err, ErrResponseTooLarge) {
+			t.Fatalf("err = %v, want ErrResponseTooLarge", res.err)
+		}
+		// The server wrote exactly cap+1 bytes and then blocked: the client
+		// read to the cap and no further.
+		if got := written.Load(); got != limit+1 {
+			t.Fatalf("the server wrote %d bytes before blocking, want %d", got, limit+1)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the read did not stop at the cap (unbounded read blocks on the server)")
+	}
+	release()
+}
+
+// TestDefaultCapOnDo: plain Do is capped as well (DefaultMaxResponse) — an
+// answer larger than that is ErrResponseTooLarge.
+func TestDefaultCapOnDo(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(make([]byte, DefaultMaxResponse+1))
+	}))
+	t.Cleanup(srv.Close)
+	c, err := New(Config{API: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Do("GET", "/v1/big", nil); !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("err = %v, want ErrResponseTooLarge", err)
+	}
+}
+
+// TestRenewResponseTooLarge (blocker 2): an oversized renewal answer aborts
+// the renewal with ErrResponseTooLarge.
+func TestRenewResponseTooLarge(t *testing.T) {
+	dir := t.TempDir()
+	if err := pki.EnsureClientCA(dir); err != nil {
+		t.Fatal(err)
+	}
+	certPEM, keyPEM, _ := issueTestPair(t, dir, "tok_renew", 10*time.Minute) // below the threshold
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(make([]byte, DefaultMaxResponse+1))
+	}))
+	t.Cleanup(srv.Close)
+	c, err := New(Config{API: srv.URL, Token: "tok", CertPEM: certPEM, KeyPEM: keyPEM})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Do("GET", "/v1/whoami", nil); !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("err = %v, want ErrResponseTooLarge", err)
 	}
 }
 

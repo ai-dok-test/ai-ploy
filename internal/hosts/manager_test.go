@@ -31,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	"aiploy/internal/client"
 	"aiploy/internal/pki"
 	"aiploy/internal/store"
 )
@@ -70,6 +71,8 @@ type fixturePlatform struct {
 	enrollCallsDone  int
 	enrollEnabled    bool
 	failSecondEnroll bool
+	failDelete       bool
+	hugeWhoami       bool
 	renews           int
 	healthFail       bool
 	apiLayerRequired bool
@@ -231,6 +234,14 @@ func (f *fixturePlatform) authOK(r *http.Request) *fixtureToken {
 }
 
 func (f *fixturePlatform) handleWhoami(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	huge := f.hugeWhoami
+	f.mu.Unlock()
+	if huge {
+		// Blocker 2: an oversized answer must abort the attach.
+		_, _ = w.Write(make([]byte, client.DefaultMaxResponse+1))
+		return
+	}
 	cert := peerCert(r)
 	rec := f.authOK(r)
 	if rec == nil {
@@ -289,6 +300,13 @@ func (f *fixturePlatform) handleCreateToken(w http.ResponseWriter, r *http.Reque
 func (f *fixturePlatform) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
 	if f.authOK(r) == nil {
 		writeErrJSON(w, 401, "unauthorized")
+		return
+	}
+	f.mu.Lock()
+	fail := f.failDelete
+	f.mu.Unlock()
+	if fail {
+		writeErrJSON(w, 500, "internal")
 		return
 	}
 	id := r.PathValue("id")
@@ -731,6 +749,84 @@ func TestAttachFailuresStoreNothing(t *testing.T) {
 	})
 }
 
+// TestAttachFailureRevokesTokenOnHost (blocker 3): a failing second
+// enrollment revokes the dedicated token best-effort on the host (the
+// secret would otherwise be lost); nothing is stored locally. When the
+// revocation itself fails, the error says so.
+func TestAttachFailureRevokesTokenOnHost(t *testing.T) {
+	t.Run("cleanup succeeds", func(t *testing.T) {
+		f := newFixturePlatform(t, "test-04.lan", true)
+		f.enrollEnabled = true
+		f.failSecondEnroll = true
+		st := openHostStore(t)
+		mgr := newTestManager(t, st, f)
+		pasted := f.addToken("operator", "operator")
+		in := attachInput("second", f, pasted)
+		in.EnrollToken = f.mintEnrollToken(pasted.id)
+		_, err := mgr.Attach(in)
+		if err == nil {
+			t.Fatal("the failing second enrollment did not fail the attach")
+		}
+		// The dedicated token that was created during the attach was
+		// deleted on the host again.
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.createdTokens) == 0 {
+			t.Fatal("no dedicated token was created")
+		}
+		dedicated := f.createdTokens[len(f.createdTokens)-1]
+		if len(f.deletedTokenIDs) == 0 || f.deletedTokenIDs[len(f.deletedTokenIDs)-1] != dedicated.id {
+			t.Fatalf("deleted = %v, want the dedicated token %s", f.deletedTokenIDs, dedicated.id)
+		}
+		if st.CountHosts() != 0 {
+			t.Fatal("a refused attach stored something")
+		}
+		// The cleanup succeeded — the error does not complain about it.
+		if strings.Contains(err.Error(), "revoked") {
+			t.Fatalf("cleanup succeeded but the error complains: %v", err)
+		}
+	})
+
+	t.Run("cleanup fails", func(t *testing.T) {
+		f := newFixturePlatform(t, "test-04.lan", true)
+		f.enrollEnabled = true
+		f.failSecondEnroll = true
+		f.failDelete = true
+		st := openHostStore(t)
+		mgr := newTestManager(t, st, f)
+		pasted := f.addToken("operator", "operator")
+		in := attachInput("second", f, pasted)
+		in.EnrollToken = f.mintEnrollToken(pasted.id)
+		_, err := mgr.Attach(in)
+		if err == nil {
+			t.Fatal("the attach did not fail")
+		}
+		if !strings.Contains(err.Error(), "could not be revoked") {
+			t.Fatalf("the error does not report the failed cleanup: %v", err)
+		}
+		if st.CountHosts() != 0 {
+			t.Fatal("a refused attach stored something")
+		}
+	})
+}
+
+// TestAttachResponseTooLarge (blocker 2): an oversized whoami answer aborts
+// the attach with ErrTooLarge and stores nothing.
+func TestAttachResponseTooLarge(t *testing.T) {
+	f := newFixturePlatform(t, "test-04.lan", false)
+	f.hugeWhoami = true
+	st := openHostStore(t)
+	mgr := newTestManager(t, st, f)
+	pasted := f.addToken("operator", "operator")
+	_, err := mgr.Attach(attachInput("second", f, pasted))
+	if !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("err = %v, want ErrTooLarge", err)
+	}
+	if st.CountHosts() != 0 {
+		t.Fatal("a refused attach stored something")
+	}
+}
+
 // TestAttachValidation (acceptance d): reserved name, name/domain conflict,
 // host limit of 32 and invalid input.
 func TestAttachValidation(t *testing.T) {
@@ -807,6 +903,7 @@ func TestAllowlist(t *testing.T) {
 		{"POST", "/v1/projects"}, {"PUT", "/v1/projects/shop/environments/dev/secrets"},
 		{"PATCH", "/v1/projects/shop"}, {"DELETE", "/v1/projects/shop"},
 		{"GET", "/v1/projects/shop/environments/dev"},
+		{"GET", "/v1/projects/shop/github"},
 		{"GET", "/v1/deployments/dep_1"}, {"GET", "/v1/deployments/dep_1/logs"},
 		{"POST", "/v1/deployments/dep_1/cancel"},
 		{"POST", "/v1/tokens"}, {"DELETE", "/v1/tokens/tok_x"},
@@ -843,6 +940,10 @@ func TestAllowlist(t *testing.T) {
 		{"POST", "/v1/mtls/certs", "not listed"},
 		{"GET", "/v1/platform", "not listed"},
 		{"GET", "/v1", "not listed"},
+		{"PUT", "/v1/projects/shop/github", "github write"},
+		{"DELETE", "/v1/projects/shop/github", "github write"},
+		{"POST", "/v1/projects/shop/github/installations", "github write"},
+		{"PATCH", "/v1/projects/shop/github", "github write"},
 	}
 	for _, c := range refused {
 		if Allowed(c.method, c.path, nil) {

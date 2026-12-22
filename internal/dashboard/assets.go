@@ -47,6 +47,10 @@ type PageData struct {
 	// Pending is the pending guarded switch (nil: none) — the layout shows
 	// the confirmation banner with a link to /hosts/local/settings/pending.
 	Pending map[string]any
+	// OneShot is a one-time secret (a new token, an enrollment token, a
+	// generated access password) that is shown exactly once, in the page of
+	// the redirect target. It never travels through a cookie.
+	OneShot *OneShotData
 	// Data is the page-specific value the handler returned.
 	Data any
 }
@@ -71,7 +75,11 @@ func (s *Server) renderPage(cx *Context, view string, data any) {
 		Hosts:    s.hostLinks(),
 		Flash:    s.takeFlash(cx.W, cx.R),
 		Pending:  s.pending(),
-		Data:     data,
+		// The one-time value of this session belongs to the page that was
+		// the redirect target: it is consumed by the first render of that
+		// page and never shown again.
+		OneShot: s.takeOneShot(cx.Session.ID, cx.R.URL.Path),
+		Data:    data,
 	}
 	cx.W.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := set.ExecuteTemplate(cx.W, "layout.html", pd); err != nil {

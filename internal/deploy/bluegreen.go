@@ -487,13 +487,14 @@ func caCertPool(caDir string) (*x509.CertPool, error) {
 // switch. An error means that the route was switched back.
 func (m *Manager) switchRoute(project, kind, branch string, portNum int, slot string, host, path string) (time.Duration, time.Duration, error) {
 	// The verification branches on the guarded tls_mode (phase D): the
-	// snapshot is read once at the start of the switch — after a
-	// confirmed switch to ACME a blue-green switch must verify against
-	// the ACME configuration, not against the start-up copy (which would
-	// probe the internal CA and fail). The reload below renders from the
-	// same snapshot, so render and verification cannot judge different
-	// TLS modes. From Pass 3 the loader mutex decides which snapshot a
-	// render uses while a switch is pending.
+	// snapshot is read once at the start of the switch and handed to the
+	// reload — but the reload renders from the CURRENT confirmed
+	// snapshot plus the pending overlay (settings decides; a reachability
+	// switch confirmed in between must not be undone by this reload), and
+	// it RETURNS the configuration it rendered. The route verification
+	// judges exactly that returned snapshot, so render and verification
+	// cannot judge different TLS modes even when a switch was confirmed
+	// while this deployment ran.
 	cfg := m.Cfg()
 	start := time.Now()
 	env, ok := m.st.EnvironmentByBranch(project, kind, branch)
@@ -504,12 +505,12 @@ func (m *Manager) switchRoute(project, kind, branch string, portNum int, slot st
 		return 0, 0, err
 	}
 	reloadStart := time.Now()
-	reloadErr := m.ReloadProxyCfg(cfg)
+	used, reloadErr := m.ReloadProxyCfg(cfg)
 	reloadDur := time.Since(reloadStart)
 	if reloadErr != nil {
 		return reloadDur, time.Since(start), reloadErr
 	}
-	if err := verifyRouteWithRetry(cfg, host, path); err != nil {
+	if err := verifyRouteWithRetry(used, host, path); err != nil {
 		return reloadDur, time.Since(start), err
 	}
 	return reloadDur, time.Since(start), nil

@@ -17,6 +17,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"aiploy/internal/client"
+	"aiploy/internal/hosts"
 )
 
 // --- shared helpers of the page lane ----------------------------------------
@@ -39,72 +42,39 @@ func callAPI(cx *Context, method, rel string, query url.Values, body []byte) (in
 }
 
 // callAPIStream performs one API call and keeps the response headers: the
-// download routes forward Content-Type and Content-Disposition, and the
-// Caddy stamp of the browser request (X-Aiploy-Proxy-Generation) travels to
-// the API. The local host dispatches in process like Context.API — fail
-// closed BEFORE any dispatch, session end on a 401. An attached host
-// answers through hosts.Do, which transports no headers; the caller then
-// sets the download headers itself from the requested format.
+// download routes forward Content-Type and Content-Disposition. The call
+// goes to the host of the route ("local" dispatches in process, an attached
+// host answers through hosts.Do, which transports no headers; the caller
+// then sets the download headers itself from the requested format).
+//
+// A 401 of the local API is classified like everywhere else: only the code
+// "unauthorized" ends the session (the dashboard token is gone), the
+// certificate codes keep the session (a dedicated page asks for a new
+// certificate).
 func callAPIStream(cx *Context, method, rel string, query url.Values, body []byte) (int, http.Header, []byte, error) {
-	if cx.HostID() == "local" {
-		if cx.srv.cfg.API == nil {
-			return 0, nil, nil, errors.New("no API configured for the dashboard")
-		}
-		token, err := cx.srv.accounts().DashboardToken()
-		if err != nil {
-			_ = cx.srv.accounts().Logout(cx.Session.ID)
-			deleteCookie(cx.W, sessionCookie)
-			deleteCookie(cx.W, csrfCookie)
-			cx.tokenRevoked = true
-			return 0, nil, nil, errNoDashboardToken
-		}
-		req, err := dispatchRequest(cx.R, method, "/v1/"+strings.TrimPrefix(rel, "/"), query, body)
-		if err != nil {
-			return 0, nil, nil, err
-		}
-		// The generation of a pending switch is Caddy's stamp on the
-		// dashboard site; the dispatch copies it (api.Dispatch does the same
-		// for its inner request). Copied here as well so the value reaches
-		// the API exactly as the browser request carried it — the page
-		// itself never sends a generation in a body.
-		if gen := cx.R.Header.Get("X-Aiploy-Proxy-Generation"); gen != "" {
-			req.Header.Set("X-Aiploy-Proxy-Generation", gen)
-		}
-		rec := &dispatchRecorder{header: http.Header{}}
-		func() {
-			defer func() {
-				if p := recover(); p != nil && rec.status == 0 {
-					rec.header.Set("Content-Type", "application/json")
-					rec.status = http.StatusInternalServerError
-					rec.wrote = true
-					rec.body.WriteString(`{"error":{"code":"internal","message":"the API handler panicked"}}`)
-				}
-			}()
-			cx.srv.cfg.API.Dispatch(rec, req, token)
-		}()
-		st := rec.status
-		if st == 0 {
-			st = http.StatusOK
-		}
-		out := make([]byte, rec.body.Len())
-		copy(out, rec.body.Bytes())
-		if st == http.StatusUnauthorized {
-			_ = cx.srv.accounts().Logout(cx.Session.ID)
-			deleteCookie(cx.W, sessionCookie)
-			deleteCookie(cx.W, csrfCookie)
-			cx.tokenRevoked = true
-			return st, rec.header, out, errNoDashboardToken
-		}
-		return st, rec.header, out, nil
+	return callAPIStreamLimit(cx, method, rel, query, body, remoteMaxResponse)
+}
+
+// callAPIStreamLimit is callAPIStream with the size cap of the answer. The
+// download routes allow the 64 MiB of spec 07 §4.7 (a log export or a
+// metrics export is bigger than the 8 MiB of a page answer).
+func callAPIStreamLimit(cx *Context, method, rel string, query url.Values, body []byte, maxBytes int64) (int, http.Header, []byte, error) {
+	return cx.apiOn(cx.HostID(), method, rel, query, body, maxBytes)
+}
+
+// downloadErr maps a transport error of a download to the page error: an
+// oversized answer of an attached host is 413 with a clear text (the cap
+// of spec 07 §4.7 is 64 MiB), everything else stays the error of the
+// caller.
+func downloadErr(cx *Context, err error) error {
+	if err == nil {
+		return nil
 	}
-	if cx.srv.hosts == nil {
-		return 0, nil, nil, errors.New("no hosts manager configured")
+	if errors.Is(err, hosts.ErrTooLarge) || errors.Is(err, client.ErrResponseTooLarge) {
+		return cx.Fail(http.StatusRequestEntityTooLarge, "response_too_large",
+			"Die Antwort des Hosts ist zu groß.", "Bitte den Zeitraum oder die Tail-Länge verkleinern.")
 	}
-	st, b, err := cx.srv.hosts.Do(cx.HostID(), method, "/v1/"+strings.TrimPrefix(rel, "/"), query, body, remoteMaxResponse)
-	if err != nil {
-		return 0, nil, nil, err
-	}
-	return st, nil, b, nil
+	return err
 }
 
 // writeDownload streams an API download answer (spec 07 §4.4/§4.5/§4.6):
@@ -165,6 +135,10 @@ func apiErrText(e *APIError) string {
 		return "Nicht gefunden."
 	case "unauthorized":
 		return "Nicht autorisiert."
+	case "client_certificate_required":
+		return "Der Host verlangt ein Client-Zertifikat — bitte eines ausstellen und einschreiben."
+	case "client_certificate_invalid":
+		return "Das Client-Zertifikat ist ungültig — bitte ein neues ausstellen."
 	case "mtls_disabled":
 		return "mTLS ist aus (mtls_mode: off)."
 	case "invalid_enroll_token":
@@ -299,9 +273,9 @@ func logsDownload(w http.ResponseWriter, r *http.Request, cx *Context) (any, err
 	}
 	q := d.logsQuery()
 	q.Set("download", "1")
-	st, hdr, body, err := callAPIStream(cx, http.MethodGet, "platform/logs", q, nil)
+	st, hdr, body, err := callAPIStreamLimit(cx, http.MethodGet, "platform/logs", q, nil, hosts.DefaultMaxResponse)
 	if err != nil {
-		return nil, err
+		return nil, downloadErr(cx, err)
 	}
 	if st != http.StatusOK {
 		e := parseAPIError(st, body)

@@ -159,10 +159,11 @@ func actionProductionCreate(cx *Context) (string, error) {
 	if aerr != nil || status >= 300 {
 		return "", actionFail(cx, status, out, aerr)
 	}
-	if !flashGeneratedPassword(cx, out, "production") {
+	target := prodPath(host, name)
+	if !flashGeneratedPassword(cx, out, "production", target) {
 		cx.Flash("info", "Produktion angelegt. Sie wird nie automatisch deployment — einen Tag promoten.")
 	}
-	return prodPath(host, name), nil
+	return target, nil
 }
 
 // actionProductionPromote rolls a stable tag out (POST …/production/promote).

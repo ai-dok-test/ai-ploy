@@ -134,6 +134,13 @@ type failError struct {
 
 func (e *failError) Error() string { return e.code + ": " + e.message }
 
+// certError marks an API answer about the browser certificate (the code
+// client_certificate_required or client_certificate_invalid): the session
+// stays, a dedicated page asks for a new certificate.
+type certError struct{ code, message string }
+
+func (e *certError) Error() string { return e.code + ": " + e.message }
+
 // parseAPIError decodes the API error shape; unknown shapes keep the status
 // and a generic message.
 func parseAPIError(status int, body []byte) APIError {
@@ -149,40 +156,57 @@ func parseAPIError(status int, body []byte) APIError {
 	return e
 }
 
-// API calls the platform API of the host of the request.
+// API calls the platform API of the host of the request — the {id} of the
+// route ("local" for the hostless routes). Use APIOn when the target is
+// not the host of the route (the local-only actions on /hosts).
+func (cx *Context) API(method, path string, query url.Values, body []byte) (int, []byte, error) {
+	return cx.APIOn(cx.HostID(), method, path, query, body)
+}
+
+// APIOn calls the platform API of an explicit host.
 //
-//   - local: in-process — Config.API.Dispatch into a recorder; a recover
-//     answers 500 when a handler panicked before writing. A 401 of the
-//     inner auth() means the dashboard token was revoked: the session ends
-//     and the setup instructions are shown (never "session expired").
-//   - attached host: hosts.Do — fixed target (the stored host, pinned
-//     root), path allowlist (refused → error), 30 s timeout, 8 MiB cap. No
-//     browser-supplied address is ever a target: the path is relative to
-//     /v1 and must pass hosts.Allowed.
+//   - "local": in-process — Config.API.Dispatch into a recorder; a recover
+//     answers 500 when a handler panicked before writing.
+//   - every other id: an attached host — hosts.Do (fixed target, pinned
+//     root, path allowlist, 30 s timeout). No browser-supplied address is
+//     ever a target: the host id comes from the route or from the code.
+//
+// The path is relative to /v1 ("projects/shop").
+//
+// The local-only actions (Prüfen, Ablösen, Einschreiben of an attached
+// host) must call APIOn("local", …): their paths belong to the local
+// subtree /v1/hosts, which the allowlist refuses on an attached host —
+// there the call would answer "host_unreachable" instead of doing the
+// work here.
 //
 // The dashboard token comes from Accounts.DashboardToken — a missing,
 // revoked or roleless token fails closed BEFORE any dispatch.
 // It returns status and body.
-func (cx *Context) API(method, path string, query url.Values, body []byte) (int, []byte, error) {
+func (cx *Context) APIOn(hostID, method, path string, query url.Values, body []byte) (int, []byte, error) {
+	st, _, out, err := cx.apiOn(hostID, method, path, query, body, remoteMaxResponse)
+	return st, out, err
+}
+
+// apiOn is APIOn with the response headers (the download routes forward
+// Content-Type and Content-Disposition) and the size cap of the answer.
+func (cx *Context) apiOn(hostID, method, path string, query url.Values, body []byte, maxBytes int64) (int, http.Header, []byte, error) {
 	rel := strings.TrimPrefix(path, "/")
 	full := "/v1/" + rel
-	if cx.HostID() == "local" {
+	if hostID == "local" {
 		if cx.srv.cfg.API == nil {
-			return 0, nil, errors.New("no API configured for the dashboard")
+			return 0, nil, nil, errors.New("no API configured for the dashboard")
 		}
 		token, err := cx.srv.accounts().DashboardToken()
 		if err != nil {
 			// Fail closed BEFORE any dispatch: the session ends and the
 			// setup instructions are shown.
-			_ = cx.srv.accounts().Logout(cx.Session.ID)
-			deleteCookie(cx.W, sessionCookie)
-			deleteCookie(cx.W, csrfCookie)
+			cx.endSession()
 			cx.tokenRevoked = true
-			return 0, nil, errNoDashboardToken
+			return 0, nil, nil, errNoDashboardToken
 		}
 		req, err := dispatchRequest(cx.R, method, full, query, body)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		rec := &dispatchRecorder{header: http.Header{}}
 		func() {
@@ -207,24 +231,51 @@ func (cx *Context) API(method, path string, query url.Values, body []byte) (int,
 		out := make([]byte, rec.body.Len())
 		copy(out, rec.body.Bytes())
 		if status == http.StatusUnauthorized {
-			// A 401 of the inner auth() means the token was revoked
-			// mid-session: end the session, show the setup hint.
-			_ = cx.srv.accounts().Logout(cx.Session.ID)
-			deleteCookie(cx.W, sessionCookie)
-			deleteCookie(cx.W, csrfCookie)
-			cx.tokenRevoked = true
-			return status, out, errNoDashboardToken
+			// Not every 401 means a revoked token: the certificate codes
+			// keep the session (see handleUnauthorized).
+			return status, rec.header, out, cx.handleUnauthorized(status, out)
 		}
-		return status, out, nil
+		return status, rec.header, out, nil
 	}
 	if cx.srv.hosts == nil {
-		return 0, nil, errors.New("no hosts manager configured")
+		return 0, nil, nil, errors.New("no hosts manager configured")
 	}
-	st, b, err := cx.srv.hosts.Do(cx.HostID(), method, full, query, body, remoteMaxResponse)
+	st, b, err := cx.srv.hosts.Do(hostID, method, full, query, body, maxBytes)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
-	return st, b, nil
+	return st, nil, b, nil
+}
+
+// handleUnauthorized classifies a 401 of the API.
+//
+// Only the code "unauthorized" means the dashboard token is gone (revoked,
+// expired or without the operator role): the session ends and the setup
+// instructions are shown. The certificate codes mean the browser
+// certificate is missing or invalid — the session stays and a dedicated
+// page asks for a new certificate (an expired browser certificate must
+// not look like a revoked token).
+func (cx *Context) handleUnauthorized(status int, body []byte) error {
+	e := parseAPIError(status, body)
+	switch e.Code {
+	case "client_certificate_required":
+		return &certError{code: e.Code, message: "Client-Zertifikat erforderlich — bitte erneut anmelden oder ein neues Zertifikat ausstellen."}
+	case "client_certificate_invalid":
+		return &certError{code: e.Code, message: "Client-Zertifikat ungültig — bitte erneut anmelden oder ein neues Zertifikat ausstellen."}
+	}
+	// The token is gone: the session ends, the setup hint is shown.
+	cx.endSession()
+	cx.tokenRevoked = true
+	return errNoDashboardToken
+}
+
+// endSession ends the browser session of the request (the cookie is
+// deleted) and drops the pending one-time values of that session.
+func (cx *Context) endSession() {
+	_ = cx.srv.accounts().Logout(cx.Session.ID)
+	deleteCookie(cx.W, sessionCookie)
+	deleteCookie(cx.W, csrfCookie)
+	cx.srv.dropOneShots(cx.Session.ID, cx.Session.Username)
 }
 
 // APIJSON calls API and decodes a JSON answer into v; ok is false for a
@@ -373,6 +424,13 @@ func (s *Server) wrapAction(route string, fn ActionFunc) http.HandlerFunc {
 				s.renderSetupRequired(w)
 				return
 			}
+			var ce *certError
+			if errors.As(err, &ce) {
+				// The browser certificate is missing or invalid: the
+				// session stays, the page asks for a new certificate.
+				s.renderCertRequired(w, ce.code, ce.message)
+				return
+			}
 			message := "Aktion fehlgeschlagen."
 			var fe *failError
 			if errors.As(err, &fe) && fe.message != "" {
@@ -404,10 +462,15 @@ func (s *Server) wrapJSON(route string, fn JSONFunc) http.HandlerFunc {
 		}
 		if err != nil {
 			var fe *failError
+			var ce *certError
 			switch {
 			case errors.As(err, &fe):
 				writeJSONBody(w, fe.status, map[string]any{
 					"error": map[string]any{"code": fe.code, "message": fe.message, "hint": fe.hint},
+				})
+			case errors.As(err, &ce):
+				writeJSONBody(w, http.StatusUnauthorized, map[string]any{
+					"error": map[string]any{"code": ce.code, "message": ce.message, "hint": ""},
 				})
 			case errors.Is(err, errNoDashboardToken):
 				writeJSONBody(w, http.StatusUnauthorized, map[string]any{
@@ -431,11 +494,17 @@ func writeJSONBody(w http.ResponseWriter, status int, v any) {
 }
 
 // renderHandlerError renders a failed page handler: Fail errors with their
-// status and message, everything else as a plain 500 (no internals leak).
+// status and message, a certificate problem with the dedicated page,
+// everything else as a plain 500 (no internals leak).
 func (s *Server) renderHandlerError(cx *Context, err error) {
 	var fe *failError
 	if errors.As(err, &fe) {
 		s.plainError(cx.W, fe.status, "Fehler", fe.message)
+		return
+	}
+	var ce *certError
+	if errors.As(err, &ce) {
+		s.renderCertRequired(cx.W, ce.code, ce.message)
 		return
 	}
 	if errors.Is(err, errNoDashboardToken) {

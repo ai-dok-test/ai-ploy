@@ -168,6 +168,8 @@ func (s *Server) retrySetupForm(w http.ResponseWriter, r *http.Request, status i
 func (s *Server) logoutSubmit(w http.ResponseWriter, r *http.Request) {
 	if sess, ok := sessionFrom(r); ok {
 		_ = s.accounts().Logout(sess.ID)
+		// The pending one-time values die with the session.
+		s.dropOneShots(sess.ID, sess.Username)
 	}
 	deleteCookie(w, sessionCookie)
 	deleteCookie(w, csrfCookie)
@@ -219,6 +221,8 @@ func (s *Server) accountLogoutAll(cx *Context) (string, error) {
 	}
 	deleteCookie(cx.W, sessionCookie)
 	deleteCookie(cx.W, csrfCookie)
+	// Every pending one-time value of this operator dies with the sessions.
+	cx.srv.dropOneShots(cx.Session.ID, cx.Session.Username)
 	cx.Flash("ok", "Überall abgemeldet.")
 	return "/login", nil
 }

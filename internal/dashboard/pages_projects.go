@@ -930,11 +930,12 @@ func actionCreateEnv(cx *Context) (string, error) {
 		return "", actionFail(cx, status, out, aerr)
 	}
 	// A generated access password (public instance) is shown exactly once.
-	flashGeneratedPassword(cx, out, kind)
+	target := envPath(host, name, kind)
 	if slug, _ := envSlugOf(out); slug != "" {
-		return envPath(host, name, "dev-"+slug), nil
+		target = envPath(host, name, "dev-"+slug)
 	}
-	return envPath(host, name, kind), nil
+	flashGeneratedPassword(cx, out, kind, target)
+	return target, nil
 }
 
 // envSlugOf reads the slug of a created branch environment from the API
@@ -950,10 +951,11 @@ func envSlugOf(out []byte) (string, bool) {
 	return resp.Environment.Slug, true
 }
 
-// flashGeneratedPassword flashes a generated access password exactly once
-// (the API returns access_password for token mode without a password). The
-// value is never stored anywhere else. It reports whether one was flashed.
-func flashGeneratedPassword(cx *Context, out []byte, label string) bool {
+// flashGeneratedPassword shows a generated access password exactly once: the
+// value is kept on the server (keyed by the session) and rendered in the
+// page of the redirect target — never in a cookie. It reports whether one
+// was stored.
+func flashGeneratedPassword(cx *Context, out []byte, label, target string) bool {
 	var resp struct {
 		AccessPassword string `json:"access_password"`
 	}
@@ -961,7 +963,8 @@ func flashGeneratedPassword(cx *Context, out []byte, label string) bool {
 	if resp.AccessPassword == "" {
 		return false
 	}
-	cx.Flash("ok", "Neues Zugriffs-Passwort für "+label+" (nur jetzt sichtbar, bitte sofort speichern): "+resp.AccessPassword)
+	cx.OneShot(target, "Neues Zugriffs-Passwort für "+label, resp.AccessPassword)
+	cx.Flash("ok", "Zugriffsschutz gesetzt — das neue Passwort wird nur einmal angezeigt, bitte jetzt kopieren.")
 	return true
 }
 
@@ -1177,10 +1180,11 @@ func actionEnvAccess(cx *Context) (string, error) {
 	if aerr != nil || status >= 300 {
 		return "", actionFail(cx, status, out, aerr)
 	}
-	if !flashGeneratedPassword(cx, out, envLabel(env)) {
+	target := envPath(host, name, env)
+	if !flashGeneratedPassword(cx, out, envLabel(env), target) {
 		cx.Flash("ok", "Zugriffsschutz gesetzt ("+mode+").")
 	}
-	return envPath(host, name, env), nil
+	return target, nil
 }
 
 func actionEnvBackup(cx *Context) (string, error) {
