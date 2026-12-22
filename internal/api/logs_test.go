@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -755,6 +756,47 @@ func TestLogSecretCutByCapNeverVisible(t *testing.T) {
 	for _, part := range []string{marker, marker[:10], marker[10:]} {
 		if strings.Contains(logs, part) {
 			t.Errorf("a part of the secret value survived the cut: %q", part)
+		}
+	}
+}
+
+// TestBuildLogMasksProjectCredentials: the build log is authored by the
+// repository's Dockerfile. A build secret or registry password (operator
+// only) echoed into it must never reach an agent who downloads the log.
+func TestBuildLogMasksProjectCredentials(t *testing.T) {
+	env := setup(t)
+	if err := env.st.CreateProject(store.Project{Name: "leaky", RepoURL: "/srv/x", DefaultBranch: "main"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.st.SetBuildSecret("leaky", "DB_PASSWORD", "buildsecret-value-XYZ"); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.st.SetRegistryCredential("leaky", "registry.example", "ci", "registrysecret-value-XYZ"); err != nil {
+		t.Fatal(err)
+	}
+	dep := store.Deployment{ID: "dep_build1", Project: "leaky", Env: "dev", Ref: "main", Source: "agent", State: "failed", BuildLogPath: filepath.Join(t.TempDir(), "dep.build.log")}
+	if err := os.WriteFile(dep.BuildLogPath, []byte("RUN cat /run/secrets/DB_PASSWORD\nbuildsecret-value-XYZ\nlogin registrysecret-value-XYZ ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.st.CreateDeployment(dep); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/deployments/dep_build1/logs?stream=build&download=1", nil)
+	req.Header.Set("Authorization", "Bearer "+env.agent)
+	env.srv.Config.Handler.ServeHTTP(rec, req)
+	body := rec.Body.String()
+	if rec.Code != 200 {
+		t.Fatalf("code %d", rec.Code)
+	}
+	for _, secret := range []string{"buildsecret-value-XYZ", "registrysecret-value-XYZ"} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("the project credential %q is visible in the build log download", secret)
+		}
+	}
+	for _, want := range []string{"RUN cat /run/secrets/DB_PASSWORD", "login *** ok"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("the masked build log lost %q:\n%s", want, body)
 		}
 	}
 }

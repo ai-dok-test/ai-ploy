@@ -80,6 +80,30 @@ func logStamp() string { return time.Now().UTC().Format("20060102-150405") }
 
 // maskSecretValues replaces every value of at least 4 characters with "***"
 // (SEC-08 defense in depth: a secret value never appears in a log output).
+// projectCredentialValues returns the build secrets and registry
+// passwords of a project — operator-only values a build log could echo.
+// A failed read is an error (the caller fails closed).
+func projectCredentialValues(st *store.Store, project string) ([]string, error) {
+	var out []string
+	secrets, err := st.BuildSecrets(project)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range secrets {
+		out = append(out, v)
+	}
+	regs, err := st.RegistryCredentials(project)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range regs {
+		if r.Password != "" {
+			out = append(out, r.Password)
+		}
+	}
+	return out, nil
+}
+
 func maskSecretValues(text string, values []string) string {
 	for _, v := range values {
 		if len(v) >= 4 {
@@ -308,21 +332,35 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
 	// environment has no environment row anymore: mask against the secrets
 	// of every environment instead of returning the text unmasked. A failed
 	// read fails closed.
+	var values []string
 	if env2, ok2 := s.st.EnvironmentByBranch(d.Project, d.Env, d.Branch); ok2 {
-		values, err := envMaskingValues(s.st, env2)
+		v, err := envMaskingValues(s.st, env2)
 		if err != nil {
 			maskingFailed(w, err)
 			return
 		}
-		text, truncated = maskThenCap(raw, values, tail)
+		values = v
 	} else {
-		all, err := allMaskingValues(s.st)
+		v, err := allMaskingValues(s.st)
 		if err != nil {
 			maskingFailed(w, err)
 			return
 		}
-		text, truncated = maskThenCap(raw, all, tail)
+		values = v
 	}
+	// The build log is written by the repository's own Dockerfile: an agent
+	// with write access to the repository could echo a build secret or a
+	// registry password (operator-only values, phase C7) into it and read
+	// it back here. Those values are masked like environment secrets.
+	if stream == "build" {
+		v, err := projectCredentialValues(s.st, d.Project)
+		if err != nil {
+			maskingFailed(w, err)
+			return
+		}
+		values = append(values, v...)
+	}
+	text, truncated = maskThenCap(raw, values, tail)
 	if q.Get("download") == "1" {
 		kind := "logs"
 		if stream == "build" {
