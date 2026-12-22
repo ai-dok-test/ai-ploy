@@ -36,6 +36,10 @@ type Server struct {
 	mu      sync.Mutex
 	rate    map[string]map[string]int // tokenID -> minute -> count
 	lastMin string
+	// The multiplexer is built once: the HTTP listeners and the in-process
+	// dispatch of the dashboard (phase D) run their requests on the same one.
+	handlerOnce sync.Once
+	handler     http.Handler
 }
 
 func NewServer(cfg config.Config, st *store.Store, mgr *deploy.Manager) *Server {
@@ -93,7 +97,10 @@ func clientIP(r *http.Request) string {
 	if v := strings.TrimSpace(r.Header.Get("X-Real-IP")); v != "" {
 		return v
 	}
-	if _, host, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+	// SplitHostPort returns (host, port, err). The first release assigned
+	// the port to "host" here, so the audit log recorded the source port of
+	// a loopback request as its address (found in phase D).
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
 		return host
 	}
 	return r.RemoteAddr
@@ -154,7 +161,11 @@ func (s *Server) auth(next http.HandlerFunc, write bool) http.HandlerFunc {
 		if tok.Role == "agent" && tok.ScopeProject != "" {
 			// scope check happens in the handlers via {p}.
 		}
-		if !s.rateOK(tok, write) {
+		// The per-token limits of spec 02 do not apply to requests the
+		// dashboard dispatched in-process (phase D): those requests carry a
+		// marker in their context — never in a header a client could send —
+		// and are limited per session by the dashboard itself.
+		if !inProcessDispatched(r) && !s.rateOK(tok, write) {
 			writeErr(w, 429, "rate_limited", "Rate limit reached", "wait briefly", nil)
 			return
 		}
@@ -452,7 +463,8 @@ func (s *Server) Handler() http.Handler {
 	// secrets (own files, same conventions: auth, operator rules, audit).
 	s.registerGitHubRoutes(mux)
 	s.registerRegistryRoutes(mux)
-	return mux
+	s.handlerOnce.Do(func() { s.handler = mux })
+	return s.handler
 }
 
 func (s *Server) whoami(w http.ResponseWriter, r *http.Request) {
