@@ -15,6 +15,7 @@ import (
 	"aiploy/internal/config"
 	"aiploy/internal/dashboard"
 	"aiploy/internal/deploy"
+	"aiploy/internal/hosts"
 	"aiploy/internal/metrics"
 	"aiploy/internal/pki"
 	"aiploy/internal/proxy"
@@ -205,6 +206,17 @@ func main() {
 		}
 	}
 
+	// Leftover pending guarded switch (phase D, spec 07 §4.1.2): the
+	// in-memory state never survives a restart (settings.New does not adopt
+	// the row). The first reload above loaded the confirmed configuration
+	// into the running Caddy and persisted it — a Caddy that still ran the
+	// switched configuration is repaired by it. The row is audited as a
+	// revert (daemon_restart) and deleted only when that first reload
+	// succeeded; with a failed reload it is kept so a later start retries.
+	if derr := set.DiscardPendingAtStart(time.Now(), reloadErr); derr != nil {
+		log.Printf("warn: discarding the leftover pending guarded switch failed: %v", derr)
+	}
+
 	// Transient registry credentials and build secrets (phase C7): swept
 	// BEFORE the orphaned deployments recover — a queued deployment that is
 	// restarted needs its transient directories from the first command on
@@ -239,6 +251,15 @@ func main() {
 	srv := api.NewServer(cfg, st, mgr)
 	srv.UseSettings(set)
 	srv.DashboardAccountStatus(accounts.Exists)
+	// Attached hosts (phase D, spec 07 §4.7): wired before the first
+	// Handler() call (the routes exist only with a manager); the check
+	// loop marks an unreachable host, it never removes it.
+	hostMgr, herr := hosts.NewManager(hosts.Config{Store: st, Domain: func() string { return mgr.Cfg().Domain }})
+	if herr != nil {
+		log.Fatalf("hosts: %v", herr)
+	}
+	srv.UseHosts(hostMgr)
+	hostMgr.Start(nil)
 
 	// Expired client certificates and used/expired enrollment tokens are
 	// pruned daily (phase C2) — also once at startup.

@@ -57,10 +57,11 @@ func drillKeyPEM(t *testing.T) string {
 // installation, a fixed token, exchange counting.
 type mockGitHubAPI struct {
 	*httptest.Server
-	mu        sync.Mutex
-	exchanges int
-	resolves  int
-	token     string
+	mu         sync.Mutex
+	exchanges  int
+	resolves   int
+	token      string
+	failStatus int // 0 answers normally; >0 fails every resolution
 }
 
 func newMockGitHubAPI(t *testing.T, token string) *mockGitHubAPI {
@@ -77,6 +78,11 @@ func newMockGitHubAPI(t *testing.T, token string) *mockGitHubAPI {
 			fmt.Fprintf(w, `{"token":%q,"expires_at":%q}`, m.token, time.Now().Add(10*time.Minute).UTC().Format(time.RFC3339))
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/installation"):
 			m.resolves++
+			if m.failStatus != 0 {
+				// A failing resolution must fall back to the deploy key.
+				w.WriteHeader(m.failStatus)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"id": 456}`)
 		default:
@@ -91,6 +97,21 @@ func (m *mockGitHubAPI) exchangeCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.exchanges
+}
+
+// failResolutions makes the mock answer every installation resolution with
+// the given HTTP status (0 = answer normally) — the deploy-key fallback
+// tests of lane H1.
+func (m *mockGitHubAPI) failResolutions(status int) {
+	m.mu.Lock()
+	m.failStatus = status
+	m.mu.Unlock()
+}
+
+func (m *mockGitHubAPI) resolveCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.resolves
 }
 
 // ghCompose is the compose file of the pipeline credential test. The long
@@ -478,5 +499,162 @@ func TestGitDrillCloneOverDumbHTTPWithAppToken(t *testing.T) {
 	dst2 := filepath.Join(t.TempDir(), "clone-nocred")
 	if out, err := drillGit(t, ctx, "", []string{"GIT_TERMINAL_PROMPT=0"}, "clone", repoURL, dst2); err == nil {
 		t.Errorf("clone without credentials succeeded, want 401\n%s", out)
+	}
+}
+
+// --- Phase D lane H1: automatic resolution on the deployment path -------
+
+// autoAuditRows returns the audit rows of the automatic installation
+// resolution (the deployment path audits with the token id "system").
+func autoAuditRows(t *testing.T, st *store.Store) []map[string]any {
+	t.Helper()
+	rows, err := st.ListAudit(200)
+	if err != nil {
+		t.Fatalf("list audit: %v", err)
+	}
+	var out []map[string]any
+	for _, row := range rows {
+		if row["action"] == "github_installation.auto" {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+// The deployment path resolves a missing installation once the App is
+// configured ("late resolution"): before that it stays silently on the
+// deploy key, afterwards the first deployment resolves, stores and audits
+// (token id "system") and further fetches use the stored installation.
+func TestGitAuthEnvLateResolution(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"), filepath.Join(t.TempDir(), "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	gh := newMockGitHubAPI(t, "ghs_late_token")
+	cfg := config.Defaults()
+	cfg.GitHubAPIURL = gh.URL
+	if err := st.CreateProject(store.Project{Name: "shop", RepoURL: "https://github.com/org/repo.git"}); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(cfg, st)
+
+	// Without an App: no credentials, no contact with GitHub, no noise in
+	// the journal (a project that is not (yet) on the App is normal).
+	var logs string
+	var env []string
+	logs = captureLog(t, func() { env = mgr.gitAuthEnv("shop", "https://github.com/org/repo.git") })
+	if env != nil {
+		t.Fatalf("env without app = %v, want nil", env)
+	}
+	if gh.resolveCount() != 0 {
+		t.Errorf("resolutions without an App = %d, want 0", gh.resolveCount())
+	}
+	if strings.Contains(logs, "auto-resolve") {
+		t.Errorf("the no-op resolution logged: %s", logs)
+	}
+
+	// The App is configured later: the next deployment resolves and gets
+	// the credential variables.
+	if err := st.SetGitHubApp("12345", drillKeyPEM(t)); err != nil {
+		t.Fatal(err)
+	}
+	env = mgr.gitAuthEnv("shop", "https://github.com/org/repo.git")
+	if len(env) == 0 {
+		t.Fatal("no credential variables after the App was configured")
+	}
+	m := envMap(env)
+	if m["GIT_CONFIG_KEY_0"] != "http.https://github.com/.extraheader" {
+		t.Errorf("GIT_CONFIG_KEY_0 = %q, want the github.com origin", m["GIT_CONFIG_KEY_0"])
+	}
+	if !strings.Contains(credentialToken(t, m), "ghs_late_token") {
+		t.Errorf("credential = %q, want the token of the resolved installation", credentialToken(t, m))
+	}
+	if gh.resolveCount() != 1 {
+		t.Errorf("resolutions = %d, want 1", gh.resolveCount())
+	}
+	if inst, ok, _ := st.GitHubInstallation("shop"); !ok || inst != 456 {
+		t.Fatalf("stored installation = %d (ok=%v), want 456", inst, ok)
+	}
+	rows := autoAuditRows(t, st)
+	if len(rows) != 1 {
+		t.Fatalf("github_installation.auto audit rows = %d, want 1", len(rows))
+	}
+	if rows[0]["token_id"] != "system" || rows[0]["resource"] != "shop" {
+		t.Errorf("audit row = %v, want token_id system, resource shop", rows[0])
+	}
+
+	// Further fetches use the stored installation — no new resolution.
+	if env = mgr.gitAuthEnv("shop", "https://github.com/org/repo.git"); len(env) == 0 {
+		t.Fatal("no credential variables on the second fetch")
+	}
+	if gh.resolveCount() != 1 {
+		t.Errorf("resolutions after the second fetch = %d, want 1 (stored)", gh.resolveCount())
+	}
+
+	// A project that is not on GitHub never reaches the network (cheap
+	// check first), even with the App configured.
+	if err := st.CreateProject(store.Project{Name: "sshproj", RepoURL: "git@github.com:org/other.git"}); err != nil {
+		t.Fatal(err)
+	}
+	if env := mgr.gitAuthEnv("sshproj", "git@github.com:org/other.git"); env != nil {
+		t.Errorf("ssh project env = %v, want nil", env)
+	}
+	if gh.resolveCount() != 1 {
+		t.Errorf("resolutions for the ssh project = %d, want 1 (unchanged)", gh.resolveCount())
+	}
+}
+
+// A failing resolution is not fatal: the deployment path returns no header
+// and logs (never secret material), nothing is stored or audited, and the
+// direct caller (verify) sees no error — today's deploy-key behaviour.
+func TestGitAuthEnvFallbackAfterFailedResolution(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"), filepath.Join(t.TempDir(), "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	gh := newMockGitHubAPI(t, "ghs_never_token")
+	gh.failResolutions(http.StatusNotFound)
+	cfg := config.Defaults()
+	cfg.GitHubAPIURL = gh.URL
+	if err := st.CreateProject(store.Project{Name: "shop", RepoURL: "https://github.com/org/repo.git"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetGitHubApp("12345", drillKeyPEM(t)); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(cfg, st)
+
+	var logs string
+	var env []string
+	logs = captureLog(t, func() { env = mgr.gitAuthEnv("shop", "https://github.com/org/repo.git") })
+	if env != nil {
+		t.Fatalf("env = %v, want nil (deploy-key fallback)", env)
+	}
+	if !strings.Contains(logs, "auto-resolve") {
+		t.Errorf("the failed resolution was not logged: %s", logs)
+	}
+	if strings.Contains(logs, "ghs_") || strings.Contains(logs, "PRIVATE KEY") {
+		t.Errorf("the log contains secret material: %s", logs)
+	}
+	if _, ok, _ := st.GitHubInstallation("shop"); ok {
+		t.Error("a failed resolution stored an installation")
+	}
+	if rows := autoAuditRows(t, st); len(rows) != 0 {
+		t.Errorf("github_installation.auto audit rows = %v, want none", rows)
+	}
+	// The direct caller (the verify path) sees no error — only the journal
+	// line above.
+	if genv, gerr := GitCredentialEnv(cfg, st, "shop", "https://github.com/org/repo.git"); gerr != nil || genv != nil {
+		t.Errorf("GitCredentialEnv = %v, %v, want nil, nil", genv, gerr)
+	}
+	// A second deployment attempts the resolution again and falls back the
+	// same way (no state change).
+	if env := mgr.gitAuthEnv("shop", "https://github.com/org/repo.git"); env != nil {
+		t.Errorf("second env = %v, want nil", env)
+	}
+	if gh.resolveCount() != 2 {
+		t.Errorf("resolutions = %d, want 2 (one per deployment attempt)", gh.resolveCount())
 	}
 }

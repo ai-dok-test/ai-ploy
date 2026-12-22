@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -27,9 +28,43 @@ type Route struct {
 	Upstream string // 127.0.0.1:<port>
 	AuthHash string // optional bcrypt hash for basic_auth
 	APIRoute bool
+	// Operator marks an operator-facing site (the API and the dashboard,
+	// phase D): it is rendered with header_up overwrites for the identity
+	// headers, the client_auth block when mTLS is enabled, and the
+	// generation marker of a pending guarded switch. APIRoute implies an
+	// operator site.
+	Operator bool
+	// Platform marks a route that IS a platform site (added by
+	// RoutesFromStore). Render skips environment routes whose host equals a
+	// platform host; the platform's own routes must never be skipped.
+	Platform bool
+}
+
+// platformHosts returns the hosts the platform itself serves. An
+// environment route with one of these hosts is skipped by Render: a
+// project name reserved since phase D (e.g. "ai-ploy") must not shadow a
+// platform site.
+func platformHosts(cfg config.Config) map[string]bool {
+	return map[string]bool{
+		"api." + cfg.Domain:     true,
+		"enroll." + cfg.Domain:  true,
+		"ca." + cfg.Domain:      true,
+		"ai-ploy." + cfg.Domain: true,
+	}
 }
 
 func Render(cfg config.Config, routes []Route) string {
+	return RenderGeneration(cfg, routes, "")
+}
+
+// RenderGeneration renders the configuration with the given generation
+// marker on the operator sites. A non-empty generation is the pending
+// guarded switch (loaded into Caddy, never persisted — the file on disk
+// never carries a marker); the empty generation renders the deletion rule
+// (header_up -X-Aiploy-Proxy-Generation), so a stale marker of a previous
+// pending switch is deleted from every request on the operator sites.
+func RenderGeneration(cfg config.Config, routes []Route, generation string) string {
+	skip := platformHosts(cfg)
 	var b strings.Builder
 	b.WriteString("{\n")
 	b.WriteString("\tadmin unix//" + cfg.CaddyAdminSock + "\n")
@@ -79,12 +114,20 @@ func Render(cfg config.Config, routes []Route) string {
 	b.WriteString("https://ca." + cfg.Domain + ":443 {\n\timport ca_files\n}\n")
 
 	for _, r := range routes {
+		// A reserved project name that exists since before the reservation
+		// must never shadow a platform site: skip the route loudly.
+		if skip[r.Host] && !r.Platform {
+			log.Printf("proxy: skipping the route for %s: the host is reserved for the platform; rename the project to restore the site", r.Host)
+			continue
+		}
+		operator := r.Operator || r.APIRoute
 		b.WriteString("\nhttps://" + r.Host + ":443 {\n")
 		if r.AuthHash != "" {
 			b.WriteString("\tbasic_auth {\n\t\taiploy " + r.AuthHash + "\n\t}\n")
 		}
-		if r.APIRoute {
-			// mTLS as a second factor (phase C2): the client CA of the
+		if operator {
+			// mTLS as a second factor (phase C2), rendered for both operator
+			// sites (API and dashboard, phase D): the client CA of the
 			// platform is the only accepted trust pool. optional renders
 			// verify_if_given (migration mode), required require_and_verify.
 			if cfg.MTLSEnabled() {
@@ -98,10 +141,17 @@ func Render(cfg config.Config, routes []Route) string {
 			// header_up overwrites client-supplied headers, so a request can
 			// never spoof its serial, fingerprint or source IP. The serial is
 			// the decimal serial number; "<nil>" means no certificate.
+			// The generation line proves (marker) or denies (deletion rule)
+			// a pending guarded switch; see RenderGeneration.
 			b.WriteString("\treverse_proxy " + r.Upstream + " {\n")
 			b.WriteString("\t\theader_up X-Aiploy-Client-Serial {http.request.tls.client.serial}\n")
 			b.WriteString("\t\theader_up X-Aiploy-Client-Fingerprint {http.request.tls.client.fingerprint}\n")
 			b.WriteString("\t\theader_up X-Real-IP {remote_host}\n")
+			if generation != "" {
+				b.WriteString("\t\theader_up X-Aiploy-Proxy-Generation \"" + generation + "\"\n")
+			} else {
+				b.WriteString("\t\theader_up -X-Aiploy-Proxy-Generation\n")
+			}
 			b.WriteString("\t}\n")
 		} else {
 			b.WriteString("\treverse_proxy " + r.Upstream + "\n")
@@ -191,6 +241,24 @@ func Reload(cfg config.Config, content string) error {
 	return persistCaddyfile(cfg.CaddyConfigPath, content)
 }
 
+// LoadOnly loads the configuration via the admin API and NEVER persists:
+// neither after a 2xx load nor when Caddy is down. It is the load of the
+// pending guarded switch (spec 07 §4.1.2): the file on disk stays the
+// confirmed configuration, so a Caddy restart during the window returns to
+// the previous configuration on its own. Everything else behaves like
+// Reload (the same error surface, the same "Caddy is down" probe logic —
+// a load error is a load error, there is just nothing to write).
+func LoadOnly(cfg config.Config, content string) error {
+	status, body, err := adminLoad(cfg.CaddyAdminSock, []byte(content))
+	if err != nil {
+		return fmt.Errorf("caddy admin: %w", err)
+	}
+	if status >= 300 {
+		return fmt.Errorf("caddy load HTTP %d: %s", status, string(body))
+	}
+	return nil
+}
+
 // caddyReachable probes the admin socket with a short dial: true when
 // something is listening (even if the load itself just failed or timed
 // out).
@@ -229,13 +297,19 @@ func persistCaddyfile(path, content string) error {
 	return nil
 }
 
-// RoutesFromStore baut die Routenliste aus dem Datenbankzustand.
+// RoutesFromStore baut die Routenliste aus dem Datenbankzustand. The
+// platform's own routes (API, dashboard) are marked as operator sites and
+// as platform routes: an environment route whose host equals a platform
+// host is skipped by Render, but the platform's own routes never are.
 func RoutesFromStore(cfg config.Config, st *store.Store) ([]Route, error) {
 	envs, err := st.ListEnvironments()
 	if err != nil {
 		return nil, err
 	}
-	routes := []Route{{Host: "api." + cfg.Domain, Upstream: cfg.Listen, APIRoute: true}}
+	routes := []Route{{
+		Host: "api." + cfg.Domain, Upstream: cfg.Listen,
+		APIRoute: true, Operator: true, Platform: true,
+	}}
 	for _, e := range envs {
 		if e.Port <= 0 || e.DestroyedAt != "" {
 			continue
@@ -255,6 +329,16 @@ func RoutesFromStore(cfg config.Config, st *store.Store) ([]Route, error) {
 		}
 		routes = append(routes, r)
 	}
+	// The dashboard site (phase D, spec 07 §1): only rendered when the
+	// dashboard listener is configured (loopback-or-empty is validated at
+	// start-up). Like the API site it is an operator site: identity stamps,
+	// client_auth when mTLS is enabled, generation marker.
+	if cfg.DashboardListen != "" {
+		routes = append(routes, Route{
+			Host: "ai-ploy." + cfg.Domain, Upstream: cfg.DashboardListen,
+			Operator: true, Platform: true,
+		})
+	}
 	return routes, nil
 }
 
@@ -266,33 +350,63 @@ func ReloadFromStore(cfg config.Config, st *store.Store) error {
 	return Reload(cfg, Render(cfg, routes))
 }
 
+// generationDeletionRule is the header_up line the persisted render always
+// carries on the operator sites: without a pending switch the generation
+// header is deleted, so a stale marker can never reach a handler (a
+// persisted file NEVER contains a pending marker — the marker lives only
+// in the configuration that is loaded during the confirmation window).
+const generationDeletionRule = "header_up -X-Aiploy-Proxy-Generation"
+
 // VerifyMTLSRendered checks a persisted Caddyfile against the mTLS
-// expectations of the configuration. Only the block of the API site
-// (https://api.<domain>:443) is verified — a substring match over the whole
-// file could be satisfied by an unrelated site. The API block must carry the
-// client_auth block with the configured mode, the client CA as trust pool
-// and both identity stamps; anything less leaves the API reachable with a
-// bearer token only and must fail the startup verification.
+// expectations of the configuration. Only site blocks are verified (a
+// substring match over the whole file could be satisfied by an unrelated
+// site). Each operator block must carry the client_auth block with the
+// configured mode, the client CA as trust pool and both identity stamps;
+// the API and the dashboard block additionally the X-Real-IP stamp and the
+// generation deletion rule — and no pending generation marker, because the
+// persisted file is written on confirm/revert only, without a marker.
+// Anything missing leaves the API or the dashboard reachable with a bearer
+// token only (or spoofs an identity header) and must fail the startup
+// verification.
 func VerifyMTLSRendered(caddyfile string, cfg config.Config) error {
 	if !cfg.MTLSEnabled() {
 		return nil
-	}
-	block := siteBlock(caddyfile, "https://api."+cfg.Domain+":443")
-	if block == "" {
-		return fmt.Errorf("the Caddyfile has no %s site block", "https://api."+cfg.Domain+":443")
 	}
 	mode := "verify_if_given"
 	if cfg.MTLSMode == config.MTLSRequired {
 		mode = "require_and_verify"
 	}
-	for _, want := range []string{
-		"mode " + mode,
-		"trust_pool file \"" + filepath.Join(cfg.PKIDir, pki.ClientCACertFile) + "\"",
-		"header_up X-Aiploy-Client-Serial {http.request.tls.client.serial}",
-		"header_up X-Aiploy-Client-Fingerprint {http.request.tls.client.fingerprint}",
-	} {
-		if !strings.Contains(block, want) {
-			return fmt.Errorf("the API site block is missing %q", want)
+	trustPool := "trust_pool file \"" + filepath.Join(cfg.PKIDir, pki.ClientCACertFile) + "\""
+	checkBlock := func(name, header string) error {
+		block := siteBlock(caddyfile, header)
+		if block == "" {
+			return fmt.Errorf("the Caddyfile has no %s site block", header)
+		}
+		for _, want := range []string{
+			"mode " + mode,
+			trustPool,
+			"header_up X-Aiploy-Client-Serial {http.request.tls.client.serial}",
+			"header_up X-Aiploy-Client-Fingerprint {http.request.tls.client.fingerprint}",
+			"header_up X-Real-IP {remote_host}",
+			generationDeletionRule,
+		} {
+			if !strings.Contains(block, want) {
+				return fmt.Errorf("the %s site block is missing %q", name, want)
+			}
+		}
+		if strings.Contains(block, "header_up X-Aiploy-Proxy-Generation \"") {
+			return fmt.Errorf("the %s site block carries a pending generation marker; the persisted file must never contain one", name)
+		}
+		return nil
+	}
+	if err := checkBlock("API", "https://api."+cfg.Domain+":443"); err != nil {
+		return err
+	}
+	// The dashboard block is verified only when the dashboard is switched
+	// on (dashboard_listen loopback-or-empty is a start-up setting).
+	if cfg.DashboardListen != "" {
+		if err := checkBlock("dashboard", "https://ai-ploy."+cfg.Domain+":443"); err != nil {
+			return err
 		}
 	}
 	return nil

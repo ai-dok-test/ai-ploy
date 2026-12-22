@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"aiploy/internal/config"
+	"aiploy/internal/store"
 )
 
 func TestRenderInternalCA(t *testing.T) {
@@ -104,13 +106,25 @@ func TestRenderManagedCA(t *testing.T) {
 }
 
 // TestVerifyMTLSRendered: the startup verification demands the client_auth
-// mode, the trust pool and the serial stamping when mTLS is enabled.
+// mode, the trust pool, the serial stamping, the X-Real-IP stamp and the
+// generation deletion rule on the API block — and the same stamps on the
+// dashboard block when dashboard_listen is set.
 func TestVerifyMTLSRendered(t *testing.T) {
 	cfg := mtlsTestCfg(config.MTLSRequired, "")
 	cfg.Domain = "example.com"
-	good := Render(cfg, []Route{{Host: "api.example.com", Upstream: "127.0.0.1:8080", APIRoute: true}})
+	good := Render(cfg, []Route{
+		{Host: "api.example.com", Upstream: "127.0.0.1:8080", APIRoute: true, Operator: true, Platform: true},
+		{Host: "ai-ploy.example.com", Upstream: "127.0.0.1:8082", Operator: true, Platform: true},
+	})
 	if err := VerifyMTLSRendered(good, cfg); err != nil {
 		t.Fatalf("a complete render must verify: %v", err)
+	}
+	// Without a configured dashboard listener the dashboard block is not
+	// required.
+	cfgNoDash := cfg
+	cfgNoDash.DashboardListen = ""
+	if err := VerifyMTLSRendered(good, cfgNoDash); err != nil {
+		t.Fatalf("a render without a dashboard must verify: %v", err)
 	}
 	// A stale Caddyfile without the client_auth block must fail.
 	stale := strings.ReplaceAll(good, "client_auth {\n\t\t\tmode require_and_verify\n\t\t\ttrust_pool file \"/var/lib/aiploy/pki/client-ca.crt\"\n\t\t}", "")
@@ -143,6 +157,24 @@ func TestVerifyMTLSRendered(t *testing.T) {
 		"https://enroll.example.com:443 {\n\tmode require_and_verify\n\ttrust_pool file \"/var/lib/aiploy/pki/client-ca.crt\"\n\theader_up X-Aiploy-Client-Serial {http.request.tls.client.serial}\n\theader_up X-Aiploy-Client-Fingerprint {http.request.tls.client.fingerprint}")
 	if err := VerifyMTLSRendered(decoy, cfg); err == nil {
 		t.Fatal("expected strings in another site block must not satisfy the verification")
+	}
+	// A missing X-Real-IP stamp on the API block must fail (a browser- or
+	// client-supplied X-Real-IP would reach the API unfiltered).
+	noRealIP := strings.ReplaceAll(good, "\t\theader_up X-Real-IP {remote_host}\n", "")
+	if err := VerifyMTLSRendered(noRealIP, cfg); err == nil {
+		t.Fatal("a Caddyfile without the X-Real-IP stamp must not verify")
+	}
+	// A missing generation deletion rule must fail.
+	noDeletion := strings.ReplaceAll(good, "\t\theader_up -X-Aiploy-Proxy-Generation\n", "")
+	if err := VerifyMTLSRendered(noDeletion, cfg); err == nil {
+		t.Fatal("a Caddyfile without the generation deletion rule must not verify")
+	}
+	// A persisted file that still carries a pending generation marker must
+	// fail (the file is written on confirm/revert only, without a marker).
+	staleGen := strings.ReplaceAll(good, "\t\theader_up -X-Aiploy-Proxy-Generation\n",
+		"\t\theader_up X-Aiploy-Proxy-Generation \"abcd\"\n")
+	if err := VerifyMTLSRendered(staleGen, cfg); err == nil {
+		t.Fatal("a stale generation marker must not verify")
 	}
 	// With mTLS off nothing is required.
 	if err := VerifyMTLSRendered("{}", mtlsTestCfg(config.MTLSOff, "")); err != nil {
@@ -328,7 +360,7 @@ func mtlsTestCfg(mode string, cidrs string) config.Config {
 func TestRenderMTLSOff(t *testing.T) {
 	cfg := mtlsTestCfg(config.MTLSOff, "")
 	out := Render(cfg, []Route{
-		{Host: "api.example.com", Upstream: "127.0.0.1:8080", APIRoute: true},
+		{Host: "api.example.com", Upstream: "127.0.0.1:8080", APIRoute: true, Operator: true, Platform: true},
 		{Host: "shop.dev.example.com", Upstream: "127.0.0.1:32768"},
 	})
 	t.Log("\n" + out)
@@ -364,7 +396,7 @@ func TestRenderMTLSOff(t *testing.T) {
 func TestRenderMTLSRequired(t *testing.T) {
 	cfg := mtlsTestCfg(config.MTLSRequired, "10.0.0.0/8, 192.168.1.0/24")
 	out := Render(cfg, []Route{
-		{Host: "api.example.com", Upstream: "127.0.0.1:8080", APIRoute: true},
+		{Host: "api.example.com", Upstream: "127.0.0.1:8080", APIRoute: true, Operator: true, Platform: true},
 	})
 	t.Log("\n" + out)
 	for _, want := range []string{
@@ -397,7 +429,7 @@ func TestRenderMTLSRequired(t *testing.T) {
 // TestRenderMTLSOptional: verify_if_given is the migration mode.
 func TestRenderMTLSOptional(t *testing.T) {
 	cfg := mtlsTestCfg(config.MTLSOptional, "10.1.2.3/32")
-	out := Render(cfg, []Route{{Host: "api.example.com", Upstream: "127.0.0.1:8080", APIRoute: true}})
+	out := Render(cfg, []Route{{Host: "api.example.com", Upstream: "127.0.0.1:8080", APIRoute: true, Operator: true, Platform: true}})
 	if !strings.Contains(out, "\t\t\tmode verify_if_given\n") {
 		t.Fatalf("optional renders not verify_if_given\n%s", out)
 	}
@@ -409,7 +441,7 @@ func TestRenderMTLSOptional(t *testing.T) {
 // Without mtls_enroll_cidrs the enroll vhost has no matcher (any source).
 func TestRenderMTLSEnrollWithoutCIDRs(t *testing.T) {
 	cfg := mtlsTestCfg(config.MTLSOptional, "")
-	out := Render(cfg, []Route{{Host: "api.example.com", Upstream: "127.0.0.1:8080", APIRoute: true}})
+	out := Render(cfg, []Route{{Host: "api.example.com", Upstream: "127.0.0.1:8080", APIRoute: true, Operator: true, Platform: true}})
 	if strings.Contains(out, "@blocked") {
 		t.Fatalf("an empty CIDR list rendered a matcher\n%s", out)
 	}
@@ -470,5 +502,208 @@ func TestReloadProbeDecidesAboutPersist(t *testing.T) {
 	}
 	if string(data) != "persisted while caddy is gone" {
 		t.Fatalf("persisted content = %q", data)
+	}
+}
+
+// TestRenderGenerationMarker: the pending switch stamps the generation on
+// both operator sites; the plain render carries the deletion rule (the
+// header is deleted, never set empty).
+func TestRenderGenerationMarker(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Domain = "example.com"
+	routes := []Route{
+		{Host: "api.example.com", Upstream: "127.0.0.1:8080", APIRoute: true, Operator: true, Platform: true},
+		{Host: "ai-ploy.example.com", Upstream: "127.0.0.1:8082", Operator: true, Platform: true},
+		{Host: "shop.dev.example.com", Upstream: "127.0.0.1:32768"},
+	}
+	gen := "a1b2c3d4e5f60718"
+	with := RenderGeneration(cfg, routes, gen)
+	for _, host := range []string{"api.example.com", "ai-ploy.example.com"} {
+		block := siteBlock(with, "https://"+host+":443")
+		if !strings.Contains(block, "\t\theader_up X-Aiploy-Proxy-Generation \""+gen+"\"\n") {
+			t.Fatalf("the operator site %s does not carry the generation marker\n%s", host, with)
+		}
+	}
+	// The environment site carries neither marker nor deletion rule.
+	envBlock := siteBlock(with, "https://shop.dev.example.com:443")
+	if strings.Contains(envBlock, "X-Aiploy-Proxy-Generation") {
+		t.Fatalf("a non-operator site carries the generation header\n%s", with)
+	}
+	// Without a generation the header is deleted on both operator sites.
+	without := Render(cfg, routes)
+	for _, host := range []string{"api.example.com", "ai-ploy.example.com"} {
+		block := siteBlock(without, "https://"+host+":443")
+		if !strings.Contains(block, "\t\theader_up -X-Aiploy-Proxy-Generation\n") {
+			t.Fatalf("the operator site %s does not carry the deletion rule\n%s", host, without)
+		}
+		if strings.Contains(block, "header_up X-Aiploy-Proxy-Generation \"") {
+			t.Fatalf("the operator site %s sets the generation header instead of deleting it\n%s", host, without)
+		}
+	}
+}
+
+// TestRenderDashboardSite: the dashboard site is an operator site — with
+// mTLS it carries the client_auth block like the API site, in every mode
+// the identity stamps and the generation line.
+func TestRenderDashboardSite(t *testing.T) {
+	routes := []Route{{Host: "ai-ploy.example.com", Upstream: "127.0.0.1:8082", Operator: true, Platform: true}}
+
+	required := mtlsTestCfg(config.MTLSRequired, "10.0.0.0/8")
+	block := siteBlock(Render(required, routes), "https://ai-ploy.example.com:443")
+	if !strings.Contains(block, "client_auth {\n\t\t\tmode require_and_verify\n\t\t\ttrust_pool file \"/var/lib/aiploy/pki/client-ca.crt\"\n\t\t}") {
+		t.Fatalf("the dashboard site has no client_auth block in the required mode\n%s", block)
+	}
+	optional := mtlsTestCfg(config.MTLSOptional, "")
+	block = siteBlock(Render(optional, routes), "https://ai-ploy.example.com:443")
+	if !strings.Contains(block, "mode verify_if_given") {
+		t.Fatalf("the dashboard site does not render verify_if_given\n%s", block)
+	}
+	off := mtlsTestCfg(config.MTLSOff, "")
+	block = siteBlock(Render(off, routes), "https://ai-ploy.example.com:443")
+	if strings.Contains(block, "client_auth") {
+		t.Fatalf("the dashboard site renders client_auth with mTLS off\n%s", block)
+	}
+	for _, want := range []string{
+		"\t\theader_up X-Aiploy-Client-Serial {http.request.tls.client.serial}\n",
+		"\t\theader_up X-Aiploy-Client-Fingerprint {http.request.tls.client.fingerprint}\n",
+		"\t\theader_up X-Real-IP {remote_host}\n",
+	} {
+		if !strings.Contains(block, want) {
+			t.Fatalf("the dashboard site misses the stamp %q\n%s", want, block)
+		}
+	}
+	// The :80 redirect exists like for every other site.
+	out := Render(off, routes)
+	if !strings.Contains(out, "http://ai-ploy.example.com:80 {\n\tredir https://{host}{uri} 308\n}\n") {
+		t.Fatalf("the dashboard :80 redirect is missing\n%s", out)
+	}
+}
+
+// TestRenderSkipsPlatformShadowRoute: an environment route whose host
+// equals a platform host is skipped with a log line; the platform's own
+// routes are never skipped.
+func TestRenderSkipsPlatformShadowRoute(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Domain = "example.com"
+	out := Render(cfg, []Route{
+		{Host: "api.example.com", Upstream: "127.0.0.1:8080", APIRoute: true, Operator: true, Platform: true},
+		// An old project named "ai-ploy" (before the reservation) must not
+		// shadow the dashboard site.
+		{Host: "ai-ploy.example.com", Upstream: "127.0.0.1:39999"},
+	})
+	if strings.Contains(out, "reverse_proxy 127.0.0.1:39999") {
+		t.Fatalf("the shadowing route was rendered\n%s", out)
+	}
+	if !strings.Contains(out, "reverse_proxy 127.0.0.1:8080") {
+		t.Fatalf("the platform API site was skipped\n%s", out)
+	}
+	// A host that is no platform host is untouched.
+	out = Render(cfg, []Route{{Host: "ai-ploy-test.example.com", Upstream: "127.0.0.1:39999"}})
+	if !strings.Contains(out, "reverse_proxy 127.0.0.1:39999") {
+		t.Fatalf("a non-platform host was skipped\n%s", out)
+	}
+}
+
+// TestRoutesFromStoreAddsDashboardRoute: the dashboard site is in the route
+// list exactly when dashboard_listen is set.
+func TestRoutesFromStoreAddsDashboardRoute(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"), filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if err := st.CreateProject(store.Project{Name: "shop", RepoURL: "/tmp/shop"}); err != nil {
+		t.Fatal(err)
+	}
+	env, err := st.CreateEnvironment("shop", "dev", "", "lan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.Port = 32768
+	env.State = "ready"
+	if err := st.UpdateEnvironment(env); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Defaults()
+	cfg.Domain = "example.com"
+	routes, err := RoutesFromStore(cfg, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var api, dash *Route
+	for i := range routes {
+		switch routes[i].Host {
+		case "api.example.com":
+			api = &routes[i]
+		case "ai-ploy.example.com":
+			dash = &routes[i]
+		}
+	}
+	if api == nil || !api.Operator || !api.Platform {
+		t.Fatalf("the API route is not a platform operator route: %+v", api)
+	}
+	if dash == nil || dash.Upstream != cfg.DashboardListen || !dash.Operator || !dash.Platform {
+		t.Fatalf("the dashboard route is missing or wrong: %+v", dash)
+	}
+	// Without a dashboard listener there is no dashboard route.
+	cfg.DashboardListen = ""
+	routes, err = RoutesFromStore(cfg, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range routes {
+		if r.Host == "ai-ploy.example.com" {
+			t.Fatalf("the dashboard route was rendered with dashboard_listen empty: %+v", routes)
+		}
+	}
+}
+
+// TestLoadOnlyNeverPersists: the pending render is loaded but NEVER
+// written — neither after a 2xx load nor when Caddy is down.
+func TestLoadOnlyNeverPersists(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "admin.sock")
+	cfg := config.Defaults()
+	cfg.CaddyAdminSock = sock
+	cfg.CaddyConfigPath = filepath.Join(dir, "caddy", "Caddyfile")
+
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := ""
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/load" {
+			http.NotFound(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		seen = string(body)
+		w.WriteHeader(http.StatusOK)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	if err := LoadOnly(cfg, "pending render"); err != nil {
+		t.Fatalf("LoadOnly: %v", err)
+	}
+	if seen != "pending render" {
+		t.Fatalf("the admin API saw %q", seen)
+	}
+	if _, err := os.Stat(cfg.CaddyConfigPath); !os.IsNotExist(err) {
+		t.Fatalf("a successful LoadOnly persisted the Caddyfile: %v", err)
+	}
+
+	// Caddy down: the error is returned, nothing is written.
+	_ = srv.Close()
+	_ = ln.Close()
+	_ = os.Remove(sock)
+	if err := LoadOnly(cfg, "rendered while caddy is down"); err == nil {
+		t.Fatal("expected the dial error to be returned")
+	}
+	if _, err := os.Stat(cfg.CaddyConfigPath); !os.IsNotExist(err) {
+		t.Fatalf("a failed LoadOnly persisted the Caddyfile: %v", err)
 	}
 }

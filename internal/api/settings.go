@@ -4,7 +4,8 @@ package api
 // every registered setting with its layer (default, file, database,
 // environment), PUT /v1/settings changes the runtime settings. Both are
 // operator only. The guarded reachability settings are rejected here with
-// setting_readonly — they change through the guarded switch (Pass 3).
+// setting_readonly — they change through the guarded switch
+// (PUT /v1/settings/proxy, also in this file, spec 07 §4.1.2).
 
 import (
 	"errors"
@@ -12,11 +13,25 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"aiploy/internal/settings"
 )
 
-// listSettings answers GET /v1/settings with every setting and its source.
+// registerGuardedSettingsRoutes registers the endpoints of the guarded
+// switch (called from Handler; own function so the route block of api.go
+// stays small). All operator only (spec 07 §4.1).
+func (s *Server) registerGuardedSettingsRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("PUT /v1/settings/proxy", s.auth(s.putProxySettings, true))
+	mux.HandleFunc("GET /v1/settings/pending", s.auth(s.getSettingsPending, false))
+	mux.HandleFunc("POST /v1/settings/pending/confirm", s.auth(s.confirmSettingsPending, true))
+	mux.HandleFunc("POST /v1/settings/pending/revert", s.auth(s.revertSettingsPending, true))
+}
+
+// listSettings answers GET /v1/settings with every setting and its source
+// plus the pending guarded switch (the persisted values plus the overlay —
+// the overlay is a render-only overlay, the shown values are the stored
+// ones).
 func (s *Server) listSettings(w http.ResponseWriter, r *http.Request) {
 	if !requireOperator(w, r) {
 		return
@@ -26,7 +41,10 @@ func (s *Server) listSettings(w http.ResponseWriter, r *http.Request) {
 			"The live configuration is not active (no settings manager attached)", "", nil)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"settings": s.set.Get().List()})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"settings": s.set.Get().List(),
+		"pending":  s.set.Pending().Redacted(),
+	})
 }
 
 // settingValueString converts a JSON value of the PUT body ("30", 30, true,
@@ -99,4 +117,116 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		s.audit(r, tok, "settings.set", strings.Join(changed, ","), http.StatusOK)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"settings": snap.List(), "changed": changed})
+}
+
+// settingsError writes the typed error of the settings manager (the same
+// mapping for every guarded-switch endpoint).
+func settingsError(w http.ResponseWriter, err error) {
+	var se *settings.Error
+	if errors.As(err, &se) {
+		writeErr(w, se.Status, se.Code, se.Message, se.Hint, nil)
+		return
+	}
+	writeErr(w, http.StatusInternalServerError, "internal", err.Error(), "", nil)
+}
+
+// putProxySettings answers PUT /v1/settings/proxy (spec 07 §4.1.2): the
+// guarded switch of the reachability settings. The body is
+// {"settings": {...}, "confirm_seconds": 180}. A started switch is
+// answered with 202 and the pending object — the generation included (the
+// dashboard page needs it to show the state; it is a random marker, not a
+// secret). The audit row settings.proxy_pending is written by the settings
+// manager (the timer, the confirm and the revert audit from there as well).
+func (s *Server) putProxySettings(w http.ResponseWriter, r *http.Request) {
+	if s.set == nil {
+		writeErr(w, http.StatusServiceUnavailable, "settings_unavailable",
+			"The live configuration is not active (no settings manager attached)", "", nil)
+		return
+	}
+	if !requireOperator(w, r) {
+		return
+	}
+	var body struct {
+		Settings       map[string]any `json:"settings"`
+		ConfirmSeconds int            `json:"confirm_seconds"`
+	}
+	if err := readJSON(w, r, &body); err != nil || body.Settings == nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request",
+			`The body must be {"settings": {<key>: <value>, …}, "confirm_seconds": 180}`, "", nil)
+		return
+	}
+	changes := make(map[string]string, len(body.Settings))
+	for k, v := range body.Settings {
+		str, ok := settingValueString(k, v)
+		if !ok {
+			writeErr(w, http.StatusBadRequest, "invalid_request",
+				"The value of "+k+" must be a string, an integer or a boolean", "", nil)
+			return
+		}
+		changes[k] = str
+	}
+	pending, err := s.set.StartSwitch(changes, body.ConfirmSeconds, time.Now())
+	if err != nil {
+		settingsError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"pending": pending.Redacted()})
+}
+
+// getSettingsPending answers GET /v1/settings/pending with the pending
+// guarded switch or {"pending": null}. The values pass through Redact.
+func (s *Server) getSettingsPending(w http.ResponseWriter, r *http.Request) {
+	if s.set == nil {
+		writeErr(w, http.StatusServiceUnavailable, "settings_unavailable",
+			"The live configuration is not active (no settings manager attached)", "", nil)
+		return
+	}
+	if !requireOperator(w, r) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"pending": s.set.Pending().Redacted()})
+}
+
+// confirmSettingsPending answers POST /v1/settings/pending/confirm. The
+// generation comes from the request header X-Aiploy-Proxy-Generation —
+// ONLY from there: it is trustworthy because Caddy overwrites the header
+// on both operator sites and the in-process dispatch copies the stamped
+// value. A body value could never prove that the browser came through the
+// switched configuration, so it is never read.
+func (s *Server) confirmSettingsPending(w http.ResponseWriter, r *http.Request) {
+	if s.set == nil {
+		writeErr(w, http.StatusServiceUnavailable, "settings_unavailable",
+			"The live configuration is not active (no settings manager attached)", "", nil)
+		return
+	}
+	if !requireOperator(w, r) {
+		return
+	}
+	generation := strings.TrimSpace(r.Header.Get("X-Aiploy-Proxy-Generation"))
+	snap, err := s.set.Confirm(generation, time.Now())
+	if err != nil {
+		settingsError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"settings": snap.List(), "pending": nil})
+}
+
+// revertSettingsPending answers POST /v1/settings/pending/revert: the
+// previous configuration is restored immediately (the audit row
+// settings.reverted with the reason operator is written by the settings
+// manager).
+func (s *Server) revertSettingsPending(w http.ResponseWriter, r *http.Request) {
+	if s.set == nil {
+		writeErr(w, http.StatusServiceUnavailable, "settings_unavailable",
+			"The live configuration is not active (no settings manager attached)", "", nil)
+		return
+	}
+	if !requireOperator(w, r) {
+		return
+	}
+	if err := s.set.Revert("operator", time.Now()); err != nil {
+		settingsError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"pending": nil})
 }

@@ -25,6 +25,7 @@ import (
 
 	"aiploy/internal/config"
 	"aiploy/internal/deploy"
+	"aiploy/internal/hosts"
 	"aiploy/internal/pki"
 	"aiploy/internal/settings"
 	"aiploy/internal/store"
@@ -49,6 +50,9 @@ type Server struct {
 	// /v1/health, spec 07 §4.9). The daemon start sets it: this package must
 	// not import the dashboard package (which will import this one).
 	accountExists func() (bool, error)
+	// hosts is the manager of the attached hosts (phase D, spec 07 §4.7);
+	// nil until the daemon start wires it (UseHosts).
+	hosts *hosts.Manager
 }
 
 func NewServer(cfg config.Config, st *store.Store, mgr *deploy.Manager) *Server {
@@ -543,6 +547,9 @@ func (s *Server) Handler() http.Handler {
 	// the runtime settings. Operator only.
 	mux.HandleFunc("GET /v1/settings", s.auth(s.listSettings, false))
 	mux.HandleFunc("PUT /v1/settings", s.auth(s.putSettings, true))
+	// The guarded switch of the reachability settings (phase D Pass 3,
+	// spec 07 §4.1.2); registered in settings.go.
+	s.registerGuardedSettingsRoutes(mux)
 	mux.HandleFunc("GET /v1/projects/{p}/environments/{env}/backups", s.auth(s.listBackups, false))
 	mux.HandleFunc("POST /v1/projects/{p}/environments/{env}/backups", s.auth(s.createBackup, true))
 	mux.HandleFunc("POST /v1/projects/{p}/environments/{env}/backups/{id}/restore", s.auth(s.restoreBackup, true))
@@ -707,6 +714,11 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pub, _ := s.mgr.EnsureDeployKey(body.Name)
+	// Phase D lane H1 ("configure once", spec 07 §4.8): resolve the GitHub
+	// App installation already at creation, so the response carries it and
+	// no further call is needed. Best effort: a failing resolution must not
+	// fail the create — the project stays on the deploy-key path.
+	s.autoResolveInstallation(r, tok, body.Name)
 	created, _ := s.st.ProjectByName(body.Name)
 	resp := map[string]any{"project": s.projectJSONFor(created, tok)}
 	if pub != "" && (IsScpLikeURL(body.RepoURL) || strings.Contains(body.RepoURL, "ssh://")) {
@@ -760,6 +772,11 @@ func (s *Server) verifyProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "Project not found", "", nil)
 		return
 	}
+	// Phase D lane H1 (spec 07 §4.8): without a stored installation resolve
+	// it now, so a private repository of the organization verifies without
+	// any further call. Best effort: on failure the deploy-key path below
+	// answers repo_unreadable as before.
+	s.autoResolveInstallation(r, tok, name)
 	// ls-remote with deploy key (for SSH) or anonymously (HTTPS).
 	work := filepath.Join(s.cfg.WorkDir(), name)
 	_ = os.MkdirAll(work, 0o750)

@@ -78,20 +78,32 @@ func (m *Manager) Cfg() config.Config {
 func (m *Manager) UseSettings(set *settings.Manager) { m.set = set }
 
 // ReloadProxy renders and loads the proxy configuration from the current
-// snapshot. Every pass reloads through this helper (Pass 3 adds the
-// pending guarded-switch logic here).
+// snapshot. The whole operation runs under the settings manager's switch
+// mutex (design review "One loader, one mutex"): with a pending guarded
+// switch the render comes from the pending overlay and is loaded WITHOUT
+// persisting (a route refresh inside the window must never put the
+// switched configuration on disk), without one the confirmed configuration
+// is loaded and persisted as before.
 func (m *Manager) ReloadProxy() error {
-	return m.ReloadProxyCfg(m.Cfg())
+	if m.set == nil {
+		return m.ReloadProxyCfg(m.cfg)
+	}
+	return m.set.ReloadProxyFromStore(m.st)
 }
 
 // ReloadProxyCfg renders and loads the proxy configuration from the given
-// snapshot. A caller that already holds the snapshot of its pass (the
-// blue-green switch) reloads with exactly that snapshot, so that render
-// and route verification judge the same TLS mode during a confirmed
-// guarded switch (Pass 3 puts the pending-switch logic behind this entry
-// point).
+// snapshot (the blue-green switch). With a pending guarded switch the
+// overlay wins over the caller's snapshot — the caller read it before the
+// switch started, and loading it would undo the switch — and the render is
+// loaded without persisting; otherwise the caller's snapshot is loaded and
+// persisted as before. The operation runs under the settings manager's
+// switch mutex, so render and verification of the blue-green switch cannot
+// interleave with a guarded switch, confirm or revert.
 func (m *Manager) ReloadProxyCfg(cfg config.Config) error {
-	return proxy.ReloadFromStore(cfg, m.st)
+	if m.set == nil {
+		return proxy.ReloadFromStore(cfg, m.st)
+	}
+	return m.set.ReloadProxyCfgFromStore(cfg, m.st)
 }
 
 // gitLock returns the mutex of a checkout directory. Every git command that

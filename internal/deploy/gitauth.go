@@ -6,6 +6,8 @@ import (
 	"log"
 	"net"
 	"net/url"
+	"strings"
+	"time"
 
 	"aiploy/internal/config"
 	"aiploy/internal/github"
@@ -92,6 +94,10 @@ func gitCredentialOrigin(repoURL string) (string, bool) {
 // a wrong or rotated App key, a missing installation or an unreachable API
 // must not look exactly like a broken repository.
 func (m *Manager) gitAuthEnv(project, repoURL string) []string {
+	// Phase D lane H1 (spec 07 §4.8): a deployment that finds no stored
+	// installation resolves it through the App first ("configure once") —
+	// best effort, on any failure today's behaviour below stays.
+	m.autoResolveInstallation(project, repoURL)
 	// github_api_url is read from the snapshot per call (phase D): the
 	// next git command uses the current setting.
 	env, err := GitCredentialEnv(m.Cfg(), m.st, project, repoURL)
@@ -100,4 +106,71 @@ func (m *Manager) gitAuthEnv(project, repoURL string) []string {
 		return nil
 	}
 	return env
+}
+
+// githubHTTPSRepo reports whether repoURL is an https://github.com/<owner>/
+// <repo>(.git) URL and returns owner and repo. Everything else (SSH
+// remotes, other hosts, local paths) is never resolved through the App —
+// the same rule as the API side (internal/api githubOwnerRepo).
+func githubHTTPSRepo(repoURL string) (owner, repo string, ok bool) {
+	u, err := url.Parse(repoURL)
+	if err != nil || u.Scheme != "https" || u.Host != "github.com" {
+		return "", "", false
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], strings.TrimSuffix(parts[1], ".git"), true
+}
+
+// autoResolveTimeout bounds one installation resolution on the deployment
+// path: a hung GitHub API must not block the pipeline for long.
+const autoResolveTimeout = 15 * time.Second
+
+// autoResolveInstallation resolves a missing installation through the App on
+// the deployment path (phase D lane H1, spec 07 §4.8): when the project has
+// no stored installation, the App is configured and the URL is a github.com
+// https URL, the installation is resolved (15 s timeout), stored and audited
+// as github_installation.auto with the token id "system" — the deployment
+// acts as the system, not on behalf of a token. On any failure it stays
+// silent for the caller: today's behaviour (deploy key / anonymous HTTPS
+// with the existing log line) remains responsible.
+func (m *Manager) autoResolveInstallation(project, repoURL string) {
+	// Cheap checks first: this runs before every git command, so a project
+	// that simply is not on GitHub must never touch the network or decrypt
+	// the App key.
+	owner, repo, ok := githubHTTPSRepo(repoURL)
+	if !ok {
+		return
+	}
+	if _, stored, _ := m.st.GitHubInstallation(project); stored {
+		return
+	}
+	appID, keyPEM, ok, err := m.st.GitHubApp()
+	if err != nil || !ok {
+		return
+	}
+	client, err := github.ForApp(appID, keyPEM, m.Cfg().GitHubAPI())
+	if err != nil {
+		log.Printf("github installation auto-resolve for %s: %v (staying on the deploy key)", project, err)
+		return
+	}
+	// A hung GitHub API must not block the deployment pipeline forever.
+	ctx, cancel := context.WithTimeout(context.Background(), autoResolveTimeout)
+	defer cancel()
+	inst, err := client.ResolveInstallation(ctx, owner, repo)
+	if err != nil {
+		log.Printf("github installation auto-resolve for %s: %v (staying on the deploy key)", project, err)
+		return
+	}
+	// A plain store write: gitEnv builds the environment before the
+	// per-checkout git lock is taken (and reconcile runs without a
+	// checkout), so there is no lock to reuse here; the store write is
+	// atomic and a rare duplicate resolution is only an idempotent lookup.
+	if err := m.st.SetGitHubInstallation(project, inst); err != nil {
+		log.Printf("github installation auto-resolve for %s: storing failed: %v", project, err)
+		return
+	}
+	m.st.Audit("system", "github_installation.auto", project, 200, "")
 }

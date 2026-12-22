@@ -1,18 +1,13 @@
 package main
 
 import (
-	"bytes"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
-	"time"
+
+	"aiploy/internal/client"
 )
 
 type ClientConfig struct {
@@ -27,19 +22,17 @@ type ClientConfig struct {
 	EnrollURL string `json:"enroll_url,omitempty"`
 }
 
+// Client wraps the shared client package (internal/client) with the
+// file-based configuration of the CLI: config file handling and the CA and
+// certificate file paths stay here, while the pinned-root transport, the
+// renewal and the enrollment live in the package — the dashboard reuses it
+// for attached hosts (phase D).
 type Client struct {
-	cfg  ClientConfig
-	mu   sync.Mutex
-	http *http.Client
-	// Renewal bookkeeping: the check runs before every request, the renewal
-	// itself at most once per minute and serialized (the long-running MCP
-	// process calls do() concurrently).
-	renewMu       sync.Mutex
-	lastRenewTime time.Time
-	// renewErr caches a failed renewal for the requests of the same minute
-	// (the check is throttled; the error must not vanish between them).
-	renewErr error
+	*client.Client
 }
+
+// apiResp is the raw response of the shared client.
+type apiResp = client.Resp
 
 // configPath returns the path of the client configuration file (environment
 // first, then the default in the home directory).
@@ -101,107 +94,42 @@ func loadConfigLenient() (ClientConfig, error) {
 	return cfg, nil
 }
 
-// transportWithRoots builds a transport with the configured CA file (or the
-// system roots when none is set).
-func transportWithRoots(caFile string) (*http.Transport, error) {
-	tr := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
-	if caFile != "" {
-		pem, err := os.ReadFile(caFile)
-		if err != nil {
-			return nil, err
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("Invalid CA file: %s", caFile)
-		}
-		tr.TLSClientConfig.RootCAs = pool
-	}
-	return tr, nil
-}
-
-// loadClientPair loads the client key pair into a transport. A configured
-// pair that cannot be loaded is an explicit error — never a silent fallback
-// to token-only.
-func loadClientPair(tr *http.Transport, certFile, keyFile string) error {
-	certPEM, err := os.ReadFile(certFile)
-	if err != nil {
-		return fmt.Errorf("client certificate %s is not readable — run 'aiploy mtls enroll' first", certFile)
-	}
-	keyPEM, err := os.ReadFile(keyFile)
-	if err != nil {
-		return fmt.Errorf("client key %s is not readable — run 'aiploy mtls enroll' first", keyFile)
-	}
-	pair, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		return fmt.Errorf("client certificate/key pair is invalid: %w", err)
-	}
-	tr.TLSClientConfig.Certificates = []tls.Certificate{pair}
-	return nil
-}
-
+// newClient builds the CLI client: the pinned root comes from the CA file
+// (system roots when none is configured), the client key pair from its
+// files. A configured pair that cannot be loaded is an explicit error —
+// never a silent fallback to token-only.
 func newClient(cfg ClientConfig) (*Client, error) {
 	if (cfg.ClientCert == "") != (cfg.ClientKey == "") {
 		return nil, fmt.Errorf("client_cert and client_key must be configured together")
 	}
-	tr, err := transportWithRoots(cfg.CAFile)
-	if err != nil {
-		return nil, err
-	}
-	if cfg.ClientCert != "" {
-		if err := loadClientPair(tr, cfg.ClientCert, cfg.ClientKey); err != nil {
+	var rootPEM []byte
+	if cfg.CAFile != "" {
+		var err error
+		rootPEM, err = os.ReadFile(cfg.CAFile)
+		if err != nil {
 			return nil, err
 		}
 	}
-	return newClientWithTransport(cfg, tr)
-}
-
-// newClientWithTransport wraps an already-built transport (renewal rebuilds
-// the transport with the fresh key pair).
-func newClientWithTransport(cfg ClientConfig, tr *http.Transport) (*Client, error) {
-	return &Client{cfg: cfg, http: &http.Client{Transport: tr, Timeout: 120 * time.Second}}, nil
-}
-
-type apiResp struct {
-	Status int
-	Body   []byte
+	cc := client.Config{API: cfg.API, Token: cfg.Token, RootPEM: rootPEM}
+	if cfg.ClientCert != "" {
+		cc.CertFile, cc.KeyFile = cfg.ClientCert, cfg.ClientKey
+	}
+	inner, err := client.New(cc)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{Client: inner}, nil
 }
 
 // do performs a request after the opportunistic certificate renewal.
 func (c *Client) do(method, path string, body any) (apiResp, error) {
-	if err := c.maybeRenew(); err != nil {
-		return apiResp{}, err
-	}
-	return c.doRaw(method, path, body)
+	return c.Client.Do(method, path, body)
 }
 
 // doRaw performs a request without the renewal check (the renewal itself
 // must not recurse into it).
 func (c *Client) doRaw(method, path string, body any) (apiResp, error) {
-	var reader io.Reader
-	if body != nil {
-		data, _ := json.Marshal(body)
-		reader = bytes.NewReader(data)
-	}
-	req, err := http.NewRequest(method, strings.TrimRight(c.cfg.API, "/")+path, reader)
-	if err != nil {
-		return apiResp{}, err
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if c.cfg.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
-	}
-	c.mu.Lock()
-	hc := c.http
-	c.mu.Unlock()
-	resp, err := hc.Do(req)
-	if err != nil {
-		return apiResp{}, err
-	}
-	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
-	return apiResp{Status: resp.StatusCode, Body: data}, nil
+	return c.Client.DoRaw(method, path, body)
 }
 
 // call performs a request and returns a readable message on errors.

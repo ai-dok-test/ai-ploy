@@ -7,6 +7,9 @@
 package settings
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
 	"log"
 	"net/url"
 	"os"
@@ -15,8 +18,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"aiploy/internal/config"
+	"aiploy/internal/proxy"
 	"aiploy/internal/store"
 )
 
@@ -203,14 +208,87 @@ func (e *Error) Error() string { return e.Message }
 
 // Manager owns the current snapshot and the writer side: it builds the
 // first snapshot from file, database and environment and swaps it
-// atomically on Set. All state transitions run under one writer mutex so
-// that a later pass (the guarded switch of the reachability settings) can
-// build on the same invariants.
+// atomically on Set. All state transitions run under one writer mutex.
+//
+// The guarded switch (phase D, spec 07 §4.1.2) adds a second mutex: the
+// switch mutex serializes every proxy render+load (snapshot → render →
+// /load → persist). The switch, the confirm, the revert, the revert timer
+// and the proxy reloads of the deploy manager (which delegate to
+// ReloadProxyFromStore/ReloadProxyCfgFromStore) all pass through it, so no
+// stale render can be loaded after a revert and no route refresh can write
+// the Caddyfile while a switch is pending.
 type Manager struct {
 	mu   sync.Mutex // serializes Set (and later the guarded switch)
 	snap atomic.Pointer[Snapshot]
 	st   *store.Store
 	keys map[string]config.SettingKey
+
+	// switchMu is the loader mutex (see the type comment). pending is the
+	// published state of the guarded switch — only non-nil after a
+	// successful LoadOnly, nil after confirm, revert and on start.
+	switchMu  sync.Mutex
+	pending   *pendingState
+	timerStop func()
+	// timerStart arms the revert timer (time.AfterFunc by default). The
+	// tests replace it with a manual trigger so the deadline is reached
+	// deterministically (a fake clock).
+	timerStart func(d time.Duration, fn func()) func()
+}
+
+// guardedKeys are the keys the guarded switch may change (spec 07
+// §4.1.2); every other key is read-only here.
+var guardedKeys = map[string]bool{
+	"tls_mode":          true,
+	"exposure":          true,
+	"acme_email":        true,
+	"mtls_mode":         true,
+	"mtls_enroll_cidrs": true,
+}
+
+// pendingState is the in-memory state of a pending switch (published only
+// after the pending render was loaded successfully).
+type pendingState struct {
+	gen          string
+	changes      map[string]string // changed key -> new value
+	previous     map[string]store.PreviousValue
+	confirmUntil time.Time
+	createdAt    time.Time
+}
+
+// Pending is the guarded switch as the API and the dashboard show it. It
+// carries no secret: the guarded keys are shown as they are stored, but
+// the display path runs the values through Redact anyway (see Redacted).
+type Pending struct {
+	Generation   string                         `json:"generation"`
+	Changes      map[string]string              `json:"changes"`
+	Previous     map[string]store.PreviousValue `json:"previous"`
+	ConfirmUntil string                         `json:"confirm_until"`
+	CreatedAt    string                         `json:"created_at"`
+}
+
+// Redacted returns the pending object for display: every value passes
+// through Redact. The guarded keys carry no credentials today; the rule is
+// applied anyway so a future key cannot leak through a display path.
+func (p *Pending) Redacted() map[string]any {
+	if p == nil {
+		return nil
+	}
+	changes := make(map[string]string, len(p.Changes))
+	for k, v := range p.Changes {
+		changes[k] = Redact(k, v)
+	}
+	previous := make(map[string]store.PreviousValue, len(p.Previous))
+	for k, v := range p.Previous {
+		v.Value = Redact(k, v.Value)
+		previous[k] = v
+	}
+	return map[string]any{
+		"generation":    p.Generation,
+		"changes":       changes,
+		"previous":      previous,
+		"confirm_until": p.ConfirmUntil,
+		"created_at":    p.CreatedAt,
+	}
 }
 
 // dbRow is one applicable database row.
@@ -227,12 +305,15 @@ type dbRow struct {
 // does not validate, keys are dropped deterministically (from the end of
 // the registry order) and reported in the snapshot as ignored. An invalid
 // environment value fails like a config file value would (Load
-// semantics). New itself never writes.
+// semantics). New itself never writes. It NEVER adopts a pending guarded
+// switch: settings_pending is not read here, the in-memory switch state
+// starts empty and a leftover row is handled by DiscardPendingAtStart.
 func New(file config.File, st *store.Store, getenv func(string) string) (*Manager, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
 	m := &Manager{st: st, keys: map[string]config.SettingKey{}}
+	m.timerStart = defaultTimerStart
 	for _, sk := range config.SettingKeys() {
 		m.keys[sk.Key] = sk
 	}
@@ -603,4 +684,528 @@ func urlPassword(value string) (string, bool) {
 func hasPasswordPlaceholder(value string) bool {
 	pw, ok := urlPassword(value)
 	return ok && pw == redactionPlaceholder
+}
+
+// defaultTimerStart arms the revert timer with time.AfterFunc; the returned
+// function stops it.
+func defaultTimerStart(d time.Duration, fn func()) func() {
+	t := time.AfterFunc(d, fn)
+	return func() { t.Stop() }
+}
+
+// pendingCopyLocked returns the published pending state as a display
+// object (a copy: the state itself stays immutable). The caller holds the
+// switch mutex.
+func (m *Manager) pendingCopyLocked() *Pending {
+	if m.pending == nil {
+		return nil
+	}
+	p := m.pending
+	out := &Pending{
+		Generation:   p.gen,
+		Changes:      map[string]string{},
+		Previous:     map[string]store.PreviousValue{},
+		ConfirmUntil: p.confirmUntil.UTC().Format(time.RFC3339),
+		CreatedAt:    p.createdAt.UTC().Format(time.RFC3339),
+	}
+	for k, v := range p.changes {
+		out.Changes[k] = v
+	}
+	for k, v := range p.previous {
+		out.Previous[k] = v
+	}
+	return out
+}
+
+// Pending returns the pending guarded switch or nil. The values are shown
+// as they are stored; display paths run them through Redacted.
+func (m *Manager) Pending() *Pending {
+	m.switchMu.Lock()
+	defer m.switchMu.Unlock()
+	return m.pendingCopyLocked()
+}
+
+// overlayLocked applies the pending changes of the guarded keys to base
+// (the caller's copy is mutated). The overlay is a RENDER-ONLY overlay:
+// Get() keeps returning the confirmed configuration, so handlers and loops
+// act on the confirmed values until the confirmation. The values were
+// validated when the switch started; ApplySetting cannot fail here — a
+// failure is logged and the confirmed value stays.
+func (m *Manager) overlayLocked(base config.Config) (config.Config, string, bool) {
+	if m.pending == nil {
+		return base, "", false
+	}
+	cfg := base
+	for _, k := range sortedSettingKeys(m.pending.changes) {
+		if err := config.ApplySetting(&cfg, k, m.pending.changes[k]); err != nil {
+			// The overlay was validated at start; this can only happen when
+			// the binary changed the parser. Fail towards the confirmed
+			// value instead of rendering a broken configuration.
+			log.Printf("warn: settings: applying the pending overlay for %s failed: %v", k, err)
+		}
+	}
+	config.Normalize(&cfg)
+	return cfg, m.pending.gen, true
+}
+
+// proxySnapshotLocked returns the render snapshot: the confirmed
+// configuration plus the pending overlay, the generation to stamp (empty
+// without a pending switch) and whether a switch is pending. The caller
+// holds the switch mutex.
+func (m *Manager) proxySnapshotLocked() (config.Config, string, bool) {
+	return m.overlayLocked(m.snap.Load().Config())
+}
+
+// ProxySnapshot returns the configuration the proxy renders read: the
+// confirmed configuration plus the pending overlay when a guarded switch
+// is pending, the generation to stamp (empty without one) and whether a
+// switch is pending. It takes the switch mutex; a caller that already
+// holds it uses proxySnapshotLocked.
+func (m *Manager) ProxySnapshot() (config.Config, string, bool) {
+	m.switchMu.Lock()
+	defer m.switchMu.Unlock()
+	return m.proxySnapshotLocked()
+}
+
+// loadRenderedLocked renders cfg with the given generation marker and
+// loads it into Caddy. persist selects proxy.Reload (load + persist — the
+// confirmed and the reverted renders) over proxy.LoadOnly (the pending
+// render, never persisted). The caller holds the switch mutex, so render
+// and load cannot interleave with a concurrent switch, confirm, revert or
+// route refresh.
+func (m *Manager) loadRenderedLocked(cfg config.Config, generation string, persist bool) error {
+	routes, err := proxy.RoutesFromStore(cfg, m.st)
+	if err != nil {
+		return err
+	}
+	content := proxy.RenderGeneration(cfg, routes, generation)
+	if persist {
+		return proxy.Reload(cfg, content)
+	}
+	return proxy.LoadOnly(cfg, content)
+}
+
+// ReloadProxyFromStore is the loader path of deploy.Manager.ReloadProxy:
+// with a pending switch the render comes from ProxySnapshot and is loaded
+// WITHOUT persisting (a route refresh inside the window must not put the
+// switched configuration on disk); without one the confirmed configuration
+// is loaded and persisted as before. The whole operation runs under the
+// switch mutex.
+func (m *Manager) ReloadProxyFromStore(st *store.Store) error {
+	m.switchMu.Lock()
+	defer m.switchMu.Unlock()
+	cfg, generation, pending := m.proxySnapshotLocked()
+	routes, err := proxy.RoutesFromStore(cfg, st)
+	if err != nil {
+		return err
+	}
+	content := proxy.RenderGeneration(cfg, routes, generation)
+	if pending {
+		return proxy.LoadOnly(cfg, content)
+	}
+	return proxy.Reload(cfg, content)
+}
+
+// ReloadProxyCfgFromStore is the loader path of deploy.Manager
+// .ReloadProxyCfg (the blue-green switch): with a pending switch the
+// overlay wins over the caller's snapshot (the caller's snapshot was read
+// before the switch started — loading it would undo the switch); otherwise
+// the caller's snapshot is loaded and persisted as before.
+func (m *Manager) ReloadProxyCfgFromStore(cfg config.Config, st *store.Store) error {
+	m.switchMu.Lock()
+	defer m.switchMu.Unlock()
+	cfg, generation, pending := m.overlayLocked(cfg)
+	routes, err := proxy.RoutesFromStore(cfg, st)
+	if err != nil {
+		return err
+	}
+	content := proxy.RenderGeneration(cfg, routes, generation)
+	if pending {
+		return proxy.LoadOnly(cfg, content)
+	}
+	return proxy.Reload(cfg, content)
+}
+
+// sortedSettingKeys returns the keys in the stable registry order.
+func sortedSettingKeys(values map[string]string) []string {
+	keys := make([]string, 0, len(values))
+	for k := range values {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// randomGeneration returns the generation marker of a pending switch: 16
+// random bytes hex.
+func randomGeneration() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+// StartSwitch starts a guarded switch of the reachability settings (spec
+// 07 §4.1.2): validate the resulting combination, write the pending row,
+// render the pending configuration and load it into Caddy WITHOUT
+// persisting, publish the overlay and arm the revert timer. A rejected
+// load deletes the row again and answers 502 proxy_reload_failed — nothing
+// changed. The whole operation runs under the switch mutex.
+func (m *Manager) StartSwitch(changes map[string]string, confirmSeconds int, now time.Time) (*Pending, error) {
+	m.switchMu.Lock()
+	defer m.switchMu.Unlock()
+	cur := m.snap.Load()
+	if cur == nil {
+		return nil, &Error{Status: 500, Code: "internal", Message: "settings manager is not initialized"}
+	}
+	if m.pending != nil {
+		return nil, &Error{Status: 409, Code: "pending_settings",
+			Message: "a guarded switch is already pending (confirm or revert it first)",
+			Hint:    "GET /v1/settings/pending shows the pending switch"}
+	}
+	if confirmSeconds == 0 {
+		confirmSeconds = 180
+	}
+	if confirmSeconds < 30 || confirmSeconds > 600 {
+		return nil, &Error{Status: 400, Code: "invalid_request",
+			Message: fmt.Sprintf("confirm_seconds must be between 30 and 600, got %d", confirmSeconds)}
+	}
+	if len(changes) == 0 {
+		return nil, &Error{Status: 400, Code: "invalid_request",
+			Message: "no settings submitted", Hint: "the guarded switch changes tls_mode, exposure, acme_email, mtls_mode and mtls_enroll_cidrs"}
+	}
+
+	keys := sortedSettingKeys(changes)
+	next := cur.Config()
+	for _, key := range keys {
+		if !guardedKeys[key] {
+			return nil, &Error{Status: 403, Code: "setting_readonly",
+				Message: key + " is not a reachability setting and is read-only here",
+				Hint:    "the guarded switch changes only tls_mode, exposure, acme_email, mtls_mode and mtls_enroll_cidrs; runtime settings change over PUT /v1/settings"}
+		}
+		sk := m.keys[key]
+		if entry, _ := cur.Get(key); entry.Source == SourceEnvironment {
+			return nil, &Error{Status: 409, Code: "setting_overridden",
+				Message: key + " is overridden by the environment variable " + sk.Env,
+				Hint:    "remove the environment variable to make the setting changeable here"}
+		}
+		if err := config.ApplySetting(&next, key, changes[key]); err != nil {
+			return nil, &Error{Status: 400, Code: "invalid_setting",
+				Message: key + ": " + err.Error()}
+		}
+	}
+
+	// The whole resulting configuration must stay valid: the guarded
+	// combination rules (exposure public requires acme + required + CIDRs,
+	// acme requires an email) are checked here by config.Validate.
+	config.Normalize(&next)
+	if err := next.Validate(); err != nil {
+		return nil, &Error{Status: 400, Code: "invalid_setting",
+			Message: "the resulting configuration is invalid: " + err.Error()}
+	}
+
+	// Only the keys whose value really changes are part of the switch: a
+	// switch that changes nothing would still render and load a
+	// configuration and start a confirmation window for nothing.
+	values := map[string]string{}
+	for _, key := range keys {
+		oldValue, _ := config.ReadSetting(cur.Config(), key)
+		newValue, _ := config.ReadSetting(next, key)
+		if newValue != oldValue {
+			values[key] = newValue
+		}
+	}
+	if len(values) == 0 {
+		return nil, &Error{Status: 400, Code: "invalid_request",
+			Message: "the submitted values change nothing"}
+	}
+
+	// The browser must be able to confirm the switch: an active client
+	// certificate is required whenever the result enforces mTLS (mtls_mode
+	// required) or goes public — otherwise the operator locks themselves
+	// out and the switch can only be saved by the revert timer.
+	if next.MTLSMode == config.MTLSRequired || next.Exposure == "public" {
+		n, err := m.st.CountActiveClientCertificates(now.UTC().Format(time.RFC3339))
+		if err != nil {
+			return nil, &Error{Status: 500, Code: "internal",
+				Message: "counting the active client certificates failed: " + err.Error()}
+		}
+		if n == 0 {
+			return nil, &Error{Status: 409, Code: "client_certificate_missing",
+				Message: "the resulting configuration requires a client certificate, but no active one is enrolled",
+				Hint:    "enroll a client certificate and install it in the browser first (aiploy mtls enroll-token, aiploy mtls enroll)"}
+		}
+	}
+
+	rows, err := m.st.SettingsAll()
+	if err != nil {
+		return nil, &Error{Status: 500, Code: "internal",
+			Message: "reading the stored settings failed: " + err.Error()}
+	}
+	previous := map[string]store.PreviousValue{}
+	for key := range values {
+		old, ok := rows[key]
+		previous[key] = store.PreviousValue{Value: old, HadRow: ok}
+	}
+	gen, err := randomGeneration()
+	if err != nil {
+		return nil, &Error{Status: 500, Code: "internal",
+			Message: "generating the generation marker failed: " + err.Error()}
+	}
+	row := store.PendingSwitch{
+		Generation:   gen,
+		Changes:      values,
+		Previous:     previous,
+		ConfirmUntil: now.Add(time.Duration(confirmSeconds) * time.Second).UTC().Format(time.RFC3339),
+		CreatedAt:    now.UTC().Format(time.RFC3339),
+	}
+	confirmUntil, perr := time.Parse(time.RFC3339, row.ConfirmUntil)
+	if perr != nil {
+		// Unreachable: StartSwitch formats the deadline itself with RFC3339.
+		return nil, &Error{Status: 500, Code: "internal", Message: "formatting the deadline failed"}
+	}
+	if err := m.st.PutPendingSettings(row); err != nil {
+		return nil, &Error{Status: 500, Code: "internal",
+			Message: "writing the pending switch failed: " + err.Error()}
+	}
+
+	// The pending render: confirmed configuration + overlay + generation,
+	// loaded WITHOUT persisting. On a load error the row is deleted again —
+	// nothing changed (Caddy keeps running the previous configuration; and
+	// because the file was never touched, a Caddy restart also runs the
+	// previous configuration).
+	if err := m.loadRenderedLocked(next, gen, false); err != nil {
+		_ = m.st.DeletePendingSettings()
+		return nil, &Error{Status: 502, Code: "proxy_reload_failed",
+			Message: "Caddy rejected the switched configuration: " + err.Error(),
+			Hint:    "nothing was changed; the previous configuration stays active"}
+	}
+
+	m.pending = &pendingState{
+		gen:          gen,
+		changes:      values,
+		previous:     previous,
+		confirmUntil: confirmUntil,
+		createdAt:    now.UTC(),
+	}
+	// The audit carries the key names only (the values are in the pending
+	// object, shown by GET /v1/settings/pending).
+	m.st.Audit("", "settings.proxy_pending", strings.Join(sortedSettingKeys(values), ","), 202, "daemon")
+	log.Printf("settings: guarded switch pending (%s), confirm until %s, generation %s",
+		strings.Join(sortedSettingKeys(values), ","), row.ConfirmUntil, gen)
+	m.armTimerLocked()
+	return m.pendingCopyLocked(), nil
+}
+
+// armTimerLocked (re-)arms the revert timer for the pending switch. The
+// timer compares the generation inside the switch mutex: a confirm, a new
+// switch or a revert stopped the timer before it can act.
+func (m *Manager) armTimerLocked() {
+	m.stopTimerLocked()
+	if m.pending == nil {
+		return
+	}
+	gen := m.pending.gen
+	delay := time.Until(m.pending.confirmUntil)
+	if delay < 0 {
+		// A deadline in the past (a switch started while the clock jumped):
+		// the timer fires on the next tick of the runtime.
+		delay = 0
+	}
+	m.timerStop = m.timerStart(delay, func() { m.timerFired(gen) })
+}
+
+// stopTimerLocked stops the active revert timer.
+func (m *Manager) stopTimerLocked() {
+	if m.timerStop != nil {
+		m.timerStop()
+		m.timerStop = nil
+	}
+}
+
+// timerFired runs when the confirmation window ends without a
+// confirmation: the deadline and the generation are compared inside the
+// switch mutex, so only the switch that armed this timer is reverted.
+func (m *Manager) timerFired(gen string) {
+	m.switchMu.Lock()
+	defer m.switchMu.Unlock()
+	if m.pending == nil || m.pending.gen != gen {
+		return
+	}
+	if err := m.revertLocked("timeout", time.Now()); err != nil {
+		log.Printf("warn: settings: the timed revert of the guarded switch failed: %v", err)
+	}
+}
+
+// Confirm keeps the switched configuration (spec 07 §4.1.2): the proof is
+// the generation header the switched configuration stamped — a request
+// that carries it reached the daemon through the switched configuration.
+// The confirm loads and persists the Caddyfile WITHOUT a generation marker
+// and moves the changed rows into the settings table in one transaction
+// with the delete of the pending row. The caller holds no locks; the
+// operation runs under the switch mutex.
+func (m *Manager) Confirm(generation string, now time.Time) (*Snapshot, error) {
+	m.switchMu.Lock()
+	defer m.switchMu.Unlock()
+	p := m.pending
+	if p == nil {
+		return nil, &Error{Status: 409, Code: "pending_settings",
+			Message: "no guarded switch is pending"}
+	}
+	if !now.Before(p.confirmUntil) {
+		// The timer wins (it may not have fired yet): the switch is (about
+		// to be) reverted, the confirmation is refused.
+		return nil, &Error{Status: 409, Code: "pending_settings",
+			Message: "the confirmation window has expired; the switch is reverted",
+			Hint:    "GET /v1/settings/pending shows the state"}
+	}
+	if generation != p.gen {
+		// Caddy runs another configuration — a restart in between lost the
+		// in-memory configuration (it starts from the file, which never
+		// carries the pending render). Load the pending render again so the
+		// operator can confirm through the switched configuration.
+		cfg, gen, _ := m.proxySnapshotLocked()
+		if err := m.loadRenderedLocked(cfg, gen, false); err != nil {
+			return nil, &Error{Status: 502, Code: "proxy_reload_failed",
+				Message: "loading the pending configuration again failed: " + err.Error()}
+		}
+		m.st.Audit("", "settings.pending_reloaded", "", 409, "daemon")
+		log.Printf("settings: confirm with a stale generation (Caddy was restarted in between); the pending configuration was loaded again")
+		return nil, &Error{Status: 409, Code: "pending_settings",
+			Message: "the generation does not match the pending switch (Caddy was restarted in between)",
+			Hint:    "the pending configuration was loaded again; confirm again"}
+	}
+
+	// Confirmed: render fresh from the store with the overlay and load +
+	// persist the Caddyfile WITHOUT a generation marker — the persisted
+	// file never contains a pending marker.
+	cfg, _, _ := m.proxySnapshotLocked()
+	if err := m.loadRenderedLocked(cfg, "", true); err != nil {
+		// The pending row stays; the timer reverts if the operator does not
+		// retry. The error is surfaced so the operator knows Caddy/file are
+		// in an unexpected state.
+		return nil, &Error{Status: 500, Code: "proxy_reload_failed",
+			Message: "loading or persisting the confirmed configuration failed: " + err.Error(),
+			Hint:    "the pending switch stays; the revert timer restores the previous configuration at the deadline"}
+	}
+
+	cur := m.snap.Load()
+	rows := map[string]string{}
+	for key := range p.changes {
+		value, _ := config.ReadSetting(cfg, key)
+		rows[key] = value
+	}
+	n, err := m.st.ConfirmPendingSettings(rows, p.gen)
+	if err != nil {
+		// The Caddyfile is persisted but the rows did not move: the timer
+		// will revert the values and rewrite the file.
+		return nil, &Error{Status: 500, Code: "internal",
+			Message: "moving the confirmed settings into the database failed: " + err.Error()}
+	}
+	if n == 0 {
+		// The pending row is gone although the generation matched: the
+		// timer won (a caller that does not hold the switch mutex raced
+		// with it). The daemon reloads the confirmed render.
+		m.pending = nil
+		m.stopTimerLocked()
+		if lerr := m.loadRenderedLocked(cur.Config(), "", false); lerr != nil {
+			log.Printf("warn: settings: reloading the confirmed render after the lost race failed: %v", lerr)
+		}
+		return nil, &Error{Status: 409, Code: "pending_settings",
+			Message: "the switch was reverted by the timer"}
+	}
+
+	m.pending = nil
+	m.stopTimerLocked()
+	m.st.Audit("", "settings.confirmed", strings.Join(sortedSettingKeys(p.changes), ","), 200, "daemon")
+	// The changed keys come from the database from now on.
+	sources := map[string]Source{}
+	ignored := map[string]bool{}
+	for _, entry := range cur.List() {
+		sources[entry.Key] = entry.Source
+	}
+	for key := range cur.ignored {
+		ignored[key] = true
+	}
+	for key := range p.changes {
+		sources[key] = SourceDatabase
+		delete(ignored, key)
+	}
+	snap := newSnapshot(cfg, sources, ignored)
+	m.snap.Store(snap)
+	log.Printf("settings: guarded switch confirmed (%s), generation %s",
+		strings.Join(sortedSettingKeys(p.changes), ","), p.gen)
+	return snap, nil
+}
+
+// Revert restores the previous configuration immediately (spec 07
+// §4.1.2): the previous SOURCE is restored (rows the switch created are
+// deleted, old row values restored), the pending row is deleted, the
+// confirmed render is loaded and persisted (idempotent), and the revert is
+// audited with the reason (operator, timeout, daemon_restart).
+func (m *Manager) Revert(reason string, now time.Time) error {
+	m.switchMu.Lock()
+	defer m.switchMu.Unlock()
+	return m.revertLocked(reason, now)
+}
+
+// revertLocked is Revert for callers that hold the switch mutex (the
+// revert timer).
+func (m *Manager) revertLocked(reason string, now time.Time) error {
+	p := m.pending
+	if p == nil {
+		return &Error{Status: 409, Code: "pending_settings",
+			Message: "no guarded switch is pending"}
+	}
+	_ = now
+	cur := m.snap.Load()
+	if err := m.st.RevertPendingSettings(p.previous, p.gen); err != nil {
+		return &Error{Status: 500, Code: "internal",
+			Message: "restoring the previous settings failed: " + err.Error()}
+	}
+	m.pending = nil
+	m.stopTimerLocked()
+	// The confirmed render: load + persist, idempotent (a route refresh
+	// would render the same configuration).
+	if err := m.loadRenderedLocked(cur.Config(), "", true); err != nil {
+		return &Error{Status: 500, Code: "proxy_reload_failed",
+			Message: "loading the previous configuration failed: " + err.Error(),
+			Hint:    "the database and the pending row are restored; the next route refresh repairs the file"}
+	}
+	m.st.Audit("", "settings.reverted", reason, 200, "daemon")
+	log.Printf("settings: guarded switch reverted (%s)", reason)
+	return nil
+}
+
+// DiscardPendingAtStart handles a leftover pending switch at daemon start
+// (spec 07 §4.1.2): settings.New never adopts a pending row, so the
+// in-memory state is empty — the row on disk is audited as a revert with
+// the reason daemon_restart and deleted ONLY when the first reload
+// succeeded (the first reload loaded the confirmed configuration into the
+// running Caddy and persisted it). With a failed first reload the row is
+// KEPT: a later start retries the revert, and a Caddy that still runs the
+// switched configuration is repaired by the successful first reload then.
+// It takes the switch mutex, so it cannot run while a switch starts.
+func (m *Manager) DiscardPendingAtStart(now time.Time, firstReloadErr error) error {
+	m.switchMu.Lock()
+	defer m.switchMu.Unlock()
+	row, err := m.st.PendingSettings()
+	if err != nil {
+		return err
+	}
+	if row == nil {
+		return nil
+	}
+	m.st.Audit("", "settings.reverted", "daemon_restart", 200, "daemon")
+	if firstReloadErr == nil {
+		if err := m.st.DeletePendingSettings(); err != nil {
+			return err
+		}
+		log.Printf("settings: leftover pending guarded switch discarded at daemon start (generation %s, changes %s)",
+			row.Generation, strings.Join(sortedSettingKeys(row.Changes), ","))
+	} else {
+		log.Printf("settings: leftover pending guarded switch kept (the first reload failed: %v) — the next daemon start retries the revert", firstReloadErr)
+	}
+	return nil
 }

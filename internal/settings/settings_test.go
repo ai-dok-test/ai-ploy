@@ -1,11 +1,18 @@
 package settings
 
 import (
+	"errors"
+	"io"
 	"log"
+	"net"
+	"net/http"
+	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"aiploy/internal/config"
 	"aiploy/internal/store"
@@ -691,4 +698,802 @@ func TestRedactRoundTripEncodedPassword(t *testing.T) {
 	if strings.Contains(Redact("github_api_url", got), "ss%3A") || strings.Contains(Redact("github_api_url", got), "p@ss") {
 		t.Fatal("Redact of the spliced value leaks the password")
 	}
+}
+
+// --- The guarded switch (phase D Pass 3, spec 07 §4.1.2) ---
+
+// switchFixture builds a settings manager whose proxy loads go to a fake
+// Caddy admin API on a Unix socket. The fake records every load (the body
+// and begin/end events, so interleaving is visible) and answers with the
+// given status. The revert timer is manual: the test fires it.
+type switchFixture struct {
+	t         *testing.T
+	m         *Manager
+	st        *store.Store
+	cfg       config.Config
+	admin     *fakeAdminAPI
+	stopAdmin func() // closes the fake admin API (Caddy down)
+	fireNow   func() // fires the armed revert timer (fake clock)
+}
+
+type fakeAdminAPI struct {
+	mu     sync.Mutex
+	bodies []string
+	events []string // "begin" and "end" alternate for a serialized loader
+	status int
+}
+
+func (a *fakeAdminAPI) record(ev string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.events = append(a.events, ev)
+}
+
+func (a *fakeAdminAPI) load(body []byte, status int) {
+	a.record("begin")
+	time.Sleep(5 * time.Millisecond) // an overlap would show in the events
+	a.mu.Lock()
+	a.bodies = append(a.bodies, string(body))
+	a.status = status
+	a.mu.Unlock()
+	a.record("end")
+}
+
+func (a *fakeAdminAPI) loadCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.bodies)
+}
+
+func (a *fakeAdminAPI) lastBody() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.bodies) == 0 {
+		return ""
+	}
+	return a.bodies[len(a.bodies)-1]
+}
+
+// newSwitchFixture builds the fixture over a fresh store. seed holds the
+// settings rows the store starts with (the confirmed database layer).
+func newSwitchFixture(t *testing.T, seed map[string]string, getenv func(string) string) *switchFixture {
+	t.Helper()
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "caddy.sock")
+	cfg := config.Defaults()
+	cfg.Domain = "switch.example.com"
+	cfg.CaddyAdminSock = sock
+	cfg.CaddyConfigPath = filepath.Join(dir, "caddy", "Caddyfile")
+	cfg.PKIDir = "/var/lib/aiploy/pki"
+
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen on the fake admin socket: %v", err)
+	}
+	admin := &fakeAdminAPI{status: http.StatusOK}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/load" {
+			http.NotFound(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		status := adminStatus(admin)
+		admin.load(body, status)
+		w.WriteHeader(status)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	st := openStore(t)
+	if len(seed) > 0 {
+		if err := st.SetSettings(seed); err != nil {
+			t.Fatalf("seed rows: %v", err)
+		}
+	}
+	m, err := New(config.File{Config: cfg, Present: map[string]bool{}}, st, getenv)
+	if err != nil {
+		t.Fatalf("settings.New: %v", err)
+	}
+	f := &switchFixture{t: t, m: m, st: st, cfg: cfg, admin: admin}
+	f.stopAdmin = func() {
+		_ = srv.Close()
+		_ = ln.Close()
+		_ = os.Remove(sock)
+	}
+	// The manual revert timer: the test fires the deadline itself.
+	fired := func() {}
+	f.fireNow = func() { fired() }
+	m.timerStart = func(d time.Duration, fn func()) func() {
+		fired = fn
+		return func() {}
+	}
+	t.Cleanup(func() { _ = m.Revert("timeout", time.Now()) })
+	return f
+}
+
+// adminStatus reads the current status of the fake (the handler needs it
+// without a lock of its own).
+func adminStatus(a *fakeAdminAPI) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.status
+}
+
+// setStatus switches the answer of the fake admin API.
+func (f *switchFixture) setStatus(status int) {
+	f.admin.mu.Lock()
+	f.admin.status = status
+	f.admin.mu.Unlock()
+}
+
+// start starts a switch and fails the test on an error.
+func (f *switchFixture) start(changes map[string]string, confirmSeconds int, now time.Time) *Pending {
+	f.t.Helper()
+	p, err := f.m.StartSwitch(changes, confirmSeconds, now)
+	if err != nil {
+		f.t.Fatalf("StartSwitch(%v): %v", changes, err)
+	}
+	return p
+}
+
+func (f *switchFixture) caddyfile() string {
+	f.t.Helper()
+	data, err := os.ReadFile(f.cfg.CaddyConfigPath)
+	if err != nil {
+		f.t.Fatalf("reading the Caddyfile: %v", err)
+	}
+	return string(data)
+}
+
+func (f *switchFixture) row() *store.PendingSwitch {
+	f.t.Helper()
+	p, err := f.st.PendingSettings()
+	if err != nil {
+		f.t.Fatalf("PendingSettings: %v", err)
+	}
+	return p
+}
+
+func (f *switchFixture) auditActions() []string {
+	f.t.Helper()
+	entries, err := f.st.ListAudit(100)
+	if err != nil {
+		f.t.Fatalf("ListAudit: %v", err)
+	}
+	out := []string{}
+	for _, row := range entries {
+		if a, _ := row["action"].(string); strings.HasPrefix(a, "settings.") {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// seedClientCert inserts an active client certificate (the precondition of
+// a switch to required/public).
+func seedClientCert(t *testing.T, st *store.Store) {
+	t.Helper()
+	if _, err := st.EnrollClientCert(store.ClientCert{
+		Serial: "1a2b3c", TokenID: "tok_operator", Label: "browser",
+		Fingerprint: "aa:bb", IssuedAt: time.Now().UTC().Format(time.RFC3339),
+		NotAfter: time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatalf("EnrollClientCert: %v", err)
+	}
+}
+
+// TestSwitchConfirmFlow: the pending render is loaded but NOT persisted;
+// the confirm loads and persists the file without a generation marker and
+// moves the rows into the settings table (source database afterwards).
+func TestSwitchConfirmFlow(t *testing.T) {
+	f := newSwitchFixture(t, nil, func(string) string { return "" })
+	now := time.Now().UTC()
+
+	p := f.start(map[string]string{"mtls_mode": "optional"}, 60, now)
+	if p.Generation == "" || len(p.Generation) != 32 {
+		t.Fatalf("generation = %q, want 32 hex characters", p.Generation)
+	}
+	if p.ConfirmUntil == "" || p.CreatedAt == "" || p.Changes["mtls_mode"] != "optional" {
+		t.Fatalf("pending object = %+v", p)
+	}
+	if p.Previous["mtls_mode"].HadRow {
+		t.Fatalf("previous[mtls_mode] claims a row that was never stored: %+v", p.Previous)
+	}
+	// The file is written only on confirm: nothing on disk yet.
+	if _, err := os.Stat(f.cfg.CaddyConfigPath); !os.IsNotExist(err) {
+		t.Fatalf("the pending render was persisted: %v", err)
+	}
+	// The load carries the generation marker on both operator sites.
+	body := f.admin.lastBody()
+	for _, host := range []string{"api.switch.example.com", "ai-ploy.switch.example.com"} {
+		if !strings.Contains(body, "header_up X-Aiploy-Proxy-Generation \""+p.Generation+"\"") {
+			t.Fatalf("the pending render does not stamp the generation on %s\n%s", host, body)
+		}
+	}
+	// The overlay is render-only: Get() keeps the confirmed value.
+	if got := f.m.Get().Config().MTLSMode; got != config.MTLSOff {
+		t.Fatalf("Get().MTLSMode = %q, want the confirmed %q", got, config.MTLSOff)
+	}
+	cfgRender, generation, pending := f.m.ProxySnapshot()
+	if !pending || generation != p.Generation || cfgRender.MTLSMode != config.MTLSOptional {
+		t.Fatalf("ProxySnapshot = mtls %q generation %q pending %v", cfgRender.MTLSMode, generation, pending)
+	}
+	if got := f.m.Pending(); got == nil || got.Generation != p.Generation {
+		t.Fatalf("Pending() = %+v", got)
+	}
+
+	// Confirm through the switched configuration (the generation header).
+	snap, err := f.m.Confirm(p.Generation, now.Add(10*time.Second))
+	if err != nil {
+		t.Fatalf("Confirm: %v", err)
+	}
+	if v, src := sourceOf(t, snap, "mtls_mode"); v != "optional" || src != SourceDatabase {
+		t.Fatalf("mtls_mode after the confirm = %q/%v, want optional/database", v, src)
+	}
+	if f.m.Get().Config().MTLSMode != config.MTLSOptional {
+		t.Fatalf("the confirmed value did not reach the snapshot")
+	}
+	if f.m.Pending() != nil {
+		t.Fatal("the pending state survived the confirm")
+	}
+	if p := f.row(); p != nil {
+		t.Fatalf("the pending row survived the confirm: %v", p)
+	}
+	// The file is persisted now, without a generation marker.
+	file := f.caddyfile()
+	if strings.Contains(file, "header_up X-Aiploy-Proxy-Generation \"") {
+		t.Fatalf("the persisted Caddyfile carries a generation marker\n%s", file)
+	}
+	if !strings.Contains(file, "header_up -X-Aiploy-Proxy-Generation") {
+		t.Fatalf("the persisted Caddyfile misses the deletion rule\n%s", file)
+	}
+	// The values are in the settings table.
+	rows, _ := f.st.SettingsAll()
+	if rows["mtls_mode"] != "optional" {
+		t.Fatalf("rows after the confirm = %v", rows)
+	}
+	actions := f.auditActions()
+	if !contains(actions, "settings.proxy_pending") || !contains(actions, "settings.confirmed") {
+		t.Fatalf("audit actions = %v, want proxy_pending and confirmed", actions)
+	}
+	if f.admin.loadCount() != 2 {
+		t.Fatalf("loads = %d, want 2 (pending + confirm)", f.admin.loadCount())
+	}
+}
+
+// TestSwitchRevertByOperator: the revert restores the previous source
+// (created rows deleted, old values restored), loads and persists the
+// confirmed render and audits settings.reverted with the reason.
+func TestSwitchRevertByOperator(t *testing.T) {
+	f := newSwitchFixture(t, map[string]string{"mtls_mode": "optional", "tls_mode": "internal"}, func(string) string { return "" })
+	now := time.Now().UTC()
+
+	p := f.start(map[string]string{"mtls_mode": "off", "acme_email": "ops@example.com"}, 60, now)
+	if pv := p.Previous["acme_email"]; pv.HadRow {
+		t.Fatalf("previous[acme_email] claims a row: %+v", pv)
+	}
+	if pv := p.Previous["mtls_mode"]; !pv.HadRow || pv.Value != "optional" {
+		t.Fatalf("previous[mtls_mode] = %+v, want {optional, true}", pv)
+	}
+	if err := f.m.Revert("operator", now.Add(5*time.Second)); err != nil {
+		t.Fatalf("Revert: %v", err)
+	}
+	rows, _ := f.st.SettingsAll()
+	if rows["mtls_mode"] != "optional" {
+		t.Fatalf("rows after the revert = %v, want mtls_mode optional restored", rows)
+	}
+	if _, has := rows["acme_email"]; has {
+		t.Fatalf("the row the switch created survived the revert: %v", rows)
+	}
+	// tls_mode keeps its seeded value: the revert touches the changed keys only.
+	if f.m.Pending() != nil || f.row() != nil {
+		t.Fatal("the pending state/row survived the revert")
+	}
+	// The confirmed render was loaded and persisted (no marker).
+	file := f.caddyfile()
+	if strings.Contains(file, "header_up X-Aiploy-Proxy-Generation \"") {
+		t.Fatalf("the persisted Caddyfile carries a generation marker\n%s", file)
+	}
+	if !contains(f.auditActions(), "settings.reverted") {
+		t.Fatalf("audit actions = %v, want settings.reverted", f.auditActions())
+	}
+	// A Get() never saw the pending values (overlay only): the confirmed
+	// values are unchanged from the start.
+	if got := f.m.Get().Config().MTLSMode; got != config.MTLSOptional {
+		t.Fatalf("Get().MTLSMode = %q, want the confirmed optional", got)
+	}
+}
+
+// TestSwitchRevertByTimer: the revert timer fires at the deadline (fake
+// clock), reverts and rewrites the file; a confirm after the timer is 409.
+func TestSwitchRevertByTimer(t *testing.T) {
+	f := newSwitchFixture(t, map[string]string{"mtls_mode": "optional"}, func(string) string { return "" })
+	now := time.Now().UTC()
+
+	f.start(map[string]string{"mtls_mode": "off"}, 30, now)
+	f.fireNow() // the deadline is reached
+	if f.m.Pending() != nil || f.row() != nil {
+		t.Fatal("the timer did not revert the switch")
+	}
+	rows, _ := f.st.SettingsAll()
+	if rows["mtls_mode"] != "optional" {
+		t.Fatalf("rows after the timed revert = %v", rows)
+	}
+	if !strings.Contains(f.caddyfile(), "header_up -X-Aiploy-Proxy-Generation") {
+		t.Fatal("the timed revert did not persist the confirmed render")
+	}
+	if !contains(f.auditActions(), "settings.reverted") {
+		t.Fatalf("audit actions = %v, want settings.reverted", f.auditActions())
+	}
+	// A confirm after the timer won is 409.
+	if _, err := f.m.Confirm("whatever", now.Add(time.Minute)); err == nil {
+		t.Fatal("a confirm after the timer was accepted")
+	} else if se := err.(*Error); se.Status != 409 || se.Code != "pending_settings" {
+		t.Fatalf("confirm after the timer: %v", err)
+	}
+}
+
+// TestSwitchSecondPendingRejected: only one switch can be pending.
+func TestSwitchSecondPendingRejected(t *testing.T) {
+	f := newSwitchFixture(t, nil, func(string) string { return "" })
+	now := time.Now().UTC()
+	f.start(map[string]string{"mtls_mode": "optional"}, 60, now)
+	_, err := f.m.StartSwitch(map[string]string{"tls_mode": "internal"}, 60, now.Add(time.Second))
+	if se, ok := err.(*Error); !ok || se.Status != 409 || se.Code != "pending_settings" {
+		t.Fatalf("second switch: %v, want 409 pending_settings", err)
+	}
+	// The pending state of the first switch is untouched.
+	if got := f.m.Pending(); got == nil || got.Changes["mtls_mode"] != "optional" {
+		t.Fatalf("the first switch was disturbed: %+v", got)
+	}
+}
+
+// TestConfirmAfterDeadline: a confirm at or after the deadline is 409; the
+// timer still reverts afterwards.
+func TestConfirmAfterDeadline(t *testing.T) {
+	f := newSwitchFixture(t, nil, func(string) string { return "" })
+	now := time.Now().UTC()
+	p := f.start(map[string]string{"mtls_mode": "optional"}, 30, now)
+	if _, err := f.m.Confirm(p.Generation, now.Add(30*time.Second)); err == nil {
+		t.Fatal("a confirm at the deadline was accepted")
+	} else if se := err.(*Error); se.Status != 409 || se.Code != "pending_settings" {
+		t.Fatalf("confirm at the deadline: %v", err)
+	}
+	// The switch is still pending; the timer reverts it.
+	if f.m.Pending() == nil {
+		t.Fatal("the switch vanished before the timer ran")
+	}
+	f.fireNow()
+	if f.m.Pending() != nil {
+		t.Fatal("the timer did not revert after the refused confirm")
+	}
+}
+
+// TestConfirmWrongGenerationReloads: a confirm with a wrong or missing
+// generation (Caddy was restarted in between) is 409, loads the pending
+// render again and audits settings.pending_reloaded; the switch stays
+// pending and a correct confirm succeeds afterwards.
+func TestConfirmWrongGenerationReloads(t *testing.T) {
+	f := newSwitchFixture(t, nil, func(string) string { return "" })
+	now := time.Now().UTC()
+	p := f.start(map[string]string{"mtls_mode": "optional"}, 120, now)
+	loads := f.admin.loadCount()
+
+	for _, gen := range []string{"", "deadbeef"} {
+		if _, err := f.m.Confirm(gen, now.Add(time.Second)); err == nil {
+			t.Fatalf("confirm with generation %q was accepted", gen)
+		} else if se := err.(*Error); se.Status != 409 || se.Code != "pending_settings" {
+			t.Fatalf("confirm with generation %q: %v", gen, err)
+		}
+	}
+	if f.admin.loadCount() != loads+2 {
+		t.Fatalf("loads = %d, want %d (the pending render was loaded again per refused confirm)", f.admin.loadCount(), loads+2)
+	}
+	if !contains(f.auditActions(), "settings.pending_reloaded") {
+		t.Fatalf("audit actions = %v, want settings.pending_reloaded", f.auditActions())
+	}
+	if f.m.Pending() == nil {
+		t.Fatal("the switch did not stay pending")
+	}
+	// A correct confirm still works.
+	if _, err := f.m.Confirm(p.Generation, now.Add(2*time.Second)); err != nil {
+		t.Fatalf("Confirm after the reload: %v", err)
+	}
+}
+
+// TestSwitchRejectedLoad: a rejected load deletes the row and answers 502
+// proxy_reload_failed — nothing changed (no row, no pending state, no
+// file).
+func TestSwitchRejectedLoad(t *testing.T) {
+	f := newSwitchFixture(t, nil, func(string) string { return "" })
+	f.setStatus(http.StatusBadRequest)
+	_, err := f.m.StartSwitch(map[string]string{"mtls_mode": "optional"}, 60, time.Now().UTC())
+	if se, ok := err.(*Error); !ok || se.Status != 502 || se.Code != "proxy_reload_failed" {
+		t.Fatalf("StartSwitch with a rejected load: %v, want 502 proxy_reload_failed", err)
+	}
+	if f.row() != nil || f.m.Pending() != nil {
+		t.Fatal("a rejected load left a row or a pending state behind")
+	}
+	if _, serr := os.Stat(f.cfg.CaddyConfigPath); !os.IsNotExist(serr) {
+		t.Fatalf("a rejected load wrote the Caddyfile: %v", serr)
+	}
+	// Caddy down is a load error as well (LoadOnly never persists).
+	f2 := newSwitchFixture(t, nil, func(string) string { return "" })
+	f2.stopAdmin()
+	_, err = f2.m.StartSwitch(map[string]string{"mtls_mode": "optional"}, 60, time.Now().UTC())
+	if se, ok := err.(*Error); !ok || se.Status != 502 {
+		t.Fatalf("StartSwitch with Caddy down: %v, want 502 proxy_reload_failed", err)
+	}
+	if f2.row() != nil {
+		t.Fatal("a load error with Caddy down left a row behind")
+	}
+	if _, serr := os.Stat(f2.cfg.CaddyConfigPath); !os.IsNotExist(serr) {
+		t.Fatalf("a load error with Caddy down persisted the Caddyfile: %v", serr)
+	}
+}
+
+// TestConfirmWhenTimerWon: the pending row is gone when the confirm
+// arrives (the timer already deleted it) — the confirm answers 409, clears
+// the state and loads the confirmed render.
+func TestConfirmWhenTimerWon(t *testing.T) {
+	f := newSwitchFixture(t, map[string]string{"mtls_mode": "optional"}, func(string) string { return "" })
+	now := time.Now().UTC()
+	p := f.start(map[string]string{"mtls_mode": "off"}, 120, now)
+	// The timer won between the deadline check and the transaction
+	// (simulated: the row is deleted behind the manager's back).
+	if err := f.st.DeletePendingSettings(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.Confirm(p.Generation, now.Add(time.Second)); err == nil {
+		t.Fatal("a confirm against a lost pending row was accepted")
+	} else if se := err.(*Error); se.Status != 409 || se.Code != "pending_settings" {
+		t.Fatalf("confirm against a lost row: %v", err)
+	}
+	if f.m.Pending() != nil {
+		t.Fatal("the pending state survived the lost race")
+	}
+	// The last load is the confirmed render (no marker).
+	if strings.Contains(f.admin.lastBody(), "header_up X-Aiploy-Proxy-Generation \"") {
+		t.Fatalf("the confirmed render carries a marker\n%s", f.admin.lastBody())
+	}
+	rows, _ := f.st.SettingsAll()
+	if rows["mtls_mode"] != "optional" {
+		t.Fatalf("rows after the lost race = %v, want the previous value", rows)
+	}
+}
+
+// TestDiscardPendingAtStart: a leftover row is audited as
+// settings.reverted (daemon_restart); it is deleted when the first reload
+// succeeded and kept when it failed (a later start retries).
+func TestDiscardPendingAtStart(t *testing.T) {
+	f := newSwitchFixture(t, nil, func(string) string { return "" })
+	now := time.Now().UTC()
+
+	// No row: nothing happens.
+	if err := f.m.DiscardPendingAtStart(now, nil); err != nil {
+		t.Fatalf("DiscardPendingAtStart without a row: %v", err)
+	}
+	if got := f.auditActions(); contains(got, "settings.reverted") {
+		t.Fatalf("a revert was audited without a row: %v", got)
+	}
+
+	// A row exists, the first reload succeeded: audited and deleted.
+	if err := f.st.PutPendingSettings(store.PendingSwitch{
+		Generation: "abcdef01", Changes: map[string]string{"mtls_mode": "optional"},
+		Previous:     map[string]store.PreviousValue{"mtls_mode": {Value: "", HadRow: false}},
+		ConfirmUntil: now.Add(time.Minute).Format(time.RFC3339), CreatedAt: now.Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.DiscardPendingAtStart(now, nil); err != nil {
+		t.Fatalf("DiscardPendingAtStart: %v", err)
+	}
+	if f.row() != nil {
+		t.Fatal("the row survived a successful first reload")
+	}
+	if !contains(f.auditActions(), "settings.reverted") {
+		t.Fatalf("audit actions = %v, want settings.reverted", f.auditActions())
+	}
+	if f.m.Pending() != nil {
+		t.Fatal("DiscardPendingAtStart published a pending state")
+	}
+
+	// A row exists, the first reload failed: audited and KEPT (the next
+	// start retries).
+	if err := f.st.PutPendingSettings(store.PendingSwitch{
+		Generation: "abcdef02", Changes: map[string]string{"mtls_mode": "optional"},
+		Previous:     map[string]store.PreviousValue{},
+		ConfirmUntil: now.Add(time.Minute).Format(time.RFC3339), CreatedAt: now.Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.DiscardPendingAtStart(now, errors.New("caddy admin: dial failed")); err != nil {
+		t.Fatalf("DiscardPendingAtStart with a reload error: %v", err)
+	}
+	if f.row() == nil {
+		t.Fatal("the row was deleted although the first reload failed")
+	}
+}
+
+// TestSwitchPreconditions: every rule of spec 07 §4.1.2 with its code.
+func TestSwitchPreconditions(t *testing.T) {
+	getenv := func(string) string { return "" }
+	newF := func() *switchFixture { return newSwitchFixture(t, nil, getenv) }
+	now := time.Now().UTC()
+
+	// A key that is not guarded is read-only here.
+	f := newF()
+	if _, err := f.m.StartSwitch(map[string]string{"monitor_interval_sec": "45"}, 0, now); err == nil {
+		t.Fatal("a runtime key was accepted")
+	} else if se := err.(*Error); se.Status != 403 || se.Code != "setting_readonly" {
+		t.Fatalf("runtime key: %v", err)
+	}
+	// An unknown key is read-only here as well.
+	if _, err := f.m.StartSwitch(map[string]string{"no_such_key": "x"}, 0, now); err == nil {
+		t.Fatal("an unknown key was accepted")
+	} else if se := err.(*Error); se.Status != 403 || se.Code != "setting_readonly" {
+		t.Fatalf("unknown key: %v", err)
+	}
+
+	// An environment override is 409 setting_overridden.
+	f = newSwitchFixture(t, nil, func(k string) string {
+		if k == "AIPLOY_MTLS_MODE" {
+			return "required"
+		}
+		return ""
+	})
+	seedClientCert(t, f.st)
+	if _, err := f.m.StartSwitch(map[string]string{"mtls_mode": "optional"}, 0, now); err == nil {
+		t.Fatal("an overridden key was accepted")
+	} else if se := err.(*Error); se.Status != 409 || se.Code != "setting_overridden" {
+		t.Fatalf("overridden key: %v", err)
+	}
+
+	// An invalid value is 400 invalid_setting.
+	f = newF()
+	if _, err := f.m.StartSwitch(map[string]string{"tls_mode": "letsencrypt"}, 0, now); err == nil {
+		t.Fatal("an invalid value was accepted")
+	} else if se := err.(*Error); se.Status != 400 || se.Code != "invalid_setting" {
+		t.Fatalf("invalid value: %v", err)
+	}
+
+	// The combination rules come from config.Validate: exposure public
+	// needs acme + required + CIDRs.
+	f = newF()
+	if _, err := f.m.StartSwitch(map[string]string{"exposure": "public"}, 0, now); err == nil {
+		t.Fatal("exposure public alone was accepted")
+	} else if se := err.(*Error); se.Status != 400 || se.Code != "invalid_setting" {
+		t.Fatalf("exposure public alone: %v", err)
+	}
+	// acme without an email is invalid as well.
+	if _, err := f.m.StartSwitch(map[string]string{"tls_mode": "acme"}, 0, now); err == nil {
+		t.Fatal("tls_mode acme without an email was accepted")
+	} else if se := err.(*Error); se.Status != 400 || se.Code != "invalid_setting" {
+		t.Fatalf("acme without an email: %v", err)
+	}
+
+	// The full public combination without an active client certificate is
+	// 409 client_certificate_missing.
+	pub := map[string]string{
+		"exposure": "public", "tls_mode": "acme", "acme_email": "ops@example.com",
+		"mtls_mode": "required", "mtls_enroll_cidrs": "10.0.0.0/8",
+	}
+	f = newF()
+	if _, err := f.m.StartSwitch(pub, 0, now); err == nil {
+		t.Fatal("the public combination without a certificate was accepted")
+	} else if se := err.(*Error); se.Status != 409 || se.Code != "client_certificate_missing" {
+		t.Fatalf("public without a certificate: %v", err)
+	} else if !strings.Contains(se.Hint, "enroll") {
+		t.Fatalf("the hint does not tell the operator to enroll: %q", se.Hint)
+	}
+	// With an active certificate the switch starts; CountActiveClientCertificates
+	// is consulted (an expired certificate does not count).
+	f = newF()
+	seedClientCert(t, f.st)
+	if _, err := f.m.StartSwitch(pub, 0, now); err != nil {
+		t.Fatalf("the public combination with a certificate: %v", err)
+	}
+	f2 := newSwitchFixture(t, nil, getenv)
+	if _, err := f2.st.EnrollClientCert(store.ClientCert{
+		Serial: "dead", TokenID: "tok", Label: "expired", Fingerprint: "ff",
+		IssuedAt: now.Add(-48 * time.Hour).UTC().Format(time.RFC3339),
+		NotAfter: now.Add(-24 * time.Hour).UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f2.m.StartSwitch(pub, 0, now); err == nil {
+		t.Fatal("the public combination with an expired certificate was accepted")
+	} else if se := err.(*Error); se.Status != 409 || se.Code != "client_certificate_missing" {
+		t.Fatalf("public with an expired certificate: %v", err)
+	}
+
+	// confirm_seconds: out of range is 400 invalid_request, 0 is the
+	// default 180.
+	f = newF()
+	if _, err := f.m.StartSwitch(map[string]string{"mtls_mode": "optional"}, 5, now); err == nil {
+		t.Fatal("confirm_seconds 5 was accepted")
+	} else if se := err.(*Error); se.Status != 400 || se.Code != "invalid_request" {
+		t.Fatalf("confirm_seconds 5: %v", err)
+	}
+	if _, err := f.m.StartSwitch(map[string]string{"mtls_mode": "optional"}, 601, now); err == nil {
+		t.Fatal("confirm_seconds 601 was accepted")
+	} else if se := err.(*Error); se.Status != 400 || se.Code != "invalid_request" {
+		t.Fatalf("confirm_seconds 601: %v", err)
+	}
+	p := f.start(map[string]string{"mtls_mode": "optional"}, 0, now)
+	until, err := time.Parse(time.RFC3339, p.ConfirmUntil)
+	if err != nil {
+		t.Fatalf("confirm_until: %v", err)
+	}
+	if d := until.Sub(now); d < 179*time.Second || d > 181*time.Second {
+		t.Fatalf("the default window is %v, want about 180s", d)
+	}
+
+	// Values that change nothing are 400 invalid_request.
+	f = newF()
+	if _, err := f.m.StartSwitch(map[string]string{"tls_mode": "internal", "exposure": "lan"}, 0, now); err == nil {
+		t.Fatal("a no-change switch was accepted")
+	} else if se := err.(*Error); se.Status != 400 || se.Code != "invalid_request" {
+		t.Fatalf("no-change switch: %v", err)
+	}
+	if _, err := f.m.StartSwitch(map[string]string{}, 0, now); err == nil {
+		t.Fatal("an empty switch was accepted")
+	} else if se := err.(*Error); se.Status != 400 || se.Code != "invalid_request" {
+		t.Fatalf("empty switch: %v", err)
+	}
+}
+
+// TestOverlayOnlyRenderOverlay: handlers and loops keep the confirmed
+// values while a switch is pending; only the render snapshot sees the
+// overlay; GET-style views show the persisted values plus pending.
+func TestOverlayOnlyRenderOverlay(t *testing.T) {
+	f := newSwitchFixture(t, map[string]string{
+		"exposure": "public", "tls_mode": "acme", "acme_email": "ops@example.com",
+		"mtls_mode": "required", "mtls_enroll_cidrs": "10.0.0.0/8",
+	}, func(string) string { return "" })
+	seedClientCert(t, f.st)
+	now := time.Now().UTC()
+
+	// A confirmed-public host with a pending lan: the handlers keep public.
+	p := f.start(map[string]string{"exposure": "lan"}, 60, now)
+	cfg := f.m.Get().Config()
+	if cfg.Exposure != "public" {
+		t.Fatalf("Get().Exposure = %q, want the confirmed public", cfg.Exposure)
+	}
+	cfgRender, generation, pending := f.m.ProxySnapshot()
+	if !pending || generation != p.Generation {
+		t.Fatalf("ProxySnapshot pending=%v generation=%q", pending, generation)
+	}
+	if cfgRender.Exposure != "lan" {
+		t.Fatalf("the render snapshot does not carry the overlay: %q", cfgRender.Exposure)
+	}
+	// The pending object shows the persisted values plus the overlay.
+	got := f.m.Pending()
+	if got.Changes["exposure"] != "lan" || got.Previous["exposure"].Value != "public" || !got.Previous["exposure"].HadRow {
+		t.Fatalf("pending object = %+v", got)
+	}
+	// Redacted passes the guarded values through (they carry no secrets).
+	red := got.Redacted()
+	if red["changes"].(map[string]string)["exposure"] != "lan" {
+		t.Fatalf("Redacted changes = %v", red["changes"])
+	}
+	// The revert restores the confirmed state everywhere.
+	if err := f.m.Revert("operator", now.Add(time.Second)); err != nil {
+		t.Fatalf("Revert: %v", err)
+	}
+	if f.m.Get().Config().Exposure != "public" || f.m.Pending() != nil {
+		t.Fatal("the revert did not restore the confirmed state")
+	}
+}
+
+// TestLoaderSerialization: a route refresh (ReloadProxyFromStore — the
+// path deploy.Manager.ReloadProxy delegates to) during a pending switch
+// loads the overlay and leaves the Caddyfile byte-identical; after the
+// revert the confirmed render is loaded last; concurrent reloads do not
+// interleave.
+func TestLoaderSerialization(t *testing.T) {
+	f := newSwitchFixture(t, map[string]string{"mtls_mode": "optional"}, func(string) string { return "" })
+	now := time.Now().UTC()
+
+	p := f.start(map[string]string{"mtls_mode": "off"}, 120, now)
+	// The Caddyfile does not exist yet (the pending render is not
+	// persisted): a route refresh must not create it.
+	if err := f.m.ReloadProxyFromStore(f.st); err != nil {
+		t.Fatalf("route refresh during the switch: %v", err)
+	}
+	if _, err := os.Stat(f.cfg.CaddyConfigPath); !os.IsNotExist(err) {
+		t.Fatalf("the route refresh persisted the pending render: %v", err)
+	}
+	// The refresh loaded the overlay (marker + off mode: no client_auth at
+	// all in one body).
+	body := f.admin.lastBody()
+	if !strings.Contains(body, "header_up X-Aiploy-Proxy-Generation \""+p.Generation+"\"") ||
+		strings.Contains(body, "client_auth") {
+		t.Fatalf("the route refresh did not load the overlay\n%s", body)
+	}
+
+	// After the revert the confirmed render is loaded last (no marker,
+	// the seeded optional mode again).
+	if err := f.m.Revert("operator", now.Add(time.Second)); err != nil {
+		t.Fatalf("Revert: %v", err)
+	}
+	if err := f.m.ReloadProxyFromStore(f.st); err != nil {
+		t.Fatalf("route refresh after the revert: %v", err)
+	}
+	body = f.admin.lastBody()
+	if strings.Contains(body, "header_up X-Aiploy-Proxy-Generation \"") ||
+		!strings.Contains(body, "verify_if_given") {
+		t.Fatalf("the route refresh after the revert did not load the confirmed render\n%s", body)
+	}
+
+	// Two concurrent reloads do not interleave: the fake records begin/end
+	// per load, and the events alternate.
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := f.m.ReloadProxyFromStore(f.st); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent reload: %v", err)
+	}
+	f.admin.mu.Lock()
+	events := append([]string{}, f.admin.events...)
+	f.admin.mu.Unlock()
+	// The last four events must be begin,end,begin,end in some pairing —
+	// strictly alternating, never begin,begin.
+	tail := events[len(events)-4:]
+	if !reflect.DeepEqual(tail, []string{"begin", "end", "begin", "end"}) {
+		t.Fatalf("the loads interleaved: %v", events)
+	}
+}
+
+// TestReloadProxyCfgOverlayWins: the blue-green switch reloads with its own
+// snapshot, but a pending overlay wins over it (loading the caller's
+// snapshot would undo the switch).
+func TestReloadProxyCfgOverlayWins(t *testing.T) {
+	f := newSwitchFixture(t, map[string]string{"mtls_mode": "optional"}, func(string) string { return "" })
+	now := time.Now().UTC()
+	p := f.start(map[string]string{"mtls_mode": "off"}, 120, now)
+
+	// The caller's snapshot still carries optional; the overlay (off) wins.
+	caller := f.m.Get().Config()
+	if caller.MTLSMode != config.MTLSOptional {
+		t.Fatalf("the caller's snapshot = %q, want optional", caller.MTLSMode)
+	}
+	if err := f.m.ReloadProxyCfgFromStore(caller, f.st); err != nil {
+		t.Fatalf("ReloadProxyCfgFromStore: %v", err)
+	}
+	body := f.admin.lastBody()
+	if !strings.Contains(body, "header_up X-Aiploy-Proxy-Generation \""+p.Generation+"\"") ||
+		strings.Contains(body, "client_auth") {
+		t.Fatalf("the overlay did not win over the caller's snapshot\n%s", body)
+	}
+	// Without a pending switch the caller's snapshot is used as before.
+	if err := f.m.Revert("operator", now.Add(time.Second)); err != nil {
+		t.Fatalf("Revert: %v", err)
+	}
+	if err := f.m.ReloadProxyCfgFromStore(caller, f.st); err != nil {
+		t.Fatalf("ReloadProxyCfgFromStore after the revert: %v", err)
+	}
+	if body = f.admin.lastBody(); strings.Contains(body, "header_up X-Aiploy-Proxy-Generation \"") ||
+		!strings.Contains(body, "verify_if_given") {
+		t.Fatalf("the caller's snapshot was not used after the revert\n%s", body)
+	}
+}
+
+func contains(list []string, want string) bool {
+	for _, v := range list {
+		if v == want {
+			return true
+		}
+	}
+	return false
 }

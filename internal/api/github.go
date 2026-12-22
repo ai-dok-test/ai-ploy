@@ -10,6 +10,9 @@ package api
 //     installation id; without one it is resolved through the App JWT for
 //     github.com repositories. GET is readable by a project-scoped agent for
 //     its own project (installation id and whether the App is configured).
+//   - POST /v1/projects/{p}/github/check ("check GitHub connection", phase
+//     D lane H1): reports the stored installation and resolves a missing
+//     one on demand (spec 07 §4.8).
 //
 // Conventions like everywhere else: s.auth(h, write), requireOperator,
 // scopeOK, writeErr, s.audit. No private key and no token reach a response.
@@ -17,13 +20,20 @@ package api
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 
 	"aiploy/internal/github"
+	"aiploy/internal/store"
 )
+
+// autoResolveTimeout bounds one installation resolution. A hung GitHub API
+// must not stall a project create, a verify or a check indefinitely.
+const autoResolveTimeout = 15 * time.Second
 
 // registerGitHubRoutes registers the endpoints of phase C6 (GitHub App
 // instead of deploy keys).
@@ -34,6 +44,7 @@ func (s *Server) registerGitHubRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /v1/projects/{p}/github", s.auth(s.putProjectGitHub, true))
 	mux.HandleFunc("GET /v1/projects/{p}/github", s.auth(s.getProjectGitHub, false))
 	mux.HandleFunc("DELETE /v1/projects/{p}/github", s.auth(s.deleteProjectGitHub, true))
+	mux.HandleFunc("POST /v1/projects/{p}/github/check", s.auth(s.checkProjectGitHub, true))
 }
 
 // githubAppIDRE validates the app id: GitHub App ids are numeric.
@@ -124,11 +135,13 @@ func (s *Server) githubClient() (*github.Client, error) {
 	return github.ForApp(appID, keyPEM, s.Cfg().GitHubAPI())
 }
 
-// githubOwnerRepo extracts owner and repo from an https github.com URL;
-// everything else (SSH remotes, other hosts) is not resolved.
+// githubOwnerRepo extracts owner and repo from an https://github.com/<owner>/
+// <repo>(.git) URL; everything else (SSH remotes, other hosts, local paths)
+// is never resolved through the App — the automatic resolution of phase D
+// (spec 07 §4.8) only applies to github.com https URLs.
 func githubOwnerRepo(repoURL string) (owner, repo string, ok bool) {
 	u, err := url.Parse(repoURL)
-	if err != nil || u.Host != "github.com" {
+	if err != nil || u.Scheme != "https" || u.Host != "github.com" {
 		return "", "", false
 	}
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
@@ -136,6 +149,49 @@ func githubOwnerRepo(repoURL string) (owner, repo string, ok bool) {
 		return "", "", false
 	}
 	return parts[0], strings.TrimSuffix(parts[1], ".git"), true
+}
+
+// autoResolveInstallation returns the stored installation of the project or
+// resolves a missing one through the App ("configure once", phase D lane H1,
+// spec 07 §4.8). It is a no-op — (0, false) — when the project already has
+// a stored installation, when the App is not configured or when the
+// repo_url is not a github.com https URL. A newly resolved installation is
+// stored and audited as github_installation.auto; a failure audits nothing,
+// is only logged (with the project name, never key material) and is not
+// fatal: the project stays on the deploy-key path.
+func (s *Server) autoResolveInstallation(r *http.Request, tok store.Token, project string) (int64, bool) {
+	if inst, ok, _ := s.st.GitHubInstallation(project); ok {
+		return inst, false
+	}
+	p, exists := s.st.ProjectByName(project)
+	if !exists {
+		return 0, false
+	}
+	owner, repo, ok := githubOwnerRepo(p.RepoURL)
+	if !ok {
+		return 0, false
+	}
+	if cfgd, err := s.st.GitHubAppConfigured(); err != nil || !cfgd {
+		return 0, false
+	}
+	client, err := s.githubClient()
+	if err != nil {
+		log.Printf("github installation auto-resolve for %s: %v", project, err)
+		return 0, false
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), autoResolveTimeout)
+	defer cancel()
+	inst, err := client.ResolveInstallation(ctx, owner, repo)
+	if err != nil {
+		log.Printf("github installation auto-resolve for %s: %v (staying on the deploy key)", project, err)
+		return 0, false
+	}
+	if err := s.st.SetGitHubInstallation(project, inst); err != nil {
+		log.Printf("github installation auto-resolve for %s: storing failed: %v", project, err)
+		return 0, false
+	}
+	s.audit(r, tok, "github_installation.auto", project, 200)
+	return inst, true
 }
 
 // putProjectGitHub stores or resolves the installation of a project
@@ -251,4 +307,48 @@ func (s *Server) deleteProjectGitHub(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, tok, "github_installation.delete", name, 200)
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// checkProjectGitHub is the "check GitHub connection" action of the project
+// page (phase D lane H1, spec 07 §4.8): it reports the stored installation
+// or resolves a missing one on demand. The answer never contains credentials;
+// a failed resolution is reported in "error" and is not fatal.
+func (s *Server) checkProjectGitHub(w http.ResponseWriter, r *http.Request) {
+	tok, _ := tokenFrom(r)
+	name := r.PathValue("p")
+	if !scopeOK(w, r, name) {
+		return
+	}
+	p, ok := s.st.ProjectByName(name)
+	if !ok {
+		writeErr(w, 404, "not_found", "Project not found", "", nil)
+		return
+	}
+	appCfg, err := s.st.GitHubAppConfigured()
+	if err != nil {
+		writeErr(w, 500, "internal", err.Error(), "", nil)
+		return
+	}
+	_, _, isGH := githubOwnerRepo(p.RepoURL)
+	out := map[string]any{
+		"installed": false, "installation_id": nil,
+		"repo_url_is_github": isGH, "app_configured": appCfg, "error": "",
+	}
+	if inst, stored, _ := s.st.GitHubInstallation(name); stored {
+		out["installed"] = true
+		out["installation_id"] = inst
+		writeJSON(w, 200, out)
+		return
+	}
+	// Nothing stored: resolve on demand. The helper audits only when it
+	// newly resolved; here it additionally fills "error" — the journal
+	// carries the reason (never key material).
+	inst, resolved := s.autoResolveInstallation(r, tok, name)
+	if resolved {
+		out["installed"] = true
+		out["installation_id"] = inst
+	} else if appCfg && isGH {
+		out["error"] = "resolving the installation failed (is the App installed on the repository? see the journal)"
+	}
+	writeJSON(w, 200, out)
 }
