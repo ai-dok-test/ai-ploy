@@ -20,6 +20,21 @@ Effort in AI working days (human+AI), rough magnitude: S ≤ 0.5 · M 1–2 · L
 >   host, no public domain and no Ubuntu VMs are available. Phase A is implemented
 >   with **A4, A5, A6 and A7**.
 
+> **Operator decisions (22.12.2026)** — confirmed intent: `docs/intent/dashboard.md`;
+> plan `docs/plan/phaseD.md`, contract `docs/spec/07-dashboard.md`.
+> - **A1 (production) and A2 (ACME) are active again**, in changed form: production as
+>   the fourth environment in the **same instance**, protected by roles (agents have no
+>   rights there); source is the newest stable tag `v*` without suffix, rolled out by
+>   the operator from the dashboard, with rollback. ACME and LAN/public reachability
+>   become a **switch in the dashboard** (untested live; confirmation plus automatic
+>   revert).
+> - **Phase D:** the dashboard is built as an **operable operator panel** (no longer
+>   read-only) under `ai-ploy.<domain>`; metrics and logs are built as display and file
+>   export in the dashboard. Further hosts are **attached** to the dashboard as
+>   independent installations (not a cluster). Prometheus endpoint, multiple users and
+>   cluster mode stay out.
+> - Still deferred: **A3** (Ubuntu matrix live) and **B6** (webhook acceleration).
+
 **Status 2026-12-20: A4, A5, A6 and A7 are implemented** (evidence under the items).
 A1–A3 are deferred.
 
@@ -37,8 +52,13 @@ nothing of Phase C is pushed.
 
 ## Phase A — Production Preparation (P0)
 
-### A1. Production Environment on Own Server (L) — DEFERRED (operator decision)
+### A1. Production Environment on Own Server (L) — DEFERRED (20.12.2026), REACTIVATED 22.12.2026 IN CHANGED FORM
 
+- **Change (22.12.2026):** production is built in the **same instance** as the fourth
+  environment of a project, protected by roles (agents have no rights there); further
+  hosts can later be attached to the dashboard, so a separate host stays possible
+  without changing the dashboard. The stable tag remains the source; the operator rolls
+  out from the dashboard, with rollback. Plan: `docs/plan/phaseD.md`.
 - **Goal:** `production` as the fourth rung of the ladder dev → preview → beta → production.
   URL `<project>.<domain>`, source is the newest **stable** release tag (`v*` without `-beta`),
   triggered only by humans (operator), no agent access.
@@ -59,8 +79,12 @@ nothing of Phase C is pushed.
   `https://<project>.<domain>`; previous state reachable via rollback.
 - **Dependencies:** Needs A5 (CI/release) for reproducible installations on server 3.
 
-### A2. ACME Live + DNS-01 (M) — DEFERRED (see note above)
+### A2. ACME Live + DNS-01 (M) — DEFERRED (20.12.2026), REACTIVATED 22.12.2026 IN CHANGED FORM
 
+- **Change (22.12.2026):** ACME (`tls_mode`) and the reachability (`exposure`) become a
+  switch in the dashboard with confirmation and automatic revert. It stays untested
+  against a real domain until there is one (HTTP-01 only; DNS-01 stays out). Plan:
+  `docs/plan/phaseD.md`.
 - **Goal:** Real, publicly trusted certificates for `<project>.<domain>` (and subdomains)
   without an installed own CA — prerequisite for public domains.
 - **Status:** `tls_mode: acme` is wired into the installer and the Caddy rendering
@@ -399,13 +423,21 @@ Plan, spikes and decisions: `docs/plan/phaseC.md`; results per id:
 
 ---
 
-## Phase D — Optional (P3)
+## Phase D — Optional (P3); the dashboard is in planning since 22.12.2026
 
-- **Dashboard (read-only)** for humans: project overview, deployment status,
-  logs — purely read-only, no control (which remains reserved for agents/operator API).
-- **Multiple users / finer roles** instead of only operator/agent/project-scoped.
-- **Metrics/log export** (Prometheus endpoint, log shipping) instead of only files.
-- **Cluster mode** (multiple hosting hosts) — only relevant when >1 host is needed.
+Plan: `docs/plan/phaseD.md`; intent: `docs/intent/dashboard.md`;
+contract: `docs/spec/07-dashboard.md`.
+
+- **Dashboard** — planned since 2026-12-22 as an **operable operator panel** (no longer
+  read-only) under `ai-ploy.<domain>`: projects and environments, values and secrets,
+  GitHub connection, production over stable tags, attached hosts, logs and metrics.
+  It also carries the reactivated A1 (production) and A2 (the ACME switch).
+- **Multiple users / finer roles** instead of only operator/agent/project-scoped —
+  stays optional; the dashboard has exactly one operator account.
+- **Metrics/log export** — display and file export (CSV/JSON) in the dashboard are part
+  of the dashboard plan; a Prometheus endpoint and log shipping stay optional.
+- **Cluster mode** (multiple hosting hosts) — not built; further hosts are attached to
+  the dashboard as independent installations instead.
 
 ---
 
@@ -427,3 +459,7 @@ Deferred (not in the active order per operator decision of 20.12.2026): **A2**
 (ACME live/DNS-01, public domains). The feature remains in the plan as a concept
 and will only be taken up again on explicit request. **B1 (blue-green) is exempt
 from this and remains active** — it is planned and tested against the local domain with its own CA.
+
+**In planning (22.12.2026):** the dashboard of Phase D with production (A1) and the
+ACME switch (A2) in changed form — intent `docs/intent/dashboard.md`, order and lanes
+in `docs/plan/phaseD.md`, contract in `docs/spec/07-dashboard.md`.

@@ -11,6 +11,7 @@ Base URL: `https://api.<domain>/v1` · Authentication: `Authorization: Bearer ai
 - Names follow RFC 1123: `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`. Reserved are `ca`, `api`, `www`, `admin`, `auth`, `login`, `sso`, `mail`, `git`, `registry`, `docker`, `aiploy`, `aiploy-selfcheck`.
 - All mutating calls are idempotent or return `409 conflict` with the existing object on repetition.
 - Every call is recorded in the audit log (token, action, resource, time, status).
+- The dashboard and its API extensions (settings, production, attached hosts, logs, metrics) are specified in `docs/spec/07-dashboard.md` — planned on 2026-12-22, nothing of it is implemented yet.
 
 ## Token and permissions
 

@@ -6,6 +6,8 @@ Order by risk: the riskiest assumptions are tested first, not the most convenien
 
 **Status 2026-12-19: Phases 0–4 built and verified in LXC containers (Debian 13), Phase 5 (completion) essentially reached.** Evidence and open items: `docs/plan/phase1-fortschritt.md` and `docs/plan/verifikation.md`. The Ubuntu/arm64 matrix and an ACME counter-test with a real domain are still outstanding.
 
+**Planned 2026-12-22:** Phase D — dashboard, production, settings and attached hosts (`docs/plan/phaseD.md`, intent `docs/intent/dashboard.md`). The ACME part is taken up again there as a switch in the dashboard; the Ubuntu/arm64 matrix (A3) stays deferred.
+
 ## Phase 0 — Spikes and Foundation
 
 No product code. Goal: make the decision from ADR 0001 robust and lay the test foundation.

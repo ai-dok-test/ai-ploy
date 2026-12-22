@@ -14,6 +14,9 @@
 | [`plan/verifikation.md`](plan/verifikation.md) | Evidence for feasibility, security and operations |
 | [`plan/fehlende-features.md`](plan/fehlende-features.md) | Plan of still missing features (priorities P0–P3, acceptance criteria) |
 | [`plan/phaseC.md`](plan/phaseC.md) | Phase C: hardening, validator in Go, mTLS — spikes, decisions, results |
+| [`plan/phaseD.md`](plan/phaseD.md) | Phase D: dashboard, production, settings, attached hosts — spikes, decisions, passes and lanes (planned, 2026-12-22) |
+| [`intent/dashboard.md`](intent/dashboard.md) | Confirmed intent of 2026-12-22: operable operator panel under `ai-ploy.<domain>` (interview) |
+| [`spec/07-dashboard.md`](spec/07-dashboard.md) | Dashboard and operator API: login, pages, settings and guarded switch, production, logs, metrics, attached hosts (planned) |
 | [`adr/0002-rootless-docker.md`](adr/0002-rootless-docker.md) | Decision: rootless Docker evaluated, not adopted |
 | [`plan/phase0.md`](plan/phase0.md) | Spikes S1, S1b and S2: commands, expected output, logs on failure |
 | [`research/dokploy.md`](research/dokploy.md) | Research on Dokploy |

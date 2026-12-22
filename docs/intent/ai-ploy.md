@@ -11,6 +11,7 @@ A self-hosted hosting platform through which AI coding agents independently crea
 ## Users
 
 You as operator and reviewer. The agents are the operators; humans do not click.
+One exception since 2026-12-22: the operator works in the dashboard (`intent/dashboard.md`) — projects, environments, credentials, production, hosts.
 
 ## Why now
 
@@ -35,8 +36,8 @@ Installed on two fresh Debian/Ubuntu machines via a one-liner:
 
 ## Not included (v1)
 
-- production (later, on its own server)
-- Dashboard for humans
+- production (later, on its own server; planned since 2026-12-22 for the same instance with role protection — `intent/dashboard.md`)
+- Dashboard for humans (added on 2026-12-22 as an operable operator panel — `intent/dashboard.md`)
 - Multiple users
 - Webhooks
 - Cluster and scaling
@@ -67,7 +68,7 @@ Ladder: dev → preview → beta → production. The higher the stage, the less 
 
 ## Decisions
 
-- GitHub is the source for code, branches, and tags; the hosting host reads via read-only deploy key.
+- GitHub is the source for code, branches, and tags; the hosting host reads via read-only deploy key or — since phase C6 — via a GitHub App installation token (`contents: read`).
 - preview and beta run via reconciliation (polling): the hosting host compares the desired state (HEAD of `main` or newest beta tag) with the actual state and deploys on drift. The agent may trigger "check now" but may not determine what runs there.
 - dev is triggered explicitly by the agent, with the branch of its choice. v1 has one dev environment per project (last call wins); per-branch environments with TTL are a later extension.
 - Channels are defined via tag patterns, not via the GitHub release object. Which beta tag is the newest is decided by the date, not by Semver sorting.
