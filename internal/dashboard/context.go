@@ -274,6 +274,22 @@ func dispatchRequest(outer *http.Request, method, path string, query url.Values,
 	} else {
 		req.Body = http.NoBody
 	}
+	// The stamps Caddy put on the browser request travel with the
+	// programmatic call: the operator's address (audit rows of dashboard
+	// actions) and the client-certificate identity. Without the serial
+	// stamp the in-process dispatch marks the request "no certificate
+	// presented", and on a host with mtls_mode required the binding
+	// answers 401 — which the dashboard rightly treats as a revoked token
+	// and ends the session (found live on test-03: every second page
+	// redirected to the login). The dashboard listener is loopback-only
+	// and Caddy overwrites these headers on its site (verified at start),
+	// so they are trusted exactly like on the loopback API listener.
+	for _, h := range []string{"X-Real-IP", "X-Aiploy-Client-Serial", "X-Aiploy-Client-Fingerprint", "X-Aiploy-Proxy-Generation"} {
+		if v := outer.Header.Get(h); v != "" {
+			req.Header.Set(h, v)
+		}
+	}
+	req.RemoteAddr = outer.RemoteAddr
 	return req.WithContext(outer.Context()), nil
 }
 
