@@ -1,0 +1,27 @@
+/* Pages B (tokens & mTLS, GitHub App, settings, logs, audit, metrics):
+   only the few classes the pages need beyond static.css. The pages work
+   without this file (the existing classes carry the layout) — everything
+   here is progressive refinement. CSP: style-src 'self'. */
+
+/* Inline hint or note (degrades to a plain paragraph without this file). */
+.note {
+  color: var(--muted);
+  font-size: .9rem;
+  margin: .4rem 0;
+}
+
+/* Form-level validation error of a page (the flash covers action errors). */
+.formerror {
+  background: var(--err-bg);
+  color: var(--err-fg);
+  border: 1px solid var(--err-fg);
+  padding: .5rem .75rem;
+  margin: .75rem 0;
+}
+
+/* Server-rendered SVG charts: fluid width, readable height. */
+svg[role="img"] {
+  width: 100%;
+  height: auto;
+  max-width: 40rem;
+}

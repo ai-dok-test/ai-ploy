@@ -1,0 +1,77 @@
+{{define "page-title"}}Token &amp; mTLS{{end}}
+{{define "content"}}
+<h1>Token &amp; mTLS</h1>
+
+<section>
+  <h2>API-Tokens</h2>
+  {{if .Data.Err}}<p class="formerror">{{.Data.Err}}</p>{{end}}
+  <table>
+    <tr><th>Name</th><th>Rolle</th><th>Scope</th><th>Status</th><th>Aktion</th></tr>
+    {{$csrf := $.CSRF}}{{$host := $.HostID}}
+    {{range .Data.Tokens}}
+    <tr>
+      <td>{{.Name}}</td>
+      <td>{{.Role}}</td>
+      <td>{{.Scope}}</td>
+      <td>{{if .Revoked}}widerrufen{{else}}aktiv{{end}}</td>
+      <td>
+        {{if .Active}}
+        {{if .Dashboard}}<p class="note">Achtung: das Widerrufen des Tokens „dashboard” stoppt jede Dashboard-Aktion, bis über <code>/setup</code> ein neuer Token eingerichtet ist.</p>{{end}}
+        <form method="post" action="/hosts/{{$host}}/tokens/revoke" class="inline">
+          <input type="hidden" name="_csrf" value="{{$csrf}}">
+          <input type="hidden" name="id" value="{{.ID}}">
+          <button type="submit">Widerrufen</button>
+        </form>
+        {{end}}
+      </td>
+    </tr>
+    {{end}}
+  </table>
+
+  <h3>Token erstellen</h3>
+  <p>Das neue Token-Secret wird genau einmal angezeigt (Hinweis auf der nächsten Seite) und danach nie wieder.</p>
+  <form method="post" action="/hosts/{{.HostID}}/tokens/create">
+    <label>Name
+      <input name="name" required maxlength="128">
+    </label>
+    <label>Rolle
+      <select name="role">
+        <option value="agent">agent</option>
+        <option value="operator">operator</option>
+      </select>
+    </label>
+    <label>Scope (Projekt, nur für agent)
+      <input name="scope_project" maxlength="128">
+    </label>
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <button type="submit">Erstellen</button>
+  </form>
+</section>
+
+<section>
+  <h2>Enrollment-Tokens (mTLS)</h2>
+  <p>Ein Enrollment-Token erlaubt genau einmal die Ausstellung eines Client-Zertifikats für den gewählten API-Token.</p>
+  {{if .Data.MtlsOff}}
+  <p class="note">mTLS ist aus (mtls_mode: off) — Enrollment-Tokens können nicht ausgestellt werden.</p>
+  {{else if .Data.Enrollable}}
+  <form method="post" action="/hosts/{{.HostID}}/tokens/enroll">
+    <label>API-Token
+      <select name="token_id">
+        {{range .Data.Enrollable}}<option value="{{.ID}}">{{.Name}} ({{.Role}})</option>{{end}}
+      </select>
+    </label>
+    <label>Label
+      <input name="label" maxlength="200">
+    </label>
+    <label>TTL (Minuten)
+      <input name="ttl_minutes" inputmode="numeric" value="60">
+    </label>
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <button type="submit">Ausstellen</button>
+  </form>
+  <p>Einsatz auf dem Rechner des Operators: <code>aiploy mtls enroll --enroll-token-file &lt;datei&gt;</code></p>
+  {{else if not .Data.Err}}
+  <p class="note">Es gibt keinen aktiven API-Token, für den ein Enrollment-Token ausgestellt werden kann.</p>
+  {{end}}
+</section>
+{{end}}

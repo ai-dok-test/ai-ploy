@@ -116,11 +116,14 @@ type hostsIface interface {
 
 // Server is the dashboard HTTP server.
 type Server struct {
-	cfg    Config
-	mux    *http.ServeMux
-	tmpl   map[string]*template.Template
-	tmplMu sync.Mutex
-	static map[string]staticAsset
+	// registered holds the mux patterns that are already claimed
+	// (Page/Action/JSON register once).
+	registered map[string]bool
+	cfg        Config
+	mux        *http.ServeMux
+	tmpl       map[string]*template.Template
+	tmplMu     sync.Mutex
+	static     map[string]staticAsset
 	// hosts is cfg.Hosts (nil: only "local" works); tests may substitute it.
 	hosts hostsIface
 	// handler wraps the mux with the security pipeline, built once —
@@ -160,6 +163,17 @@ func NewServer(cfg Config) (*Server, error) {
 		s.hosts = cfg.Hosts
 	}
 	s.registerAuthPages()
+	// The pages of spec 07 §3 (Pass 4): every group registers its routes
+	// here, before Handler() builds the pipeline.
+	RegisterHostPages(s)
+	RegisterProjectPages(s)
+	RegisterProductionPages(s)
+	RegisterTokenPages(s)
+	RegisterGitHubAppPages(s)
+	RegisterSettingsPages(s)
+	RegisterLogPages(s)
+	RegisterAuditPages(s)
+	RegisterMetricsPages(s)
 	s.mux.HandleFunc("GET /static/{name}", s.staticHandler)
 	s.mux.HandleFunc("/", s.notFound)
 	return s, nil
@@ -597,6 +611,12 @@ func loadStatic() map[string]staticAsset {
 	}
 	if b, err := fs.ReadFile(assetsRoot, "app.js"); err == nil {
 		m["app.js"] = staticAsset{body: b, contentType: "text/javascript; charset=utf-8"}
+	}
+	// Page groups bring their own stylesheet (the page lanes of Pass 4).
+	for _, name := range []string{"pages-a.css", "pages-b.css"} {
+		if b, err := fs.ReadFile(assetsRoot, name); err == nil {
+			m[name] = staticAsset{body: b, contentType: "text/css; charset=utf-8"}
+		}
 	}
 	return m
 }

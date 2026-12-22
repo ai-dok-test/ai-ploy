@@ -1,0 +1,52 @@
+{{define "page-title"}}mTLS{{end}}
+{{define "content"}}
+<h1>mTLS</h1>
+
+<section>
+  <h2>Status</h2>
+  {{if .Data.Err}}<p class="formerror">{{.Data.Err}}</p>{{end}}
+  <p>Modus: <strong>{{if .Data.Mode}}{{.Data.Mode}}{{else}}unbekannt{{end}}</strong></p>
+  {{if .Data.CAFingerprint}}<p>Client-CA-Fingerprint: <code>{{.Data.CAFingerprint}}</code></p>{{end}}
+  {{if .Data.HealthErr}}<p class="note">{{.Data.HealthErr}}</p>{{end}}
+  {{if .Data.Disabled}}<p class="note">mTLS ist aus (mtls_mode: off) — Zertifikate können weder ausgestellt noch geprüft werden. Der Wechsel läuft über die Einstellungen.</p>{{end}}
+</section>
+
+<section>
+  <h2>Client-Zertifikate</h2>
+  {{if not .Data.Disabled}}
+  <table>
+    <tr><th>Seriennummer</th><th>Label</th><th>Fingerprint</th><th>Ausgestellt</th><th>Läuft ab</th><th>Status</th><th>Aktion</th></tr>
+    {{$csrf := $.CSRF}}{{$host := $.HostID}}
+    {{range .Data.Certs}}
+    <tr>
+      <td><code>{{.Serial}}</code></td>
+      <td>{{.Label}}</td>
+      <td><code>{{.Fingerprint}}</code></td>
+      <td>{{.Issued}}</td>
+      <td>{{.Expires}}</td>
+      <td>{{if .Revoked}}widerrufen{{else}}aktiv{{end}}</td>
+      <td>
+        {{if not .Revoked}}
+        <form method="post" action="/hosts/{{$host}}/mtls/revoke-cert" class="inline">
+          <input type="hidden" name="_csrf" value="{{$csrf}}">
+          <input type="hidden" name="serial" value="{{.Serial}}">
+          <button type="submit">Widerrufen</button>
+        </form>
+        {{end}}
+      </td>
+    </tr>
+    {{end}}
+  </table>
+  {{end}}
+</section>
+
+<section>
+  <h2>Enrollment auf dem Rechner des Operators</h2>
+  <ol>
+    <li>Auf dieser Seite einen Enrollment-Token für den gewählten API-Token ausstellen (Seite „Token &amp; mTLS“).</li>
+    <li>Das Secret in eine Datei legen (Mode 0600).</li>
+  </ol>
+  <pre>aiploy mtls enroll --enroll-token-file &lt;datei&gt; [--label operator-laptop]</pre>
+  <p>Das Kommando erzeugt Schlüssel und Zertifikat für den Browser (Import als PKCS#12, siehe Runbook). Die Erneuerung läuft später mit <code>aiploy mtls renew</code>.</p>
+</section>
+{{end}}

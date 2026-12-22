@@ -40,14 +40,35 @@ func methodNotAllowed(allow string) http.HandlerFunc {
 	}
 }
 
+// claim registers a mux pattern once: NewServer registers every page group,
+// and a test that calls a Register function again must not panic on the
+// duplicate pattern (ServeMux refuses it).
+func (s *Server) claim(pattern string) bool {
+	if s.registered == nil {
+		s.registered = map[string]bool{}
+	}
+	if s.registered[pattern] {
+		return false
+	}
+	s.registered[pattern] = true
+	return true
+}
+
 // Page registers an authenticated HTML page.
 func (s *Server) Page(route, view string, fn PageFunc) {
+	if !s.claim("GET " + route) {
+		return
+	}
 	s.mux.HandleFunc("GET "+route, s.wrapPage(route, view, fn))
 }
 
 // Action registers a state-changing form endpoint (POST only). GET answers
 // 405 — no GET changes state (spec 07 §2.2).
 func (s *Server) Action(route string, fn ActionFunc) {
+	if !s.claim("POST " + route) {
+		return
+	}
+	s.claim("GET " + route)
 	s.mux.HandleFunc("POST "+route, s.wrapAction(route, fn))
 	s.mux.HandleFunc("GET "+route, methodNotAllowed(http.MethodPost))
 }
@@ -55,6 +76,10 @@ func (s *Server) Action(route string, fn ActionFunc) {
 // JSON registers an authenticated read endpoint for polling (GET only; no
 // state, so no CSRF token is needed).
 func (s *Server) JSON(route string, fn JSONFunc) {
+	if !s.claim("GET " + route) {
+		return
+	}
+	s.claim("POST " + route)
 	s.mux.HandleFunc("GET "+route, s.wrapJSON(route, fn))
 	s.mux.HandleFunc("POST "+route, methodNotAllowed(http.MethodGet))
 }

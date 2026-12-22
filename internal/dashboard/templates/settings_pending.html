@@ -1,0 +1,33 @@
+{{define "page-title"}}Ungesicherte Konfigurationsänderung{{end}}
+{{define "content"}}
+<h1>Ungesicherte Konfigurationsänderung</h1>
+
+<p>Die geänderte Konfiguration ist geladen, aber nicht bestätigt. Bestätigen Sie, solange der Browser sie erreicht — sonst setzt der Timer zurück.</p>
+
+<section>
+  <h2>Änderungen</h2>
+  <table>
+    <tr><th>Schlüssel</th><th>Neuer Wert</th></tr>
+    {{range .Data.Changes}}
+    <tr><td><code>{{.K}}</code></td><td><code>{{.V}}</code></td></tr>
+    {{end}}
+  </table>
+</section>
+
+<section>
+  <h2>Bestätigung</h2>
+  <p>Frist: <strong>{{.Data.ConfirmUntil}}</strong> — Rest:
+    <strong><span data-poll="/hosts/local/json/settings/pending" data-poll-text="seconds_left">{{.Data.SecondsLeft}}</span> Sekunden</strong>
+  </p>
+  <p class="note">Die Bestätigung zählt nur, wenn der Browser die Plattform unter der neuen Konfiguration erreicht (die Generation kommt von Caddy, nicht von dieser Seite). Antwortet die Bestätigung mit 409, wurde Caddy vermutlich neu gestartet — die Konfiguration wurde neu geladen, bitte erneut bestätigen.</p>
+  <form method="post" action="/hosts/local/settings/pending/confirm">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <button type="submit">Bestätigen</button>
+  </form>
+  <form method="post" action="/hosts/local/settings/pending/revert">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <button type="submit">Zurücksetzen</button>
+  </form>
+  <p><a href="/hosts/local/settings">Zurück zu den Einstellungen</a></p>
+</section>
+{{end}}

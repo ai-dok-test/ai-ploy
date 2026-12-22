@@ -1,0 +1,96 @@
+{{define "page-title"}}Produktion · {{.Data.Project}}{{end}}
+{{define "content"}}
+<h1>Produktion · {{.Data.Project}}</h1>
+<p class="muted">Host {{.HostID}} · <a href="{{.Data.Base}}">zum Projekt</a>{{if .Data.Exists}} · <a href="{{.Data.EnvPath}}">zur Umgebung</a>{{end}}</p>
+
+{{if not .Data.Exists}}
+<section>
+  <h2>Produktion anlegen</h2>
+  <p class="muted">Für dieses Projekt existiert noch keine Produktionsumgebung. Production wird nie automatisch deployment — der Operator befördert (promotet) stabile Tags (<code>v1.2.3</code>).</p>
+  <form method="post" action="{{.Data.Path}}/create">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <label>Zugriff
+      <select name="access_mode">
+        {{range .Data.AccessModes}}<option value="{{.Value}}">{{.Label}}</option>{{end}}
+      </select>
+    </label>
+    <label>Passwort (leer: es wird erzeugt und einmal angezeigt) <input type="password" name="access_password" autocomplete="new-password"></label>
+    <button type="submit">Anlegen</button>
+  </form>
+</section>
+{{else}}
+
+<section>
+  <h2>Aktuelle Freigabe</h2>
+  <p>Tag: <code>{{.Data.CurrentTag}}</code> · SHA: <code>{{.Data.CurrentSHA}}</code> · Zustand: <span class="badge {{.Data.StateClass}}">{{.Data.State}}</span>{{if .Data.Slot}} · Slot {{.Data.Slot}}{{end}} · seit {{.Data.CurrentSince}}</p>
+  <p>URL: {{if .Data.URL}}<a href="{{.Data.URL}}">{{.Data.URL}}</a>{{else}}–{{end}}</p>
+  <p>Neuester stabiler Tag: {{if .Data.NewestTag}}<code>{{.Data.NewestTag}}</code> <span class="muted">{{.Data.NewestSHA}}</span>{{else}}–{{end}}{{if .Data.UpdateAvailable}} <span class="badge warn">Update verfügbar</span>{{end}}</p>
+</section>
+
+<section>
+  <h2>Promoten</h2>
+  <form method="post" action="{{.Data.Path}}/promote">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <label>Tag
+      <select name="tag">
+        {{range .Data.Releases}}<option value="{{.Tag}}">{{.Tag}}</option>{{else}}<option value="">– keine Tags –</option>{{end}}
+      </select>
+    </label>
+    <label>Backup vorher <input type="checkbox" name="backup" checked></label>
+    <button type="submit">Promoten</button>
+  </form>
+</section>
+
+<section>
+  <h2>Zurücksetzen</h2>
+  <p class="muted">Nur zu Ständen, die in Production erfolgreich gelaufen sind; die Umgebung bleibt dort bis zum nächsten Promote.</p>
+  <form method="post" action="{{.Data.Path}}/rollback">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <label>Ziel
+      <select name="to">
+        <option value="previous">previous (letzter erfolgreicher Stand)</option>
+        {{range .Data.Deployments}}<option value="{{.ID}}">{{.ID}} · {{.Ref}} · {{.SHA}}</option>{{end}}
+      </select>
+    </label>
+    <button type="submit">Zurücksetzen</button>
+  </form>
+</section>
+
+<section>
+  <h2>Stabile Tags</h2>
+  <table>
+    <tr><th>Tag</th><th>SHA</th><th>Erstellt</th></tr>
+    {{range .Data.Releases}}
+    <tr><td><code>{{.Tag}}</code></td><td><code>{{.SHA}}</code></td><td>{{.CreatedAt}}</td></tr>
+    {{else}}<tr><td colspan="3">Keine stabilen Tags gefunden (nicht jedes Repository hat welche — der Aufruf wird übergangen).</td></tr>{{end}}
+  </table>
+</section>
+
+<section>
+  <h2>Backups</h2>
+  <table>
+    <tr><th>ID</th><th>Volume</th><th>Erstellt</th><th>Größe</th><th></th></tr>
+    {{range .Data.Backups}}
+    <tr>
+      <td><code>{{.ID}}</code></td>
+      <td>{{.Volume}}</td>
+      <td>{{.CreatedAt}}</td>
+      <td>{{.Size}}</td>
+      <td>
+        <form class="inline" method="post" action="{{$.Data.Path}}/backup/restore">
+          <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+          <input type="hidden" name="id" value="{{.ID}}">
+          <label>bestätigen <input type="checkbox" name="confirm"></label>
+          <button type="submit">Wiederherstellen</button>
+        </form>
+      </td>
+    </tr>
+    {{else}}<tr><td colspan="5">Keine Backups.</td></tr>{{end}}
+  </table>
+  <form method="post" action="{{.Data.Path}}/backup">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <button type="submit">Backup erstellen</button>
+  </form>
+</section>
+{{end}}
+{{end}}

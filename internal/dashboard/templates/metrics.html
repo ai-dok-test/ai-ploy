@@ -1,0 +1,111 @@
+{{define "page-title"}}Metriken{{end}}
+{{define "content"}}
+<h1>Metriken</h1>
+
+<p>Zeitraum:
+  {{$res := .Data.Resolution}}
+  <a href="/hosts/{{.HostID}}/metrics?range=24h&amp;resolution={{$res}}">24 Stunden</a> ·
+  <a href="/hosts/{{.HostID}}/metrics?range=7d&amp;resolution={{$res}}">7 Tage</a> ·
+  <a href="/hosts/{{.HostID}}/metrics?range=30d&amp;resolution={{$res}}">30 Tage</a> ·
+  <a href="/hosts/{{.HostID}}/metrics?range=90d&amp;resolution={{$res}}">90 Tage</a>
+</p>
+
+<form method="get" action="/hosts/{{.HostID}}/metrics">
+  <label>Von (RFC 3339, leer: aus dem Zeitraum)
+    <input name="from" value="{{.Data.From}}" maxlength="40">
+  </label>
+  <label>Bis (RFC 3339, leer: jetzt)
+    <input name="to" value="{{.Data.To}}" maxlength="40">
+  </label>
+  <label>Auflösung
+    <select name="resolution">
+      <option value="1m" {{if .Data.OneMDisabled}}disabled{{end}} {{if eq .Data.Resolution "1m"}}selected{{end}}>1 Minute</option>
+      <option value="1h" {{if eq .Data.Resolution "1h"}}selected{{end}}>1 Stunde</option>
+    </select>
+  </label>
+  <button type="submit">Anzeigen</button>
+</form>
+
+{{if .Data.FormErr}}<p class="formerror">{{.Data.FormErr}}</p>{{end}}
+
+{{if not .Data.FormErr}}
+{{if .Data.Err}}<p class="note">{{.Data.Err}}</p>{{end}}
+
+{{if .Data.HostNow}}
+<section>
+  <h2>Host aktuell</h2>
+  <table>
+    <tr><th>Messgröße</th><th>Wert</th></tr>
+    {{range .Data.HostNow}}
+    <tr><td>{{.K}}</td><td>{{.V}}</td></tr>
+    {{end}}
+  </table>
+</section>
+{{end}}
+
+<section>
+  <h2>Host-Verlauf</h2>
+  {{template "svgchart" .Data.HostChart}}
+</section>
+
+{{if .Data.EnvCharts}}
+<section>
+  <h2>Umgebungen</h2>
+  {{range .Data.EnvCharts}}
+  <h3>{{.Label}}</h3>
+  <p>Aktuell: CPU {{.CPU}}, RAM {{.Mem}}</p>
+  {{template "svgchart" .Chart}}
+  {{end}}
+</section>
+{{end}}
+
+{{if .Data.Stats}}
+<section>
+  <h2>Deployments im Zeitraum</h2>
+  <table>
+    <tr><th>Kennzahl</th><th>Wert</th></tr>
+    <tr><td>Gesamt</td><td>{{.Data.Stats.Total}}</td></tr>
+    {{range .Data.Stats.ByState}}<tr><td>Status {{.K}}</td><td>{{.V}}</td></tr>{{end}}
+    <tr><td>Dauer p50</td><td>{{.Data.Stats.P50}}</td></tr>
+    <tr><td>Dauer p95</td><td>{{.Data.Stats.P95}}</td></tr>
+    {{range .Data.Stats.Failures}}<tr><td>Fehler {{.K}}</td><td>{{.V}}</td></tr>{{end}}
+  </table>
+  <h3>Pro Tag</h3>
+  <table>
+    <tr><th>Tag</th><th>Deployments</th></tr>
+    {{range .Data.Stats.PerDay}}<tr><td>{{.K}}</td><td>{{.V}}</td></tr>{{end}}
+  </table>
+  <h3>Pro Umgebung</h3>
+  <table>
+    <tr><th>Umgebung</th><th>Deployments</th></tr>
+    {{range .Data.Stats.PerEnv}}<tr><td>{{.K}}</td><td>{{.V}}</td></tr>{{end}}
+  </table>
+</section>
+{{end}}
+
+{{if .Data.ExportLinks}}
+<section>
+  <h2>Export</h2>
+  <p>{{range .Data.ExportLinks}}<a href="{{.Href}}">{{.Label}}</a> · {{end}}</p>
+</section>
+{{end}}
+{{end}}
+{{end}}
+
+{{define "svgchart"}}
+{{if .Empty}}<p class="note">Keine Daten im Zeitraum.</p>{{else}}
+<svg viewBox="0 0 {{.W}} {{.H}}" role="img" aria-label="{{.Title}}">
+  <title>{{.Title}}</title>
+  <rect x="0" y="0" width="{{.W}}" height="{{.H}}" fill="#ffffff"></rect>
+  <line x1="{{.Left}}" y1="{{.Top}}" x2="{{.Left}}" y2="{{.Bottom}}" stroke="#d8d8d8"></line>
+  <line x1="{{.Left}}" y1="{{.Bottom}}" x2="{{.Right}}" y2="{{.Bottom}}" stroke="#d8d8d8"></line>
+  <line x1="{{.Left}}" y1="{{.Top}}" x2="{{.Right}}" y2="{{.Top}}" stroke="#eeeeee"></line>
+  {{range .Lines}}
+  <polyline fill="none" stroke="{{.Color}}" stroke-width="1.5" points="{{.Points}}"></polyline>
+  {{end}}
+  {{range .Lines}}
+  <text x="20" y="{{.LegendY}}" font-size="10" fill="{{.Color}}">{{.Name}} ({{.Scale}})</text>
+  {{end}}
+</svg>
+{{end}}
+{{end}}

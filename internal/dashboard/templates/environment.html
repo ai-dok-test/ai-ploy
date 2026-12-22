@@ -1,0 +1,158 @@
+{{define "page-title"}}{{.Data.Project}} · {{.Data.Label}}{{end}}
+{{define "content"}}
+<h1>{{.Data.Project}} · {{.Data.Label}}</h1>
+{{if .Data.Branch}}<p class="muted">Branch {{.Data.Branch}}</p>{{end}}
+<p class="muted">Host {{.HostID}} · <a href="{{.Data.Base}}/projects/{{.Data.Project}}">zum Projekt</a>{{if .Data.IsProduction}} · <a href="{{.Data.Base}}/projects/{{.Data.Project}}/production">Produktion</a>{{end}}</p>
+
+<section>
+  <h2>Status</h2>
+  <p>
+    Zustand: <span class="badge {{.Data.StateClass}}" data-poll="{{.Data.PollPath}}" data-poll-text="state">{{.Data.State}}</span>
+    Phase: <span data-poll="{{.Data.PollPath}}" data-poll-text="phase">{{.Data.CurrentPhase}}</span>
+    {{if .Data.Slot}}· Slot {{.Data.Slot}}{{end}}
+    {{if .Data.Pinned}}· <span class="badge warn">gepinnt</span>{{end}}
+    · Zugriff {{.Data.AccessMode}}
+  </p>
+  <p>URL: {{if .Data.URL}}<a href="{{.Data.URL}}">{{.Data.URL}}</a>{{else}}–{{end}}</p>
+  {{if .Data.LastErrorCode}}<p>Fehler: <code data-poll="{{.Data.PollPath}}" data-poll-text="error_code">{{.Data.LastErrorCode}}</code> <span data-poll="{{.Data.PollPath}}" data-poll-text="error_message">{{.Data.LastErrorMessage}}</span></p>{{end}}
+  <form class="inline" method="post" action="{{.Data.Path}}/deploy">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    {{if .Data.IsDev}}<label>Ref <input type="text" name="ref"></label>{{end}}
+    <button type="submit">Deployen</button>
+  </form>
+  <form class="inline" method="post" action="{{.Data.Path}}/rollback">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <button type="submit">Zurücksetzen</button>
+  </form>
+  {{if .Data.RunningDeployment}}
+  <form class="inline" method="post" action="{{.Data.Path}}/cancel">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <input type="hidden" name="deployment" value="{{.Data.RunningDeployment}}">
+    <button type="submit">Abbrechen</button>
+  </form>
+  {{end}}
+  <form class="inline" method="post" action="{{.Data.Path}}/destroy">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    {{if .Data.DestroyConfirm}}<label>Namen bestätigen <input type="text" name="confirm"></label>{{end}}
+    <button type="submit">Zerstören</button>
+  </form>
+</section>
+
+<section>
+  <h2>Deployments</h2>
+  <table>
+    <tr><th>ID</th><th>State</th><th>Phase</th><th>Ref</th><th>SHA</th><th>Gestartet</th><th>Fehler</th></tr>
+    {{range .Data.Deployments}}
+    <tr>
+      <td><code>{{.ID}}</code></td>
+      <td><span class="badge {{.StateClass}}">{{.State}}</span></td>
+      <td>{{.Phase}}</td>
+      <td>{{.Ref}}</td>
+      <td><code>{{.SHA}}</code></td>
+      <td>{{.StartedAt}}</td>
+      <td>{{if .Error}}<code>{{.Error}}</code>{{end}}</td>
+    </tr>
+    {{else}}<tr><td colspan="7">Keine Deployments.</td></tr>{{end}}
+  </table>
+</section>
+
+<section>
+  <h2>Logs</h2>
+  <form class="inline" method="get" action="{{.Data.Path}}">
+    <label>Dienst <input type="text" name="service" value="{{.Data.Logs.Service}}"></label>
+    <label>Zeilen (tail) <input type="text" name="tail" value="{{.Data.Logs.Tail}}"></label>
+    <button type="submit">Aktualisieren</button>
+  </form>
+  <p><a href="{{.Data.Logs.DownloadURL}}">Herunterladen</a></p>
+  {{if .Data.Logs.Note}}<p class="flash info">{{.Data.Logs.Note}}</p>{{end}}
+  <pre>{{.Data.Logs.Text}}</pre>
+</section>
+
+<section>
+  <h2>Secrets</h2>
+  <table>
+    <tr><th>Name</th><th></th></tr>
+    {{range .Data.Secrets}}
+    <tr>
+      <td><code>{{.}}</code></td>
+      <td>
+        <form class="inline" method="post" action="{{$.Data.Path}}/secrets/delete">
+          <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+          <input type="hidden" name="key" value="{{.}}">
+          <button type="submit">Löschen</button>
+        </form>
+      </td>
+    </tr>
+    {{else}}<tr><td colspan="2">Keine Secrets.</td></tr>{{end}}
+  </table>
+  <form method="post" action="{{.Data.Path}}/secrets">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <label>Schlüssel (GROSSER_NAME) <input type="text" name="key"></label>
+    <label>Wert <input type="password" name="value" autocomplete="new-password"></label>
+    <button type="submit">Speichern</button>
+  </form>
+  <p class="muted">Die Werte werden nach dem Speichern nie wieder angezeigt (nur die Namen stehen in der Tabelle).</p>
+</section>
+
+<section>
+  <h2>Zugriffsschutz</h2>
+  <form method="post" action="{{.Data.Path}}/access">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <label>Modus
+      <select name="access_mode">
+        <option value="lan">lan (nur LAN, kein Passwort)</option>
+        <option value="token">token (Passwort)</option>
+        {{if .Data.IsProduction}}<option value="public">public (ohne Schutz)</option>{{end}}
+      </select>
+    </label>
+    <label>Passwort (leer: es wird erzeugt und einmal angezeigt) <input type="password" name="access_password" autocomplete="new-password"></label>
+    <button type="submit">Setzen</button>
+  </form>
+</section>
+
+{{if .Data.BackupsAvailable}}
+<section>
+  <h2>Backups</h2>
+  <table>
+    <tr><th>ID</th><th>Volume</th><th>Erstellt</th><th>Größe</th><th></th></tr>
+    {{range .Data.Backups}}
+    <tr>
+      <td><code>{{.ID}}</code></td>
+      <td>{{.Volume}}</td>
+      <td>{{.CreatedAt}}</td>
+      <td>{{.Size}}</td>
+      <td>
+        <form class="inline" method="post" action="{{$.Data.Path}}/backup/restore">
+          <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+          <input type="hidden" name="id" value="{{.ID}}">
+          <label>bestätigen <input type="checkbox" name="confirm"></label>
+          <button type="submit">Wiederherstellen</button>
+        </form>
+      </td>
+    </tr>
+    {{else}}<tr><td colspan="5">Keine Backups.</td></tr>{{end}}
+  </table>
+  <form method="post" action="{{.Data.Path}}/backup">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <button type="submit">Backup erstellen</button>
+  </form>
+</section>
+{{end}}
+
+<section>
+  <h2>Weitere Umgebung anlegen</h2>
+  <form method="post" action="{{.Data.Base}}/projects/{{.Data.Project}}/environments">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <label>Art
+      <select name="kind">
+        <option value="dev">dev</option>
+        <option value="preview">preview</option>
+        <option value="beta">beta</option>
+      </select>
+    </label>
+    <label>Branch (nur dev, optional) <input type="text" name="branch"></label>
+    <button type="submit">Anlegen</button>
+  </form>
+  <p class="muted">Produktion wird über die <a href="{{.Data.Base}}/projects/{{.Data.Project}}/production">Produktionsseite</a> angelegt.</p>
+</section>
+{{end}}

@@ -1,0 +1,17 @@
+/* pages-a.css — lane H-a (hosts, overview, project, environment, production).
+   Only what static.css does not carry yet; every page works without this
+   file as well (the plain .badge / default styles apply). No inline styles
+   anywhere — CSP: style-src 'self'. */
+
+.badge.ok   { border-color: var(--ok-fg);   color: var(--ok-fg);   background: var(--ok-bg); }
+.badge.err  { border-color: var(--err-fg);  color: var(--err-fg);  background: var(--err-bg); }
+.badge.warn { border-color: var(--warn-fg); color: var(--warn-fg); background: var(--warn-bg); }
+
+p.muted, span.muted, td.muted, div.muted {
+  color: var(--muted);
+  font-size: .9rem;
+}
+
+/* Compact controls inside the inline action forms of the tables. */
+form.inline label { display: inline-block; margin: 0 .5rem 0 0; }
+form.inline label input { display: inline-block; width: 10rem; }

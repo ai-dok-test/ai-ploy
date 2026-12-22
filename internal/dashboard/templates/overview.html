@@ -1,0 +1,69 @@
+{{define "page-title"}}Projekte{{end}}
+{{define "content"}}
+<h1>Projekte – Host {{.HostID}}</h1>
+{{if .Data.Note}}<p class="flash info">{{.Data.Note}}</p>{{end}}
+{{range .Data.Projects}}
+<section>
+  <h2><a href="{{.Base}}/projects/{{.Name}}">{{.Name}}</a> <span class="badge {{.StateClass}}">{{.State}}</span></h2>
+  <p class="muted">{{.RepoURL}} · Standard-Branch {{.DefaultBranch}} · Compose {{.ComposePath}}</p>
+  <table>
+    <tr><th>Umgebung</th><th>Status</th><th>URL</th><th>Ref / SHA</th><th>Drift</th><th>Letzter Fehler</th><th>Aktionen</th></tr>
+    {{if not .Envs}}<tr><td colspan="7">Keine Umgebungen.</td></tr>{{end}}
+    {{range .Envs}}
+    <tr>
+      <td><a href="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}">{{.Label}}</a>{{if .Branch}} <span class="muted">{{.Branch}}</span>{{end}}</td>
+      <td><span class="badge {{.StateClass}}">{{.State}}</span>{{if .Slot}} <span class="muted">Slot {{.Slot}}</span>{{end}}{{if .IsProduction}}{{if .UpdateAvailable}} <span class="badge warn">Update verfügbar</span>{{end}}{{end}}</td>
+      <td>{{if .URL}}<a href="{{.URL}}">{{.URL}}</a>{{else}}–{{end}}</td>
+      <td>{{if .CurrentSHA}}<span class="muted">{{.CurrentRef}}</span> <code>{{.CurrentSHA}}</code>{{else}}–{{end}}{{if .DesiredSHA}} → <span class="muted">{{.DesiredRef}}</span> <code>{{.DesiredSHA}}</code>{{end}}</td>
+      <td>{{if .Drift}}<span class="badge warn">Drift</span>{{else}}–{{end}}</td>
+      <td>{{if .LastErrorCode}}<code>{{.LastErrorCode}}</code> {{.LastErrorMessage}}{{else}}–{{end}}</td>
+      <td>
+        {{if .CanDeploy}}
+        <form class="inline" method="post" action="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}/deploy">
+          <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+          <label>Ref <input type="text" name="ref"></label>
+          <button type="submit">Deployen</button>
+        </form>
+        {{end}}
+        {{if .CanTrigger}}
+        <form class="inline" method="post" action="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}/deploy">
+          <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+          <button type="submit">Auslösen</button>
+        </form>
+        {{end}}
+        <form class="inline" method="post" action="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}/rollback">
+          <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+          <button type="submit">Zurücksetzen</button>
+        </form>
+        {{if .RunningDeployment}}
+        <form class="inline" method="post" action="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}/cancel">
+          <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+          <input type="hidden" name="deployment" value="{{.RunningDeployment}}">
+          <button type="submit">Abbrechen</button>
+        </form>
+        {{end}}
+        <form class="inline" method="post" action="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}/destroy">
+          <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+          {{if .DestroyConfirm}}<label>Namen bestätigen <input type="text" name="confirm"></label>{{end}}
+          <button type="submit">Zerstören</button>
+        </form>
+      </td>
+    </tr>
+    {{end}}
+  </table>
+</section>
+{{else}}
+<p>Keine Projekte auf diesem Host.</p>
+{{end}}
+<section>
+  <h2>Projekt anlegen</h2>
+  <form method="post" action="{{.Data.Base}}/projects">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <label>Name <input type="text" name="name" required pattern="[a-z0-9]([a-z0-9-]*[a-z0-9])?"></label>
+    <label>Repository (repo_url) <input type="text" name="repo_url" required></label>
+    <label>Standard-Branch <input type="text" name="default_branch"></label>
+    <label>Compose-Pfad <input type="text" name="compose_path"></label>
+    <button type="submit">Anlegen</button>
+  </form>
+</section>
+{{end}}

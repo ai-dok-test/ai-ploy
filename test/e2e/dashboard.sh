@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Dashboard end-to-end test (phase D, OPS-09/SEC-17; spec 07 §2, §3, §7).
+# Runs on the hosting host as root against the live dashboard behind Caddy
+# (https://ai-ploy.<domain>, mTLS with a platform client certificate in
+# AIPLOY_CLIENT_CERT/AIPLOY_CLIENT_KEY, as in full-function.sh).
+#
+#   headers and cookies, CSRF and Origin, generic login error, session,
+#   every page for the local host and one attached host (sweep), the
+#   marker test over all pages, settings save through the form, a guarded
+#   switch started and reverted through the forms, password change,
+#   lockout and recovery with a setup code, the per-address login limit.
+#
+# The operator's password is read from AIPLOY_DASHBOARD_PASSWORD_FILE
+# (0600); after the run the account has the password written to
+# AIPLOY_DASHBOARD_PASSWORD_OUT (so a changed password is not lost).
+# Result: PASS/FAIL lines and a summary; exit != 0 on FAIL.
+set -uo pipefail
+DOMAIN=$(awk -F': ' '/^domain:/{print $2}' /etc/aiploy/config.yaml)
+CA_DIR=$(awk -F': ' '/^ca_dir:/{print $2}' /etc/aiploy/config.yaml)
+ROOT="$CA_DIR/root.crt"
+BASE="https://ai-ploy.$DOMAIN"
+API=http://127.0.0.1:8080/v1
+OPER=$(awk '/^operator:/{print $2}' /var/lib/aiploy/bootstrap-tokens.txt)
+CERT=${AIPLOY_CLIENT_CERT:-}; KEY=${AIPLOY_CLIENT_KEY:-}
+USER_NAME=${AIPLOY_DASHBOARD_USER:-admin}
+PWFILE=${AIPLOY_DASHBOARD_PASSWORD_FILE:-}
+OUTFILE=${AIPLOY_DASHBOARD_PASSWORD_OUT:-}
+PASS=0; FAIL=0
+ok(){ echo "PASS  $*"; PASS=$((PASS+1)); }
+bad(){ echo "FAIL  $*"; FAIL=$((FAIL+1)); }
+info(){ echo "   $*"; }
+expect(){ [ "$1" = "$2" ] && ok "$3" || bad "$3 (got $1, want $2)"; }
+
+[ -n "$CERT" ] && [ -n "$KEY" ] || { echo "AIPLOY_CLIENT_CERT/AIPLOY_CLIENT_KEY are required"; exit 2; }
+[ -n "$PWFILE" ] && [ -f "$PWFILE" ] || { echo "AIPLOY_DASHBOARD_PASSWORD_FILE (0600) with the dashboard password is required"; exit 2; }
+J=$(mktemp); D=$(mktemp -d); trap 'rm -f "$J"; rm -rf "$D"' EXIT
+# Every request goes through Caddy; the cookie jar carries the session.
+req(){ curl -sS --cacert "$ROOT" --cert "$CERT" --key "$KEY" --max-time 20 \
+  --resolve "ai-ploy.$DOMAIN:443:127.0.0.1" -b "$J" -c "$J" "$@"; }
+code(){ req -o /dev/null -w '%{http_code}' "$@"; }
+csrf(){ # the session's CSRF token from the last rendered page (or the pre-session cookie)
+  if [ -f "$D/page" ] && grep -q 'name="_csrf"' "$D/page"; then
+    sed -n 's/.*name="_csrf" value="\([^"]*\)".*/\1/p' "$D/page" | head -1
+  else
+    awk '$6=="__Host-aiploy_csrf"{print $7}' "$J"
+  fi
+}
+form(){ # form URL key=value … -> posts the form with the CSRF token and the right Origin
+  local url=$1; shift
+  local args=(--data-urlencode "_csrf=$(csrf)")
+  local kv; for kv in "$@"; do args+=(--data-urlencode "$kv"); done
+  req -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BASE" "${args[@]}" "$url"
+}
+page(){ # page URL -> stores the body in $D/page, prints the code
+  req -o "$D/page" -w '%{http_code}' "$1"
+}
+login(){ # password -> code
+  : > "$D/page"
+  local c; c=$(awk '$6=="__Host-aiploy_csrf"{print $7}' "$J")
+  req -o "$D/page" -w '%{http_code}' -X POST -H "Origin: $BASE" --data-urlencode "_csrf=$c" \
+    --data-urlencode "username=$USER_NAME" --data-urlencode "password=$1" "$BASE/login"
+}
+
+echo "== Kopfzeilen, Cookies, Umleitung"
+C=$(req -D "$D/h" -o "$D/page" -w '%{http_code}' "$BASE/login"); expect "$C" 200 "login page"
+grep -qi '^content-security-policy: default-src '"'"'none'"'"'; style-src '"'"'self'"'"'; script-src '"'"'self'"'"'; img-src '"'"'self'"'"' data:; frame-ancestors '"'"'none'"'"'; base-uri '"'"'none'"'"'; form-action '"'"'self'"'"' https://github.com; connect-src '"'"'self'"'"'$' "$D/h" && ok "CSP exact (with connect-src)" || bad "CSP header differs"
+for h in "x-frame-options: DENY" "referrer-policy: no-referrer" "x-content-type-options: nosniff" "cache-control: no-store"; do
+  grep -qi "^$h" "$D/h" && ok "header ${h%%:*}" || bad "header missing: $h"
+done
+grep -qi '^set-cookie: __Host-aiploy_csrf=.*; Path=/; HttpOnly; Secure; SameSite=Lax' "$D/h" && ok "pre-session cookie __Host-aiploy_csrf (Secure, HttpOnly, Lax, Path=/, no Domain)" || bad "pre-session cookie flags"
+grep -ci "domain=" "$D/h" | grep -q '^0$' && ok "no cookie carries a Domain" || bad "a cookie carries a Domain attribute"
+grep -qi '<script>[^<]' "$D/page" && bad "inline script in the login page" || ok "no inline script"
+grep -qi ' style=' "$D/page" && bad "inline style in the login page" || ok "no inline style"
+C=$(req -o /dev/null -w '%{http_code} %{redirect_url}' "$BASE/hosts/local"); expect "$C" "303 $BASE/login" "unauthenticated request redirects to /login"
+
+echo "== Login: CSRF, Origin, generische Meldung"
+C=$(req -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BASE" --data-urlencode "username=$USER_NAME" --data-urlencode "password=$(cat "$PWFILE")" "$BASE/login"); expect "$C" 403 "login without CSRF token refused"
+C=$(req -o /dev/null -w '%{http_code}' -X POST -H "Origin: https://evil.example" --data-urlencode "_csrf=$(csrf)" --data-urlencode "username=$USER_NAME" --data-urlencode "password=x" "$BASE/login"); expect "$C" 403 "login with a foreign Origin refused"
+C=$(login "definitely-wrong-password"); expect "$C" 200 "wrong password stays on the login page"
+grep -q "Anmeldung fehlgeschlagen" "$D/page" && ok "generic failure message" || bad "no generic failure message"
+C=$(login "$(cat "$PWFILE")"); expect "$C" "303" "login with the correct password"
+grep -q "aiploy_session" "$J" && ok "session cookie set" || bad "no session cookie"
+grep -q "aiploy_csrf" "$J" && bad "pre-session cookie survived the login" || ok "pre-session cookie deleted"
+
+echo "== Seiten-Sweep (lokal + angebundener Host) und Marker-Test"
+MARKER="dash-e2e-marker-$(date +%s)"
+PROJ=$(curl -sS -H "Authorization: Bearer $OPER" "$API/projects" | python3 -c "import json,sys; ps=[p['name'] for p in json.load(sys.stdin)['projects']]; print(ps[0] if ps else '')")
+ENVS=""
+[ -n "$PROJ" ] && ENVS=$(curl -sS -H "Authorization: Bearer $OPER" "$API/projects/$PROJ" | python3 -c "import json,sys; print(' '.join(e['env'] for e in json.load(sys.stdin)['project']['environments']))")
+[ -n "$PROJ" ] && curl -sS -o /dev/null -X PUT -H "Authorization: Bearer $OPER" -H 'Content-Type: application/json' -d "{\"secrets\":{\"E2E_MARKER\":\"$MARKER\"}}" "$API/projects/$PROJ/environments/dev/secrets"
+HOSTID=$(curl -sS -H "Authorization: Bearer $OPER" "$API/hosts" | python3 -c "import json,sys; hs=json.load(sys.stdin)['hosts']; print(hs[0]['id'] if hs else '')")
+PAGES=(/hosts /hosts/local /hosts/local/tokens /hosts/local/mtls /hosts/local/github-app /hosts/local/settings /hosts/local/settings/pending /hosts/local/logs /hosts/local/audit /hosts/local/metrics /account)
+[ -n "$PROJ" ] && { PAGES+=("/hosts/local/projects/$PROJ" "/hosts/local/projects/$PROJ/production"); for e in $ENVS; do PAGES+=("/hosts/local/projects/$PROJ/environments/$e"); done; }
+[ -n "$HOSTID" ] && PAGES+=("/hosts/$HOSTID" "/hosts/$HOSTID/tokens" "/hosts/$HOSTID/mtls" "/hosts/$HOSTID/logs" "/hosts/$HOSTID/audit" "/hosts/$HOSTID/metrics")
+LEAK=0
+for p in "${PAGES[@]}"; do
+  C=$(page "$BASE$p"); expect "$C" 200 "page $p"
+  grep -q "$MARKER" "$D/page" && { bad "marker found in $p"; LEAK=1; }
+  grep -qi '<script>[^<]' "$D/page" && bad "inline script in $p"
+  grep -Eo 'href="/[^"]*"' "$D/page" | sed -E 's/href="([^"]*)"/\1/' | grep -v "^/static/\|^/logout$" | sort -u > "$D/links"
+done
+[ "$LEAK" = 0 ] && ok "marker test: the secret value appears in no page" || bad "marker leaked"
+[ -n "$PROJ" ] && curl -sS -o /dev/null -X PUT -H "Authorization: Bearer $OPER" -H 'Content-Type: application/json' -d '{"secrets":{"E2E_MARKER":null}}' "$API/projects/$PROJ/environments/dev/secrets"
+C=$(page "$BASE/hosts/local/does-not-exist"); expect "$C" 404 "unknown project answers 404"
+C=$(page "$BASE/hosts/local/projects/%2e%2e"); [ "$C" = 404 ] || [ "$C" = 400 ] && ok "dot segment in the path refused ($C)" || bad "dot segment answered $C"
+
+echo "== Einstellungen über das Formular, bewachter Wechsel über die Formulare"
+page "$BASE/hosts/local/settings" >/dev/null
+C=$(form "$BASE/hosts/local/settings/save" "monitor_interval_sec=31"); expect "$C" 303 "save runtime setting"
+V=$(curl -sS -H "Authorization: Bearer $OPER" "$API/settings" | python3 -c "import json,sys; s=[x for x in json.load(sys.stdin)['settings'] if x['key']=='monitor_interval_sec'][0]; print(s['value'], s['source'])")
+expect "$V" "31 database" "setting saved through the dashboard (31, source database)"
+page "$BASE/hosts/local/settings" >/dev/null
+C=$(form "$BASE/hosts/local/settings/save" "monitor_interval_sec=30"); expect "$C" 303 "setting set back"
+C=$(form "$BASE/hosts/local/settings/save" "monitor_interval_sec=1"); expect "$C" 303 "invalid value refused (redirect with a flash, nothing changed)"
+V=$(curl -sS -H "Authorization: Bearer $OPER" "$API/settings" | python3 -c "import json,sys; s=[x for x in json.load(sys.stdin)['settings'] if x['key']=='monitor_interval_sec'][0]; print(s['value'])"); expect "$V" 30 "invalid value changed nothing"
+page "$BASE/hosts/local/settings" >/dev/null
+C=$(form "$BASE/hosts/local/settings/proxy" "tls_mode=acme" "acme_email=ops@$DOMAIN" "confirm_seconds=120"); expect "$C" 303 "guarded switch started through the form"
+sleep 1
+P=$(curl -sS -H "Authorization: Bearer $OPER" "$API/settings/pending" | python3 -c "import json,sys; print('yes' if json.load(sys.stdin).get('pending') else 'no')")
+expect "$P" yes "switch is pending"
+# The pending page is reached through the switched configuration (the marker
+# is stamped by Caddy); the form confirms WITHOUT sending the generation.
+# Here the switch cannot succeed on a LAN host: the pending page may be
+# unreachable, so the revert goes over the loopback API (the drill of the
+# guarded switch covers the confirmation through Caddy).
+RC=$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $OPER" "$API/settings/pending/revert"); expect "$RC" 200 "pending switch reverted"
+P=$(curl -sS -H "Authorization: Bearer $OPER" "$API/settings/pending" | python3 -c "import json,sys; print('yes' if json.load(sys.stdin).get('pending') else 'no')"); expect "$P" no "nothing pending after the revert"
+
+echo "== Konto: Passwort ändern, überall abmelden"
+NEWPW="changed-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')-pw"
+page "$BASE/account" >/dev/null
+C=$(form "$BASE/account/password" "old_password=$(cat "$PWFILE")" "new_password=$NEWPW"); expect "$C" 303 "password changed through the form"
+C=$(login "$NEWPW"); expect "$C" 303 "login with the new password"
+if [ -n "$OUTFILE" ]; then umask 077; printf '%s\n' "$NEWPW" > "$OUTFILE"; fi
+page "$BASE/account" >/dev/null
+C=$(form "$BASE/account/logout-all"); expect "$C" 303 "logout everywhere"
+C=$(req -o /dev/null -w '%{http_code}' "$BASE/account"); expect "$C" 303 "session ended after logout everywhere"
+
+echo "== Sperre nach 5 Fehlversuchen und Wiederherstellung mit Setup-Code"
+for i in 1 2 3 4 5; do login "wrong-password-$i" >/dev/null; done
+C=$(login "$NEWPW"); expect "$C" 200 "correct password refused while the account is locked"
+grep -q "Anmeldung fehlgeschlagen" "$D/page" && ok "lockout shows the generic message" || bad "lockout message differs"
+CODE=$(aiployd operator setup-code | awk '/^dsc_/{print $1}')
+[ -n "$CODE" ] && ok "setup code minted on the host" || bad "no setup code"
+C=$(form "$BASE/setup" "code=$CODE" "username=$USER_NAME" "password=$NEWPW"); expect "$C" 303 "password reset with the setup code while locked"
+C=$(login "$NEWPW"); expect "$C" 303 "login works immediately after the reset"
+C=$(form "$BASE/setup" "code=$CODE" "username=$USER_NAME" "password=$NEWPW"); expect "$C" 401 "the setup code cannot be used twice"
+
+echo "== Limit pro Adresse (10/min) auf /login"
+for i in 1 2 3 4 5 6 7 8 9 10 11; do login "x" >/dev/null; done
+C=$(login "x"); expect "$C" 429 "11th login attempt from the address is rate limited"
+
+echo
+echo "DASHBOARD: $PASS passed, $FAIL failed"
+[ "$FAIL" = 0 ]

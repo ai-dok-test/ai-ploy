@@ -1,0 +1,48 @@
+{{define "page-title"}}Hosts{{end}}
+{{define "content"}}
+<h1>Hosts</h1>
+<p class="muted">Die lokale Installation ist immer dabei (<code>local</code>); jeder weitere Host ist eine eigenständige Installation mit eigenem Root und eigenem Operator-Token (spec 07 §4.7).</p>
+{{if .Data.ManagerNote}}<p class="banner warning">{{.Data.ManagerNote}}</p>{{end}}
+<table>
+  <tr><th>Name</th><th>Domain</th><th>Erreichbar</th><th>Zuletzt geprüft</th><th>Fehler</th><th>Aktionen</th></tr>
+  {{if not .Data.Hosts}}<tr><td colspan="6">Keine angebundenen Hosts.</td></tr>{{end}}
+  {{range .Data.Hosts}}
+  <tr>
+    <td><a href="/hosts/{{.ID}}">{{.Name}}</a> <code>{{.ID}}</code>{{if .MTLS}} <span class="badge">mTLS</span>{{end}}</td>
+    <td>{{.Domain}}</td>
+    <td>{{if .Reachable}}<span class="badge ok">erreicht</span>{{else}}<span class="badge err">nicht erreicht</span>{{end}}</td>
+    <td>{{.LastCheckAt}}</td>
+    <td>{{.Error}}</td>
+    <td>
+      <form class="inline" method="post" action="/hosts/{{.ID}}/check">
+        <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+        <button type="submit">Prüfen</button>
+      </form>
+      <form class="inline" method="post" action="/hosts/{{.ID}}/detach">
+        <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+        <label>Namen bestätigen <input type="text" name="confirm"></label>
+        <button type="submit">Ablösen</button>
+      </form>
+    </td>
+  </tr>
+  {{end}}
+</table>
+<section>
+  <h2>Host anbinden</h2>
+  <p class="banner warning">{{.Data.Warning}}</p>
+  <form method="post" action="/hosts/attach">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <label>Host-Zeile des Installers (aiploy-host: …)
+      <input type="text" name="line" placeholder="aiploy-host: domain=… api=https://api.… fingerprint=sha256:… operator=…">
+    </label>
+    <p class="muted">Entweder die Host-Zeile — oder die Einzelfelder:</p>
+    <label>Name <input type="text" name="name"></label>
+    <label>Domain <input type="text" name="domain" placeholder="host.example.net"></label>
+    <label>CA-Fingerabdruck <input type="text" name="ca_fingerprint" placeholder="sha256:…"></label>
+    <label>Operatortoken <input type="password" name="operator_token" autocomplete="new-password"></label>
+    <label>Enrollment-Token (optional, wenn der Host Client-Zertifikate verlangt) <input type="password" name="enroll_token" autocomplete="new-password"></label>
+    <button type="submit">Anbinden</button>
+  </form>
+  <p class="muted">Das eingefügte Operatortoken wird nach dem Anbinden nicht gespeichert — bitte auf dem Host widerrufen.</p>
+</section>
+{{end}}

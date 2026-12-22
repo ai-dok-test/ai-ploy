@@ -1,0 +1,34 @@
+{{define "page-title"}}Logs{{end}}
+{{define "content"}}
+<h1>Plattform-Logs</h1>
+
+<form method="get" action="/hosts/{{.HostID}}/logs">
+  <label>Quelle
+    <select name="source">
+      {{$cur := .Data.Source}}
+      {{range .Data.Sources}}
+      <option value="{{.}}" {{if eq . $cur}}selected{{end}}>{{.}}</option>
+      {{end}}
+    </select>
+  </label>
+  <label>Seit (Dauer wie 24h oder RFC-3339-Zeit, leer: letzte 24 Stunden)
+    <input name="since" value="{{.Data.Since}}" maxlength="64">
+  </label>
+  <label>Zeilen (max. 5000)
+    <input name="tail" inputmode="numeric" value="{{.Data.Tail}}" maxlength="6">
+  </label>
+  <button type="submit">Anzeigen</button>
+</form>
+
+{{if .Data.FormErr}}<p class="formerror">{{.Data.FormErr}}</p>{{end}}
+
+{{if and (not .Data.FormErr) (not .Data.Err)}}
+<p>
+  <a href="/hosts/{{.HostID}}/logs/download?source={{.Data.Source}}&amp;since={{.Data.Since}}&amp;tail={{.Data.Tail}}">Herunterladen</a>
+</p>
+{{if .Data.Truncated}}<p class="note">Ausgabe wurde gekürzt (Limit erreicht).</p>{{end}}
+<pre>{{.Data.Logs}}</pre>
+{{else if .Data.Err}}
+<p class="note">{{.Data.Err}}</p>
+{{end}}
+{{end}}
