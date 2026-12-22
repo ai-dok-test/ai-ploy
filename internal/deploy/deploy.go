@@ -26,11 +26,21 @@ import (
 	"aiploy/internal/egress"
 	"aiploy/internal/policy"
 	"aiploy/internal/proxy"
+	"aiploy/internal/settings"
 	"aiploy/internal/store"
 )
 
 type Manager struct {
-	cfg        config.Config
+	cfg config.Config
+	// set holds the live configuration (phase D); nil keeps the start-up
+	// copy (the tests build Manager{cfg: …} literals). Runtime settings
+	// are read through Cfg(), which returns one atomically swapped
+	// snapshot when a manager is attached.
+	set *settings.Manager
+	// after returns the wake-up channel of a loop. The default is
+	// time.After; the tests replace it to drive the next pass
+	// deterministically (a fake clock).
+	after      func(time.Duration) <-chan time.Time
 	st         *store.Store
 	locks      map[string]*sync.Mutex
 	mu         sync.Mutex
@@ -44,16 +54,35 @@ type Manager struct {
 }
 
 func NewManager(cfg config.Config, st *store.Store) *Manager {
-	m := &Manager{
+	return &Manager{
 		cfg:         cfg,
+		after:       time.After,
 		st:          st,
 		locks:       map[string]*sync.Mutex{},
 		cancels:     newCancelRegistry(),
 		monCounters: newMonitorState(),
 	}
-	// The quota loop reads the configured interval from the first tick on.
-	m.publishVolumeInterval()
-	return m
+}
+
+// Cfg returns the configuration a pass uses: one atomically swapped
+// snapshot when a settings manager is attached, the start-up copy
+// otherwise.
+func (m *Manager) Cfg() config.Config {
+	if m.set != nil {
+		return m.set.Get().Config()
+	}
+	return m.cfg
+}
+
+// UseSettings attaches the live configuration. Called once at daemon
+// start, before the loops run.
+func (m *Manager) UseSettings(set *settings.Manager) { m.set = set }
+
+// ReloadProxy renders and loads the proxy configuration from the current
+// snapshot. Every pass reloads through this helper (Pass 3 adds the
+// pending guarded-switch logic here).
+func (m *Manager) ReloadProxy() error {
+	return proxy.ReloadFromStore(m.Cfg(), m.st)
 }
 
 // gitLock returns the mutex of a checkout directory. Every git command that
@@ -559,6 +588,11 @@ func (m *Manager) RunDeployment(depID string) {
 	if !ok {
 		return
 	}
+	// One deployment is one pass (phase D): the runtime settings are read
+	// from the snapshot once at the start and stay fixed for the whole
+	// pipeline — a setting changed while the deployment runs takes effect
+	// in the next pass.
+	cfg := m.Cfg()
 	// Every interruptible command of the pipeline is bound to this context.
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancels.register(depID, cancel)
@@ -592,7 +626,7 @@ func (m *Manager) RunDeployment(depID string) {
 		return
 	}
 	if n == 0 {
-		m.abortDeployment(&dep, store.Environment{}, false, nil)
+		m.abortDeployment(cfg, &dep, store.Environment{}, false, nil)
 		return
 	}
 	proj, ok := m.st.ProjectByName(dep.Project)
@@ -643,7 +677,7 @@ func (m *Manager) RunDeployment(depID string) {
 				// teardown it runs the old version, so the rules of the
 				// last good deployment go back immediately (instead of
 				// waiting for the loop pass).
-				m.egressRestoreLastGood(&origEnv)
+				m.egressRestoreLastGood(cfg, &origEnv)
 			}
 			if origEnv.State == envStateReady && origEnv.Port > 0 {
 				cur, ok := m.st.EnvironmentByBranch(dep.Project, dep.Env, dep.Branch)
@@ -695,7 +729,7 @@ func (m *Manager) RunDeployment(depID string) {
 	// defaults to the message of the deployment.
 	fail := func(code, msg, details string, envMsg ...string) bool {
 		if !failDeployment(m.st, &dep, code, msg, details) {
-			m.abortDeployment(&dep, origEnv, stackTouched, bg)
+			m.abortDeployment(cfg, &dep, origEnv, stackTouched, bg)
 			return false
 		}
 		em := msg
@@ -904,7 +938,7 @@ func (m *Manager) RunDeployment(depID string) {
 	// stack. An environment whose named volume is over its quota gets no new
 	// deployment (C4); an egress allowlist that cannot be enforced (missing
 	// ipset for hostname entries) fails the deployment closed (C3).
-	if qerr := m.checkVolumeQuotas(ctx, &proj, &env, &mf); qerr != nil {
+	if qerr := m.checkVolumeQuotas(ctx, cfg, &proj, &env, &mf); qerr != nil {
 		code := "volume_quota_exceeded"
 		if errors.Is(qerr, errInvalidQuotaManifest) {
 			code = "invalid_manifest"
@@ -912,7 +946,7 @@ func (m *Manager) RunDeployment(depID string) {
 		fail(code, qerr.Error(), "")
 		return
 	}
-	if eerr := m.egressPreflight(&mf); eerr != nil {
+	if eerr := m.egressPreflight(cfg, &mf); eerr != nil {
 		// Allowlist problems are typed (invalid_egress_rule /
 		// egress_rule_protected); everything else is tooling
 		// (egress_unavailable). Both fail the deployment closed before the
@@ -1024,7 +1058,7 @@ func (m *Manager) RunDeployment(depID string) {
 	// serving slot of a blue-green deployment is never narrowed before the
 	// switch; a failure is logged (the preflight proved the tooling exists,
 	// the reconciliation loop retries within one interval).
-	if eerr := m.egressReconcilePreHealth(&env, sha); eerr != nil {
+	if eerr := m.egressReconcilePreHealth(cfg, &env, sha); eerr != nil {
 		log.Printf("deployment %s: egress rules for %s/%s (pre-health): %v", dep.ID, dep.Project, dep.Env, eerr)
 	}
 
@@ -1100,7 +1134,7 @@ func (m *Manager) RunDeployment(depID string) {
 			env.Port = portNum
 			env.WebService = mf.Service
 			_ = m.st.UpdateEnvironment(env)
-			_ = proxy.ReloadFromStore(m.cfg, m.st)
+			_ = m.ReloadProxy()
 		}
 		// In the blue-green mode the old slot keeps serving: the route is
 		// not touched and the new slot is removed by the failure path.
@@ -1145,7 +1179,7 @@ func (m *Manager) RunDeployment(depID string) {
 		return
 	}
 	if rows == 0 {
-		m.abortDeployment(&dep, origEnv, stackTouched, bg)
+		m.abortDeployment(cfg, &dep, origEnv, stackTouched, bg)
 		return
 	}
 
@@ -1175,7 +1209,7 @@ func (m *Manager) RunDeployment(depID string) {
 	target.LastErrorMessage = ""
 	_ = m.st.UpdateEnvironment(target)
 	_ = m.st.UpdateProjectState(proj.Name, "active")
-	if rerr := proxy.ReloadFromStore(m.cfg, m.st); rerr != nil {
+	if rerr := m.ReloadProxy(); rerr != nil {
 		// Stack is running; record the Caddy reload error on the deployment, do not count it as failure.
 		dep.ErrorDetails = fmt.Sprintf("proxy reload failed: %v", rerr)
 		_, _ = m.st.FinishDeployment(dep, stateSucceeded)
@@ -1191,7 +1225,7 @@ func (m *Manager) RunDeployment(depID string) {
 	// stale jump of the old slot's subnet goes with the teardown instead of
 	// lingering for a loop interval. The preflight ran before the build, so
 	// a failure here is logged and retried by the reconciliation loop.
-	if eerr := m.egressReconcileEnv(&target); eerr != nil {
+	if eerr := m.egressReconcileEnvWith(cfg, &target); eerr != nil {
 		log.Printf("deployment %s: egress rules for %s/%s: %v", dep.ID, dep.Project, dep.Env, eerr)
 	}
 }

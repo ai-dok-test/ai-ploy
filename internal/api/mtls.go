@@ -63,7 +63,7 @@ func (s *Server) enrollRateOK(w http.ResponseWriter, r *http.Request) bool {
 // requireMTLS answers 409 mtls_disabled while mtls_mode is off: no mTLS
 // endpoint is live then, not even read-only ones.
 func requireMTLS(w http.ResponseWriter, s *Server) bool {
-	if !s.cfg.MTLSEnabled() {
+	if !s.Cfg().MTLSEnabled() {
 		writeErr(w, 409, "mtls_disabled", "mTLS is disabled on this platform (mtls_mode: off)", "", nil)
 		return false
 	}
@@ -85,7 +85,9 @@ func (s *Server) issueClientCert(tokenID string, csr *x509.CertificateRequest, l
 	if err != nil {
 		return store.ClientCert{}, nil, nil, err
 	}
-	cert, certPEM, err := pki.IssueClientCertificate(caCertPEM, caKeyPEM, csr, tokenID, s.cfg.CertTTL())
+	// The PKI directory is a start-up setting; the certificate lifetime is
+	// runtime (mtls_cert_ttl_hours, phase D) and comes from the snapshot.
+	cert, certPEM, err := pki.IssueClientCertificate(caCertPEM, caKeyPEM, csr, tokenID, s.Cfg().CertTTL())
 	if err != nil {
 		return store.ClientCert{}, nil, nil, err
 	}

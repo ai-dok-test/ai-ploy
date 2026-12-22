@@ -92,7 +92,9 @@ func gitCredentialOrigin(repoURL string) (string, bool) {
 // a wrong or rotated App key, a missing installation or an unreachable API
 // must not look exactly like a broken repository.
 func (m *Manager) gitAuthEnv(project, repoURL string) []string {
-	env, err := GitCredentialEnv(m.cfg, m.st, project, repoURL)
+	// github_api_url is read from the snapshot per call (phase D): the
+	// next git command uses the current setting.
+	env, err := GitCredentialEnv(m.Cfg(), m.st, project, repoURL)
 	if err != nil {
 		log.Printf("github app credentials for %s: %v (falling back to the deploy key / anonymous HTTPS)", project, err)
 		return nil

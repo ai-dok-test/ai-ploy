@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"aiploy/internal/config"
-	"aiploy/internal/proxy"
 	"aiploy/internal/store"
 )
 
@@ -496,7 +495,7 @@ func (m *Manager) switchRoute(project, kind, branch string, portNum int, slot st
 		return 0, 0, err
 	}
 	reloadStart := time.Now()
-	reloadErr := proxy.ReloadFromStore(m.cfg, m.st)
+	reloadErr := m.ReloadProxy()
 	reloadDur := time.Since(reloadStart)
 	if reloadErr != nil {
 		return reloadDur, time.Since(start), reloadErr
@@ -516,7 +515,7 @@ func (m *Manager) revertRoute(project, kind, branch string, portNum int, slot st
 	if _, err := m.st.SetEnvironmentPortAndSlot(env.ID, portNum, slot); err != nil {
 		log.Printf("blue-green: %s/%s: writing the old route back failed: %v", project, kind, err)
 	}
-	if err := proxy.ReloadFromStore(m.cfg, m.st); err != nil {
+	if err := m.ReloadProxy(); err != nil {
 		log.Printf("blue-green: %s/%s: reloading the proxy failed: %v", project, kind, err)
 	}
 }

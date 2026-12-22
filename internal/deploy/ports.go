@@ -1,14 +1,12 @@
 package deploy
 
 import (
-	"fmt"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
-	"aiploy/internal/proxy"
+	"aiploy/internal/config"
 	"aiploy/internal/store"
 )
 
@@ -20,18 +18,23 @@ import (
 // RefreshPorts re-reads the published port of every deployed environment and
 // writes it back to the database when it changed.
 
-// portRefreshInterval returns the interval of the periodic port refresh.
-// AIPLOY_PORT_REFRESH_INTERVAL_SEC overrides it, values below 10 seconds fall
-// back to 60 seconds.
-func portRefreshInterval() time.Duration {
-	secs := 60
-	if v := os.Getenv("AIPLOY_PORT_REFRESH_INTERVAL_SEC"); v != "" {
-		if n, err := fmt.Sscanf(v, "%d", &secs); err != nil || n != 1 || secs < 10 {
-			secs = 60
-		}
+// portRefreshInterval returns the interval of the periodic port refresh
+// from the current snapshot (default 60, minimum 10; the API rejects
+// values below the minimum, a Config literal built by hand falls back).
+func (m *Manager) portRefreshInterval() time.Duration {
+	secs := m.Cfg().PortRefreshIntervalSec
+	if secs < MinPortRefreshIntervalSec {
+		secs = DefaultPortRefreshIntervalSec
 	}
 	return time.Duration(secs) * time.Second
 }
+
+// Loop interval bounds for the port refresh fallback (mirror of the config
+// constants; a normalized configuration never needs them).
+const (
+	DefaultPortRefreshIntervalSec = config.DefaultPortRefreshIntervalSec
+	MinPortRefreshIntervalSec     = config.MinPortRefreshIntervalSec
+)
 
 // portRefreshEligible reports whether the port of an environment is refreshed.
 // Environments that are currently deployed write their port themselves.
@@ -73,7 +76,7 @@ func (m *Manager) RefreshPorts() (int, error) {
 		updated += n
 	}
 	if updated > 0 {
-		if err := proxy.ReloadFromStore(m.cfg, m.st); err != nil {
+		if err := m.ReloadProxy(); err != nil {
 			return updated, err
 		}
 	}

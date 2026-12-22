@@ -3,7 +3,6 @@ package config
 import (
 	"fmt"
 	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -91,6 +90,22 @@ type Config struct {
 	// string, validated as a boolean in Validate (empty = "false"); env
 	// override AIPLOY_EGRESS_ALLOW_PRIVATE.
 	EgressAllowPrivate string `yaml:"egress_allow_private"`
+	// DashboardListen is the loopback listener of the dashboard (phase D,
+	// spec 07): the API and the dashboard run behind the same Caddy. Empty
+	// switches the dashboard off. The default is 127.0.0.1:8082.
+	DashboardListen string `yaml:"dashboard_listen"`
+	// ReconcileIntervalSec is the interval of the preview/beta
+	// reconciliation loop in seconds (default 120, minimum 5). Before
+	// phase D it existed only as the environment variable
+	// AIPLOY_RECONCILE_INTERVAL_SEC.
+	ReconcileIntervalSec int `yaml:"reconcile_interval_sec"`
+	// PortRefreshIntervalSec is the interval of the port refresh loop in
+	// seconds (default 60, minimum 10). Before phase D it existed only as
+	// the environment variable AIPLOY_PORT_REFRESH_INTERVAL_SEC.
+	PortRefreshIntervalSec int `yaml:"port_refresh_interval_sec"`
+	// MetricsIntervalSec is the collection interval of the platform
+	// metrics (phase D spec 07 §6, default 60, minimum 30).
+	MetricsIntervalSec int `yaml:"metrics_interval_sec"`
 }
 
 // CA modes (ca_mode). Anything else is rejected by Validate.
@@ -133,6 +148,29 @@ const (
 	MinVolumeCheckIntervalSec     = 30
 )
 
+// Bounds of the loop intervals that became configuration keys in phase D.
+// A value below the minimum falls back to the default; ApplySetting rejects
+// such a value instead (the API never normalizes silently).
+const (
+	DefaultReconcileIntervalSec   = 120
+	MinReconcileIntervalSec       = 5
+	DefaultPortRefreshIntervalSec = 60
+	MinPortRefreshIntervalSec     = 10
+	DefaultMetricsIntervalSec     = 60
+	MinMetricsIntervalSec         = 30
+)
+
+// DefaultDashboardListen is the default dashboard listener (phase D). It is
+// a start-up setting: an empty value switches the dashboard off.
+const DefaultDashboardListen = "127.0.0.1:8082"
+
+// MinMonitorIntervalSec and MinMonitorFailThreshold are the bounds below
+// which the monitor normalizes (and ApplySetting rejects).
+const (
+	MinMonitorIntervalSec   = 5
+	MinMonitorFailThreshold = 1
+)
+
 func Defaults() Config {
 	return Config{
 		Listen:           "127.0.0.1:8080",
@@ -160,6 +198,11 @@ func Defaults() Config {
 		VolumeCheckIntervalSec: DefaultVolumeCheckIntervalSec,
 
 		GitHubAPIURL: "https://api.github.com",
+
+		DashboardListen:        DefaultDashboardListen,
+		ReconcileIntervalSec:   DefaultReconcileIntervalSec,
+		PortRefreshIntervalSec: DefaultPortRefreshIntervalSec,
+		MetricsIntervalSec:     DefaultMetricsIntervalSec,
 	}
 }
 
@@ -231,160 +274,189 @@ func ParseQuotaBytes(s string) (int64, error) {
 	return n, nil
 }
 
-// Load reads a simple YAML file (key: value) and applies
-// AIPLOY_* environment variables as overrides.
-func Load(path string) (Config, error) {
-	cfg := Defaults()
-	if path != "" {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return cfg, fmt.Errorf("config lesen: %w", err)
+// File is a configuration file as it was read: the resulting Config and
+// the set of keys the file actually contains (the layer decision of the
+// live configuration needs it).
+type File struct {
+	Config  Config
+	Present map[string]bool
+}
+
+// ReadFile reads a simple YAML file (key: value) on top of the defaults.
+// The environment is NOT applied here — ApplyEnv does that, so that the
+// daemon start (Load) and the settings manager can layer them separately.
+// Unknown keys are ignored; an empty value of an enum key (exposure,
+// tls_mode) keeps the default instead of overriding it with "".
+func ReadFile(path string) (File, error) {
+	file := File{Config: Defaults(), Present: map[string]bool{}}
+	if path == "" {
+		return file, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return file, fmt.Errorf("config lesen: %w", err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
 		}
-		for _, line := range strings.Split(string(data), "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-			k, v, ok := strings.Cut(line, ":")
-			if !ok {
-				continue
-			}
-			k = strings.TrimSpace(k)
-			v = strings.TrimSpace(v)
-			switch k {
-			case "domain":
-				cfg.Domain = v
-			case "listen":
-				cfg.Listen = v
-			case "state_dir":
-				cfg.StateDir = v
-			case "caddy_admin_socket":
-				cfg.CaddyAdminSock = v
-			case "caddy_config_path":
-				cfg.CaddyConfigPath = v
-			case "ca_dir":
-				cfg.CADir = v
-			case "ca_mode":
-				cfg.CAMode = v
-			case "enroll_listen":
-				cfg.EnrollListen = v
-			case "pki_dir":
-				cfg.PKIDir = v
-			case "mtls_mode":
-				cfg.MTLSMode = v
-			case "mtls_cert_ttl_hours":
-				cfg.MTLSCertTTLHours = parseIntOrZero(v)
-			case "mtls_enroll_cidrs":
-				cfg.MTLSEnrollCIDRs = v
-			case "dns_addr":
-				cfg.DNSAddr = v
-			case "exposure":
-				cfg.Exposure = v
-			case "tls_mode":
-				cfg.TLSMode = v
-			case "acme_email":
-				cfg.ACMEEmail = v
-			case "backup_repo":
-				cfg.BackupRepo = v
-			case "backup_passphrase_file":
-				cfg.BackupPassFile = v
-			case "backup_restic_env_file":
-				cfg.BackupResticEnvFile = v
-			case "allow_local_repos":
-				cfg.AllowLocalRepos = v == "true"
-			case "monitor_interval_sec":
-				cfg.MonitorIntervalSec = parseIntOrZero(v)
-			case "monitor_fail_threshold":
-				cfg.MonitorFailThreshold = parseIntOrZero(v)
-			case "monitor_auto_rollback":
-				switch v {
-				case "true":
-					cfg.MonitorAutoRollback = true
-				case "false":
-					cfg.MonitorAutoRollback = false
-				}
-			case "monitor_webhook_url":
-				cfg.MonitorWebhookURL = v
-			case "volume_default_quota":
-				cfg.VolumeDefaultQuota = v
-			case "volume_quota_action":
-				cfg.VolumeQuotaAction = v
-			case "volume_check_interval_sec":
-				cfg.VolumeCheckIntervalSec = parseIntOrZero(v)
-			case "github_api_url":
-				cfg.GitHubAPIURL = v
-			case "egress_allow_private":
-				cfg.EgressAllowPrivate = v
-			}
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
 		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if _, known := SettingByKey(k); !known {
+			continue
+		}
+		// An empty enum value keeps the default: "exposure:" must not
+		// override the default with an invalid empty mode.
+		if v == "" && isEnumKey(k) {
+			continue
+		}
+		file.Present[k] = true
+		applyFileValue(&file.Config, k, v)
 	}
-	if v := os.Getenv("AIPLOY_DOMAIN"); v != "" {
-		cfg.Domain = v
+	return file, nil
+}
+
+// isEnumKey reports whether an empty value of the key keeps the default.
+func isEnumKey(key string) bool {
+	switch key {
+	case "exposure", "tls_mode":
+		return true
 	}
-	if v := os.Getenv("AIPLOY_STATE_DIR"); v != "" {
-		cfg.StateDir = v
-	}
-	// The CA settings: the environment wins over the file. An unknown
-	// ca_mode fails the validation below.
-	if v := os.Getenv("AIPLOY_CA_MODE"); v != "" {
-		cfg.CAMode = v
-	}
-	if v := os.Getenv("AIPLOY_ENROLL_LISTEN"); v != "" {
-		cfg.EnrollListen = v
-	}
-	if v := os.Getenv("AIPLOY_PKI_DIR"); v != "" {
-		cfg.PKIDir = v
-	}
-	if v := os.Getenv("AIPLOY_MTLS_MODE"); v != "" {
-		cfg.MTLSMode = v
-	}
-	if v := os.Getenv("AIPLOY_MTLS_CERT_TTL_HOURS"); v != "" {
-		cfg.MTLSCertTTLHours = parseIntOrZero(v)
-	}
-	if v := os.Getenv("AIPLOY_MTLS_ENROLL_CIDRS"); v != "" {
-		cfg.MTLSEnrollCIDRs = v
-	}
-	// The monitoring settings: the environment wins over the file, an
-	// invalid value falls back to the default.
-	if v := os.Getenv("AIPLOY_MONITOR_INTERVAL_SEC"); v != "" {
-		cfg.MonitorIntervalSec = parseIntOrZero(v)
-	}
-	if v := os.Getenv("AIPLOY_MONITOR_FAIL_THRESHOLD"); v != "" {
-		cfg.MonitorFailThreshold = parseIntOrZero(v)
-	}
-	if v := os.Getenv("AIPLOY_MONITOR_AUTO_ROLLBACK"); v != "" {
-		switch v {
+	return false
+}
+
+// applyFileValue applies one file value with the lenient semantics of the
+// file parser: integers fall back to 0 on garbage (the normalizers turn
+// that into the default), unknown boolean words are ignored. The file was
+// written by the installer; Validate catches the rest.
+func applyFileValue(c *Config, key, value string) {
+	switch key {
+	case "domain":
+		c.Domain = value
+	case "listen":
+		c.Listen = value
+	case "state_dir":
+		c.StateDir = value
+	case "dashboard_listen":
+		c.DashboardListen = value
+	case "caddy_admin_socket":
+		c.CaddyAdminSock = value
+	case "caddy_config_path":
+		c.CaddyConfigPath = value
+	case "ca_dir":
+		c.CADir = value
+	case "ca_mode":
+		c.CAMode = value
+	case "enroll_listen":
+		c.EnrollListen = value
+	case "pki_dir":
+		c.PKIDir = value
+	case "mtls_mode":
+		c.MTLSMode = value
+	case "mtls_cert_ttl_hours":
+		c.MTLSCertTTLHours = parseIntOrZero(value)
+	case "mtls_enroll_cidrs":
+		c.MTLSEnrollCIDRs = value
+	case "dns_addr":
+		c.DNSAddr = value
+	case "exposure":
+		c.Exposure = value
+	case "tls_mode":
+		c.TLSMode = value
+	case "acme_email":
+		c.ACMEEmail = value
+	case "backup_repo":
+		c.BackupRepo = value
+	case "backup_passphrase_file":
+		c.BackupPassFile = value
+	case "backup_restic_env_file":
+		c.BackupResticEnvFile = value
+	case "allow_local_repos":
+		c.AllowLocalRepos = value == "true"
+	case "monitor_interval_sec":
+		c.MonitorIntervalSec = parseIntOrZero(value)
+	case "monitor_fail_threshold":
+		c.MonitorFailThreshold = parseIntOrZero(value)
+	case "monitor_auto_rollback":
+		switch value {
 		case "true":
-			cfg.MonitorAutoRollback = true
+			c.MonitorAutoRollback = true
 		case "false":
-			cfg.MonitorAutoRollback = false
+			c.MonitorAutoRollback = false
 		}
+	case "monitor_webhook_url":
+		c.MonitorWebhookURL = value
+	case "volume_default_quota":
+		c.VolumeDefaultQuota = value
+	case "volume_quota_action":
+		c.VolumeQuotaAction = value
+	case "volume_check_interval_sec":
+		c.VolumeCheckIntervalSec = parseIntOrZero(value)
+	case "github_api_url":
+		c.GitHubAPIURL = value
+	case "egress_allow_private":
+		c.EgressAllowPrivate = value
+	case "reconcile_interval_sec":
+		c.ReconcileIntervalSec = parseIntOrZero(value)
+	case "port_refresh_interval_sec":
+		c.PortRefreshIntervalSec = parseIntOrZero(value)
+	case "metrics_interval_sec":
+		c.MetricsIntervalSec = parseIntOrZero(value)
 	}
-	if v := os.Getenv("AIPLOY_MONITOR_WEBHOOK_URL"); v != "" {
-		cfg.MonitorWebhookURL = v
+}
+
+// ApplyEnv applies the AIPLOY_* environment variables as overrides: every
+// registered key has one environment variable (AIPLOY_<KEY UPPER CASED>),
+// the environment wins over file and database. An empty value is ignored
+// (unset). Callers pass os.Getenv (tests pass their own function).
+func ApplyEnv(c *Config, getenv func(string) string) {
+	for _, sk := range settingKeys {
+		v := getenv(sk.Env)
+		if v == "" {
+			continue
+		}
+		applyFileValue(c, sk.Key, v)
 	}
-	if v := os.Getenv("AIPLOY_EGRESS_ALLOW_PRIVATE"); v != "" {
-		cfg.EgressAllowPrivate = v
+}
+
+// Normalize turns the lenient values of file and environment into usable
+// ones: a value outside of the valid range falls back to the default (the
+// start-up configuration must stay usable; the API path rejects instead —
+// ApplySetting).
+func Normalize(c *Config) {
+	c.MonitorIntervalSec = normalizeMonitorInterval(c.MonitorIntervalSec)
+	c.MonitorFailThreshold = normalizeMonitorThreshold(c.MonitorFailThreshold)
+	c.VolumeCheckIntervalSec = normalizeVolumeCheckInterval(c.VolumeCheckIntervalSec)
+	c.ReconcileIntervalSec = normalizeIntervalSec(c.ReconcileIntervalSec, MinReconcileIntervalSec, DefaultReconcileIntervalSec)
+	c.PortRefreshIntervalSec = normalizeIntervalSec(c.PortRefreshIntervalSec, MinPortRefreshIntervalSec, DefaultPortRefreshIntervalSec)
+	c.MetricsIntervalSec = normalizeIntervalSec(c.MetricsIntervalSec, MinMetricsIntervalSec, DefaultMetricsIntervalSec)
+}
+
+// normalizeIntervalSec returns the default below the minimum.
+func normalizeIntervalSec(secs, min, def int) int {
+	if secs < min {
+		return def
 	}
-	// The volume quota settings (phase C4): the environment wins over the
-	// file. An unknown action fails the validation below.
-	if v := os.Getenv("AIPLOY_VOLUME_DEFAULT_QUOTA"); v != "" {
-		cfg.VolumeDefaultQuota = v
+	return secs
+}
+
+// Load reads a simple YAML file (key: value), applies AIPLOY_*
+// environment variables as overrides, normalizes and validates. The
+// semantics are unchanged: the environment wins over the file, an invalid
+// environment or file value fails the start (after the normalizers).
+func Load(path string) (Config, error) {
+	file, err := ReadFile(path)
+	if err != nil {
+		return file.Config, err
 	}
-	if v := os.Getenv("AIPLOY_VOLUME_QUOTA_ACTION"); v != "" {
-		cfg.VolumeQuotaAction = v
-	}
-	if v := os.Getenv("AIPLOY_VOLUME_CHECK_INTERVAL_SEC"); v != "" {
-		cfg.VolumeCheckIntervalSec = parseIntOrZero(v)
-	}
-	// The GitHub API URL (phase C6): the environment wins over the file.
-	// Validation happens below (https everywhere, plain http only loopback).
-	if v := os.Getenv("AIPLOY_GITHUB_API_URL"); v != "" {
-		cfg.GitHubAPIURL = v
-	}
-	cfg.MonitorIntervalSec = normalizeMonitorInterval(cfg.MonitorIntervalSec)
-	cfg.MonitorFailThreshold = normalizeMonitorThreshold(cfg.MonitorFailThreshold)
-	cfg.VolumeCheckIntervalSec = normalizeVolumeCheckInterval(cfg.VolumeCheckIntervalSec)
+	cfg := file.Config
+	ApplyEnv(&cfg, os.Getenv)
+	Normalize(&cfg)
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
 	}
@@ -405,6 +477,59 @@ func (c Config) Validate() error {
 	case "", "false", "true":
 	default:
 		return fmt.Errorf("egress_allow_private must be true or false, got %q (config or AIPLOY_EGRESS_ALLOW_PRIVATE)", c.EgressAllowPrivate)
+	}
+
+	// --- exposure and tls_mode (phase D, §4.1.2): the guarded switch
+	// validates the resulting combination; the start-up configuration
+	// must be valid on its own ---
+	switch c.Exposure {
+	case "lan", "public":
+	default:
+		return fmt.Errorf("exposure must be lan or public, got %q (config or AIPLOY_EXPOSURE)", c.Exposure)
+	}
+	switch c.TLSMode {
+	case "internal", "acme":
+	default:
+		return fmt.Errorf("tls_mode must be internal or acme, got %q (config or AIPLOY_TLS_MODE)", c.TLSMode)
+	}
+	if c.TLSMode == "acme" && strings.TrimSpace(c.ACMEEmail) == "" {
+		return fmt.Errorf("tls_mode acme requires acme_email")
+	}
+	if c.Exposure == "public" {
+		if c.MTLSMode != MTLSRequired {
+			return fmt.Errorf("exposure public requires mtls_mode %s, got %q", MTLSRequired, c.MTLSMode)
+		}
+		// The enroll-CIDR rule (already there before phase D) is checked
+		// before the TLS rule: it is the more specific requirement and the
+		// error names the fix.
+		if len(c.EnrollCIDRs()) == 0 {
+			return fmt.Errorf("mtls_enroll_cidrs is mandatory when mtls_mode is %s and exposure is public (otherwise the enrollment host is reachable from anywhere)", MTLSRequired)
+		}
+		if c.TLSMode != "acme" {
+			return fmt.Errorf("exposure public requires tls_mode acme, got %q", c.TLSMode)
+		}
+	}
+
+	// --- loop intervals (phase D): the start-up configuration normalizes
+	// first, so an in-range value is the only way to get here; a Config
+	// built elsewhere (ApplySetting path) is caught here ---
+	if c.MonitorIntervalSec < MinMonitorIntervalSec {
+		return fmt.Errorf("monitor_interval_sec must be at least %d, got %d", MinMonitorIntervalSec, c.MonitorIntervalSec)
+	}
+	if c.MonitorFailThreshold < MinMonitorFailThreshold {
+		return fmt.Errorf("monitor_fail_threshold must be at least %d, got %d", MinMonitorFailThreshold, c.MonitorFailThreshold)
+	}
+	if c.VolumeCheckIntervalSec < MinVolumeCheckIntervalSec {
+		return fmt.Errorf("volume_check_interval_sec must be at least %d, got %d", MinVolumeCheckIntervalSec, c.VolumeCheckIntervalSec)
+	}
+	if c.ReconcileIntervalSec < MinReconcileIntervalSec {
+		return fmt.Errorf("reconcile_interval_sec must be at least %d, got %d", MinReconcileIntervalSec, c.ReconcileIntervalSec)
+	}
+	if c.PortRefreshIntervalSec < MinPortRefreshIntervalSec {
+		return fmt.Errorf("port_refresh_interval_sec must be at least %d, got %d", MinPortRefreshIntervalSec, c.PortRefreshIntervalSec)
+	}
+	if c.MetricsIntervalSec < MinMetricsIntervalSec {
+		return fmt.Errorf("metrics_interval_sec must be at least %d, got %d", MinMetricsIntervalSec, c.MetricsIntervalSec)
 	}
 
 	// --- ca_mode ---
@@ -445,9 +570,6 @@ func (c Config) Validate() error {
 			return fmt.Errorf("mtls_enroll_cidrs: %q is not a valid CIDR (%w)", cidr, err)
 		}
 	}
-	if c.MTLSMode == MTLSRequired && c.Exposure == "public" && len(cidrs) == 0 {
-		return fmt.Errorf("mtls_enroll_cidrs is mandatory when mtls_mode is %s and exposure is public (otherwise the enrollment host is reachable from anywhere)", MTLSRequired)
-	}
 	// The binding and the CIDR filter rely on loopback-only listeners: a
 	// remote client could not set the identity headers on a loopback
 	// listener, so they are only trusted there. Only IP loopback addresses
@@ -458,6 +580,11 @@ func (c Config) Validate() error {
 	}
 	if !isLoopbackListen(c.EnrollListen) {
 		return fmt.Errorf("enroll_listen must always be a loopback IP address (127.0.0.0/8 or ::1), got %q", c.EnrollListen)
+	}
+	// The dashboard listener (phase D): loopback like the other listeners
+	// (the dashboard is published through Caddy), empty switches it off.
+	if c.DashboardListen != "" && !isLoopbackListen(c.DashboardListen) {
+		return fmt.Errorf("dashboard_listen must be a loopback IP address (127.0.0.0/8 or ::1) or empty, got %q", c.DashboardListen)
 	}
 
 	// --- Volume quotas (phase C4) ---
@@ -479,23 +606,8 @@ func (c Config) Validate() error {
 	// hermetic tests can run a mock on 127.0.0.1. An empty value is
 	// tolerated here (tests build Config{} directly); GitHubAPI() then
 	// returns the default.
-	if strings.TrimSpace(c.GitHubAPIURL) != "" {
-		if strings.ContainsAny(c.GitHubAPIURL, " \t\r\n") {
-			return fmt.Errorf("github_api_url must not contain whitespace, got %q", c.GitHubAPIURL)
-		}
-		u, err := url.Parse(c.GitHubAPIURL)
-		if err != nil || u.Host == "" {
-			return fmt.Errorf("github_api_url must be an absolute URL with a host, got %q", c.GitHubAPIURL)
-		}
-		switch u.Scheme {
-		case "https":
-		case "http":
-			if !isLoopbackHost(u.Hostname()) {
-				return fmt.Errorf("github_api_url must be an https URL (plain http is allowed only for loopback hosts), got %q", c.GitHubAPIURL)
-			}
-		default:
-			return fmt.Errorf("github_api_url must be an https URL, got %q", c.GitHubAPIURL)
-		}
+	if err := validGitHubURL(c.GitHubAPIURL); err != nil {
+		return err
 	}
 
 	// --- Values interpolated into the Caddyfile (no whitespace/newlines) ---
@@ -597,13 +709,7 @@ func validCaddyPath(name, value string) error {
 // EnrollCIDRs splits the comma-separated list of enrollment CIDRs. Empty
 // entries are dropped; an empty list means "any source".
 func (c Config) EnrollCIDRs() []string {
-	var out []string
-	for _, part := range strings.Split(c.MTLSEnrollCIDRs, ",") {
-		if part = strings.TrimSpace(part); part != "" {
-			out = append(out, part)
-		}
-	}
-	return out
+	return splitCIDRs(c.MTLSEnrollCIDRs)
 }
 
 // MTLSEnabled reports whether the mTLS second factor is switched on (an

@@ -13,16 +13,29 @@ import (
 
 	"aiploy/internal/api"
 	"aiploy/internal/config"
+	"aiploy/internal/dashboard"
 	"aiploy/internal/deploy"
 	"aiploy/internal/pki"
 	"aiploy/internal/proxy"
+	"aiploy/internal/settings"
 	"aiploy/internal/store"
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "backup-state" {
-		runBackupState(os.Args[2:])
-		return
+	// Subcommands that open the store like the daemon and answer without
+	// starting the loops or a listener.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "backup-state":
+			runBackupState(os.Args[2:])
+			return
+		case "operator":
+			runOperator(os.Args[2:])
+			return
+		case "settings":
+			runSettings(os.Args[2:])
+			return
+		}
 	}
 	configPath := flag.String("config", "/etc/aiploy/config.yaml", "config file")
 	domain := flag.String("domain", "", "override domain")
@@ -110,6 +123,26 @@ func main() {
 		log.Fatalf("client CA: %v", err)
 	}
 
+	// Live configuration (phase D, spec 07 §4.1): precedence AIPLOY_*
+	// environment variable > database > config file > default. The manager
+	// is built from the validated start-up configuration (file, environment,
+	// and the --domain/--listen/--state-dir flags) plus the settings table,
+	// before anything renders a proxy configuration: the first reload
+	// already renders from the effective values.
+	fileCfg := config.File{Config: cfg, Present: map[string]bool{}}
+	if *configPath != "" {
+		if f, ferr := config.ReadFile(*configPath); ferr == nil {
+			fileCfg.Present = f.Present
+		}
+	}
+	set, serr := settings.New(fileCfg, st, os.Getenv)
+	if serr != nil {
+		log.Fatalf("settings: %v", serr)
+	}
+	// The operator account of the dashboard (phase D): the daily sweep
+	// prunes its ended sessions and used or expired setup codes.
+	accounts := dashboard.New(st)
+
 	if st.CountTokens() == 0 {
 		opTok, _, _ := st.NewToken("operator", "operator", "")
 		agTok, _, _ := st.NewToken("agent", "agent", "")
@@ -121,6 +154,7 @@ func main() {
 	}
 
 	mgr := deploy.NewManager(cfg, st)
+	mgr.UseSettings(set)
 
 	// The published host port changes when a container is restarted (Docker
 	// assigns a new ephemeral port) — refresh the stored ports before the
@@ -150,13 +184,13 @@ func main() {
 	// start-up check must not re-mark running deployments and restart queued
 	// ones — otherwise every iteration of the systemd restart loop would
 	// churn the deployments while the operator fixes the configuration.
-	reloadErr := proxy.ReloadFromStore(cfg, st)
+	reloadErr := mgr.ReloadProxy()
 	if reloadErr != nil {
-		if cfg.MTLSEnabled() {
+		if mgr.Cfg().MTLSEnabled() {
 			log.Fatalf("mTLS is enabled (%s) but the initial Caddy configuration could not be loaded: %v — the API would be reachable without client certificates. Fix Caddy/config and start again.", cfg.MTLSMode, reloadErr)
 		}
 		log.Printf("warn: caddy reload on startup failed: %v", reloadErr)
-	} else if cfg.MTLSEnabled() {
+	} else if mgr.Cfg().MTLSEnabled() {
 		// The load succeeded, so Caddy accepted the rendered configuration
 		// and the file was persisted. Verify the persisted file against the
 		// mTLS expectations anyway: a stale or hand-edited file must not
@@ -165,7 +199,7 @@ func main() {
 		if rerr != nil {
 			log.Fatalf("mTLS is enabled but the persisted Caddyfile is not readable: %v", rerr)
 		}
-		if err := proxy.VerifyMTLSRendered(string(data), cfg); err != nil {
+		if err := proxy.VerifyMTLSRendered(string(data), mgr.Cfg()); err != nil {
 			log.Fatalf("mTLS is enabled (%s) but the persisted Caddyfile does not enforce it: %v — refusing to start with an API that is reachable without client certificates.", cfg.MTLSMode, err)
 		}
 	}
@@ -199,6 +233,8 @@ func main() {
 	mgr.StartReconciler(time.Duration(reconcileSecs) * time.Second)
 	mgr.StartLoops()
 	srv := api.NewServer(cfg, st, mgr)
+	srv.UseSettings(set)
+	srv.DashboardAccountStatus(accounts.Exists)
 
 	// Expired client certificates and used/expired enrollment tokens are
 	// pruned daily (phase C2) — also once at startup.
@@ -212,6 +248,10 @@ func main() {
 			log.Printf("warn: pruning enrollment tokens failed: %v", err)
 		} else if n > 0 {
 			log.Printf("pruned %d enrollment token(s)", n)
+		}
+		// Dashboard sessions and setup codes (phase D).
+		if err := accounts.Prune(); err != nil {
+			log.Printf("warn: pruning dashboard sessions and setup codes failed: %v", err)
 		}
 	}
 	prune()

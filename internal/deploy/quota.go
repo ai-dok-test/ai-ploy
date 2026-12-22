@@ -9,11 +9,9 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -75,39 +73,16 @@ const volumeQuotaErrorCode = "volume_quota_exceeded"
 // The pipeline reports it as invalid_manifest, not as an exceeded quota.
 var errInvalidQuotaManifest = errors.New("invalid volume quota in aiploy.yaml")
 
-// volumeIntervalSec is the loop interval in seconds as published by the
-// managers (see publishVolumeInterval). The loop in cleanup.go calls the
-// package-level volumeCheckInterval, which cannot reach a manager: before
-// the first pass it falls back to AIPLOY_VOLUME_CHECK_INTERVAL_SEC and then
-// to the default.
-var volumeIntervalSec atomic.Int64
-
-// volumeCheckInterval returns the interval of the quota loop: the
-// configured volume_check_interval_sec once a manager has published it,
-// otherwise the environment override, otherwise the default. Values below
-// the minimum fall back to the default.
-func volumeCheckInterval() time.Duration {
-	secs := volumeIntervalSec.Load()
-	if secs <= 0 {
-		if v := os.Getenv("AIPLOY_VOLUME_CHECK_INTERVAL_SEC"); v != "" {
-			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
-				secs = int64(n)
-			}
-		}
-	}
+// volumeInterval returns the interval of the quota loop from the current
+// snapshot. The loop reads it per iteration: a changed
+// volume_check_interval_sec is effective in the next pass. A value below
+// the minimum falls back to the default (the loop must not spin).
+func (m *Manager) volumeInterval() time.Duration {
+	secs := m.Cfg().VolumeCheckIntervalSec
 	if secs < config.MinVolumeCheckIntervalSec {
 		secs = config.DefaultVolumeCheckIntervalSec
 	}
 	return time.Duration(secs) * time.Second
-}
-
-// publishVolumeInterval makes the configured interval visible to the loop
-// (see volumeIntervalSec). Config changes need a restart anyway; the loop
-// picks the value up at the next pass.
-func (m *Manager) publishVolumeInterval() {
-	if s := m.cfg.VolumeCheckIntervalSec; s > 0 {
-		volumeIntervalSec.Store(int64(s))
-	}
 }
 
 // parseQuotaOrDefault parses a quota string; empty means unlimited (0).
@@ -317,9 +292,8 @@ func manifestVolumeQuotas(mf *Manifest) (map[string]int64, error) {
 // A measurement that cannot be taken (docker unreachable, du failed) skips
 // the gate for that volume: the loop alarms within one interval, the
 // deployment must not fail because a read-only probe was unavailable.
-func (m *Manager) checkVolumeQuotas(ctx context.Context, proj *store.Project, env *store.Environment, mf *Manifest) error {
-	m.publishVolumeInterval()
-	defaultQuota, err := parseQuotaOrDefault(m.cfg.VolumeDefaultQuota)
+func (m *Manager) checkVolumeQuotas(ctx context.Context, cfg config.Config, proj *store.Project, env *store.Environment, mf *Manifest) error {
+	defaultQuota, err := parseQuotaOrDefault(cfg.VolumeDefaultQuota)
 	if err != nil {
 		return fmt.Errorf("volume_default_quota: %v", err)
 	}
@@ -373,13 +347,15 @@ func quotaMessage(key string, used int64, q resolvedQuota) string {
 // clears the alarm per environment. It returns the number of environments
 // that are over their quota.
 func (m *Manager) QuotaOnce() (int, error) {
-	m.publishVolumeInterval()
+	// One quota pass reads the snapshot once at its start (phase D): the
+	// default quota and the alarm action are fixed for the whole pass.
+	cfg := m.Cfg()
 	if n, err := m.st.PruneVolumeQuotas(); err != nil {
 		log.Printf("volume quotas: pruning: %v", err)
 	} else if n > 0 {
 		log.Printf("volume quotas: %d measurement row(s) of destroyed environments pruned", n)
 	}
-	defaultQuota, err := parseQuotaOrDefault(m.cfg.VolumeDefaultQuota)
+	defaultQuota, err := parseQuotaOrDefault(cfg.VolumeDefaultQuota)
 	if err != nil {
 		return 0, fmt.Errorf("volume_default_quota: %v", err)
 	}
@@ -399,7 +375,7 @@ func (m *Manager) QuotaOnce() (int, error) {
 		if m.deploymentInFlight(e.Project, e.Kind, e.Branch) {
 			continue
 		}
-		if m.quotaPassEnvironment(&proj, &e, defaultQuota) {
+		if m.quotaPassEnvironment(cfg, &proj, &e, defaultQuota) {
 			over++
 		}
 	}
@@ -407,8 +383,10 @@ func (m *Manager) QuotaOnce() (int, error) {
 }
 
 // quotaPassEnvironment measures one environment and transitions its alarm
-// state. It reports whether the environment is over its quota.
-func (m *Manager) quotaPassEnvironment(proj *store.Project, e *store.Environment, defaultQuota int64) bool {
+// state. It reports whether the environment is over its quota. cfg is the
+// pass's snapshot view (default quota and alarm action are fixed for the
+// pass).
+func (m *Manager) quotaPassEnvironment(cfg config.Config, proj *store.Project, e *store.Environment, defaultQuota int64) bool {
 	usage, err := m.measureEnvVolumes(context.Background(), proj, e)
 	if err != nil {
 		log.Printf("volume quotas: %s/%s: measuring failed: %v", e.Project, e.Kind, err)
@@ -489,8 +467,8 @@ func (m *Manager) quotaPassEnvironment(proj *store.Project, e *store.Environment
 			if _, err := m.st.SetEnvironmentLastError(e.ID, volumeQuotaErrorCode, strings.Join(msgs, "; ")); err != nil {
 				log.Printf("volume quotas: %s: writing the last error failed: %v", resource, err)
 			}
-			m.quotaNotify(e, strings.Join(msgs, "; "), newly)
-			if m.cfg.VolumeQuotaAction == config.VolumeQuotaActionStop {
+			m.quotaNotify(cfg, e, strings.Join(msgs, "; "), newly)
+			if cfg.VolumeQuotaAction == config.VolumeQuotaActionStop {
 				m.stopEnvStacks(e)
 			}
 			log.Printf("volume quotas: %s is over its quota (%s)", resource, strings.Join(newly, ", "))
@@ -630,8 +608,8 @@ type quotaEvent struct {
 
 // quotaNotify sends the quota alarm to the configured webhook. A failing
 // webhook is logged and never stops the pass.
-func (m *Manager) quotaNotify(e *store.Environment, message string, volumes []string) {
-	hook := m.cfg.MonitorWebhookURL
+func (m *Manager) quotaNotify(cfg config.Config, e *store.Environment, message string, volumes []string) {
+	hook := cfg.MonitorWebhookURL
 	if hook == "" {
 		return
 	}
@@ -639,7 +617,7 @@ func (m *Manager) quotaNotify(e *store.Environment, message string, volumes []st
 		Event:   "volume.quota_exceeded",
 		Project: e.Project,
 		Env:     e.Kind,
-		URL:     e.URL(m.cfg.Domain),
+		URL:     e.URL(cfg.Domain),
 		Volumes: volumes,
 		Error:   message,
 		TS:      nowStamp(),

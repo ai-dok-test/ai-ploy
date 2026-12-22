@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"aiploy/internal/config"
 	"aiploy/internal/store"
 )
 
@@ -149,7 +150,7 @@ func (m *Manager) checkAbort(dep *store.Deployment, origEnv store.Environment, s
 	if _, ok := m.abortReason(dep.ID); !ok {
 		return false
 	}
-	m.abortDeployment(dep, origEnv, stackTouched, bg)
+	m.abortDeployment(m.Cfg(), dep, origEnv, stackTouched, bg)
 	return true
 }
 
@@ -167,20 +168,20 @@ func (m *Manager) checkAbort(dep *store.Deployment, origEnv store.Environment, s
 // serves the traffic. The new slot goes away, a route that was already
 // switched goes back to the old slot and no rollback is queued — the old
 // slot is the last good state.
-func (m *Manager) abortDeployment(dep *store.Deployment, origEnv store.Environment, stackTouched bool, bg *bgContext) {
+func (m *Manager) abortDeployment(cfg config.Config, dep *store.Deployment, origEnv store.Environment, stackTouched bool, bg *bgContext) {
 	reason, ok := m.abortReason(dep.ID)
 	if !ok {
 		return
 	}
 	_, _ = m.st.SetFinishedAtIfEmpty(dep.ID, nowStamp(), stateCanceled, stateSuperseded)
 	if bg != nil && bg.enabled {
-		m.abortBlueGreen(dep, origEnv, bg)
+		m.abortBlueGreen(cfg, dep, origEnv, bg)
 		if stackTouched {
 			// Egress allowlist (phase C3): the serving slot ran under the
 			// pre-health union during the deployment — after the slot
 			// teardown it runs the old version, so the rules of the last
 			// good deployment go back immediately.
-			m.egressRestoreLastGood(&origEnv)
+			m.egressRestoreLastGood(cfg, &origEnv)
 		}
 		return
 	}
@@ -202,7 +203,7 @@ func (m *Manager) abortDeployment(dep *store.Deployment, origEnv store.Environme
 		// deployment run (half-started, in place) — their rules were
 		// installed by the pre-health reconcile; reconcile so the members
 		// stay fresh and the rules follow the running stack.
-		m.egressReconcileEnv(&origEnv)
+		m.egressReconcileEnvWith(cfg, &origEnv)
 	}
 	if reason == stateCanceled && stackTouched {
 		m.queueRollbackAfterCancel(dep)
@@ -211,7 +212,7 @@ func (m *Manager) abortDeployment(dep *store.Deployment, origEnv store.Environme
 
 // abortBlueGreen is the abort path of a blue-green deployment: the old slot
 // and the route stay untouched, the new slot goes away.
-func (m *Manager) abortBlueGreen(dep *store.Deployment, origEnv store.Environment, bg *bgContext) {
+func (m *Manager) abortBlueGreen(cfg config.Config, dep *store.Deployment, origEnv store.Environment, bg *bgContext) {
 	// A route that was already switched goes back to the old slot.
 	if bg.switched {
 		m.revertRoute(dep.Project, dep.Env, dep.Branch, origEnv.Port, origEnv.ActiveSlot)

@@ -351,23 +351,22 @@ func TestParsePortMappings(t *testing.T) {
 	}
 }
 
-// The interval of the periodic refresh can be configured, values below ten
-// seconds fall back to 60 seconds.
+// The interval of the periodic refresh comes from the snapshot: the
+// default applies below the minimum of ten seconds. (Before phase D the
+// environment variable AIPLOY_PORT_REFRESH_INTERVAL_SEC was read here
+// directly; it now flows through the settings layers.)
 func TestPortRefreshInterval(t *testing.T) {
-	t.Setenv("AIPLOY_PORT_REFRESH_INTERVAL_SEC", "")
-	if got := portRefreshInterval().Seconds(); got != 60 {
-		t.Errorf("portRefreshInterval() = %v, want 60s", got)
+	f := setupPipeline(t)
+	f.mgr.cfg.PortRefreshIntervalSec = 0
+	if got := f.mgr.portRefreshInterval().Seconds(); got != 60 {
+		t.Errorf("portRefreshInterval() = %v, want 60s for the default", got)
 	}
-	t.Setenv("AIPLOY_PORT_REFRESH_INTERVAL_SEC", "5")
-	if got := portRefreshInterval().Seconds(); got != 60 {
+	f.mgr.cfg.PortRefreshIntervalSec = 5
+	if got := f.mgr.portRefreshInterval().Seconds(); got != 60 {
 		t.Errorf("portRefreshInterval() = %v, want 60s for a value below 10", got)
 	}
-	t.Setenv("AIPLOY_PORT_REFRESH_INTERVAL_SEC", "abc")
-	if got := portRefreshInterval().Seconds(); got != 60 {
-		t.Errorf("portRefreshInterval() = %v, want 60s for an invalid value", got)
-	}
-	t.Setenv("AIPLOY_PORT_REFRESH_INTERVAL_SEC", "30")
-	if got := portRefreshInterval().Seconds(); got != 30 {
+	f.mgr.cfg.PortRefreshIntervalSec = 30
+	if got := f.mgr.portRefreshInterval().Seconds(); got != 30 {
 		t.Errorf("portRefreshInterval() = %v, want 30s", got)
 	}
 }

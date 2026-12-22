@@ -517,10 +517,16 @@ func TestConfigMTLSCIDRsMandatoryForPublicRequired(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "mtls_enroll_cidrs") {
 		t.Fatalf("error does not name mtls_enroll_cidrs: %v", err)
 	}
-	// With CIDRs the configuration is valid.
-	path = writeConfig(t, "domain: test.local\nexposure: public\nmtls_mode: required\nmtls_enroll_cidrs: 10.0.0.0/8\n")
+	// With CIDRs the configuration is valid. Since phase D a public
+	// exposure also requires tls_mode acme (with an acme_email).
+	path = writeConfig(t, "domain: test.local\nexposure: public\nmtls_mode: required\nmtls_enroll_cidrs: 10.0.0.0/8\ntls_mode: acme\nacme_email: ops@example.com\n")
 	if _, err := Load(path); err != nil {
-		t.Fatalf("required+public with CIDRs must validate: %v", err)
+		t.Fatalf("required+public with CIDRs and ACME must validate: %v", err)
+	}
+	// Without ACME the public configuration is invalid (phase D).
+	path = writeConfig(t, "domain: test.local\nexposure: public\nmtls_mode: required\nmtls_enroll_cidrs: 10.0.0.0/8\n")
+	if _, err := Load(path); err == nil {
+		t.Fatal("public without tls_mode acme must be an error")
 	}
 	// required with lan exposure needs no CIDRs.
 	path = writeConfig(t, "domain: test.local\nexposure: lan\nmtls_mode: required\n")

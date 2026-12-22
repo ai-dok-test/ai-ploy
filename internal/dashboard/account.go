@@ -1,0 +1,577 @@
+// Package dashboard implements the operator account of the dashboard
+// (phase D, spec 07 §2): one account, one-time setup codes from the host,
+// argon2id password hashing behind a concurrency gate, account lockout and
+// the session model (idle and absolute timeout, revocation).
+//
+// There is no HTTP here — the pages and their handlers come in Pass 4 and
+// build on exactly these names. No method in this package logs passwords,
+// hashes, session ids, CSRF tokens, setup codes or the dashboard token.
+package dashboard
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"golang.org/x/crypto/argon2"
+
+	"aiploy/internal/store"
+)
+
+// Sentinels (checked with errors.Is by the HTTP layer of Pass 4).
+var (
+	ErrSetupCodeInvalid   = errors.New("setup code unknown, used or expired")
+	ErrNoAccount          = errors.New("no dashboard account exists")
+	ErrInvalidCredentials = errors.New("invalid credentials")
+	ErrAccountLocked      = errors.New("account locked")
+	ErrPasswordPolicy     = errors.New("password does not meet the policy")
+	ErrUsernamePolicy     = errors.New("username does not meet the policy")
+	ErrWrongPassword      = errors.New("wrong password")
+	ErrSession            = errors.New("session unknown, expired or revoked")
+	ErrBusy               = errors.New("too many concurrent verifications")
+)
+
+// operatorRowID is the id of the single dashboard account row; sessions
+// reference it.
+const operatorRowID = 1
+
+// Password policy (spec 07 §2.1): 12–256 characters. The length counts
+// runes, so the characters themselves stay unrestricted.
+const (
+	MinPasswordLen = 12
+	MaxPasswordLen = 256
+	// Username policy: 3–64 characters from [A-Za-z0-9_.@-], compared
+	// case-sensitively.
+	MinUsernameLen = 3
+	MaxUsernameLen = 64
+)
+
+// argon2id parameters (spec 07 §2.1). They are part of every stored hash,
+// so they can be raised later without invalidating the account.
+const (
+	argonKeyLen  = 32
+	argonSaltLen = 16
+	argonTime    = 2
+	argonMemory  = 64 * 1024 // KiB (64 MiB)
+	argonThreads = 1
+)
+
+// Session is a live dashboard session. ID is the raw session id: it exists
+// in memory and in the cookie only — the database keeps its SHA-256.
+type Session struct {
+	ID, CSRF, Username, IP           string
+	CreatedAt, LastSeenAt, ExpiresAt time.Time
+}
+
+// validPassword reports whether the password meets the policy.
+func validPassword(pw string) bool {
+	n := utf8.RuneCountInString(pw)
+	return n >= MinPasswordLen && n <= MaxPasswordLen
+}
+
+// validUsername reports whether the username meets the policy.
+func validUsername(name string) bool {
+	if n := utf8.RuneCountInString(name); n < MinUsernameLen || n > MaxUsernameLen {
+		return false
+	}
+	for _, c := range name {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '_' || c == '.' || c == '@' || c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// hashPassword hashes a password as a PHC string with the parameters of
+// this release: $argon2id$v=19$m=65536,t=2,p=1$<salt b64>$<key b64>
+// (std base64 without padding). Never logged.
+func hashPassword(password string) (string, error) {
+	salt := make([]byte, argonSaltLen)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	key := argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	return encodePHC(salt, key, argonTime, argonMemory, argonThreads), nil
+}
+
+// encodePHC renders salt and key as a PHC string.
+func encodePHC(salt, key []byte, t, m uint32, p uint8) string {
+	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
+		argon2.Version, m, t, p,
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(key))
+}
+
+// verifyPassword verifies a password against a stored PHC hash. The
+// parameters are read from the hash itself, so they can be raised later
+// without invalidating existing accounts. Any malformed hash fails closed.
+func verifyPassword(hash, password string) bool {
+	t, m, p, salt, want, ok := decodePHC(hash)
+	if !ok {
+		return false
+	}
+	got := argon2.IDKey([]byte(password), salt, t, m, p, uint32(len(want)))
+	return subtle.ConstantTimeCompare(got, want) == 1
+}
+
+// decodePHC parses an argon2id PHC string into its parameters and material.
+func decodePHC(hash string) (t, m uint32, p uint8, salt, key []byte, ok bool) {
+	parts := strings.Split(hash, "$")
+	// "", "argon2id", "v=19", "m=..,t=..,p=..", salt, key
+	if len(parts) != 6 || parts[0] != "" || parts[1] != "argon2id" {
+		return 0, 0, 0, nil, nil, false
+	}
+	if !strings.HasPrefix(parts[2], "v=") {
+		return 0, 0, 0, nil, nil, false
+	}
+	v, err := strconv.Atoi(parts[2][2:])
+	if err != nil || v != argon2.Version {
+		return 0, 0, 0, nil, nil, false
+	}
+	for _, kv := range strings.Split(parts[3], ",") {
+		k, val, found := strings.Cut(kv, "=")
+		if !found {
+			return 0, 0, 0, nil, nil, false
+		}
+		switch k {
+		case "m":
+			if m, err = parseUint32(val); err != nil {
+				return 0, 0, 0, nil, nil, false
+			}
+		case "t":
+			if t, err = parseUint32(val); err != nil {
+				return 0, 0, 0, nil, nil, false
+			}
+		case "p":
+			n, perr := parseUint32(val)
+			if perr != nil || n > 255 {
+				return 0, 0, 0, nil, nil, false
+			}
+			p = uint8(n)
+		default:
+			return 0, 0, 0, nil, nil, false
+		}
+	}
+	if m == 0 || t == 0 || p == 0 {
+		return 0, 0, 0, nil, nil, false
+	}
+	if salt, err = base64.RawStdEncoding.DecodeString(parts[4]); err != nil || len(salt) == 0 {
+		return 0, 0, 0, nil, nil, false
+	}
+	if key, err = base64.RawStdEncoding.DecodeString(parts[5]); err != nil || len(key) < 16 {
+		return 0, 0, 0, nil, nil, false
+	}
+	return t, m, p, salt, key, true
+}
+
+func parseUint32(s string) (uint32, error) {
+	n, err := strconv.ParseUint(s, 10, 32)
+	if err != nil {
+		return 0, err
+	}
+	return uint32(n), nil
+}
+
+// hashGate bounds the concurrent argon2id computations to two. It is
+// global on purpose: one process (daemon or CLI command) has one memory
+// budget, and 64 MiB per verification must not add up to an out-of-memory
+// kill under a burst of logins.
+var hashGate = newGate(2)
+
+// gateTimeout is how long a computation waits for a free slot before it
+// fails with ErrBusy. A variable so tests can shorten it.
+var gateTimeout = 2 * time.Second
+
+// gate is a simple counting semaphore with a bounded wait.
+type gate struct{ sem chan struct{} }
+
+func newGate(n int) *gate { return &gate{sem: make(chan struct{}, n)} }
+
+// acquire takes a slot, waiting at most timeout. It returns the release
+// function; ok is false when no slot became free in time.
+func (g *gate) acquire(timeout time.Duration) (release func(), ok bool) {
+	select {
+	case g.sem <- struct{}{}:
+		return func() { <-g.sem }, true
+	default:
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case g.sem <- struct{}{}:
+		return func() { <-g.sem }, true
+	case <-timer.C:
+		return nil, false
+	}
+}
+
+// hashPasswordGated hashes under the gate.
+func hashPasswordGated(password string) (string, error) {
+	release, ok := hashGate.acquire(gateTimeout)
+	if !ok {
+		return "", ErrBusy
+	}
+	defer release()
+	return hashPassword(password)
+}
+
+// verifyPasswordGated verifies under the gate.
+func verifyPasswordGated(hash, password string) (bool, error) {
+	release, ok := hashGate.acquire(gateTimeout)
+	if !ok {
+		return false, ErrBusy
+	}
+	defer release()
+	return verifyPassword(hash, password), nil
+}
+
+// dummyHash is a fixed argon2id PHC string with the standard parameters.
+// A login for an unknown username verifies against it (the result is
+// discarded), so the answer takes the same path — and roughly the same
+// time — as a wrong password: no timing oracle for the account name.
+const dummyHash = "$argon2id$v=19$m=65536,t=2,p=1$v64rWBqZthEiQ4RFiV/M1g$dGeYaELojYpT3g9y66PGVLVfQ4MPFsh5hUq7iIBUFYs"
+
+// Lockout (spec 07 §2.2): 5 failed logins for a username within 15 minutes
+// lock that username for 15 minutes. In memory — it resets with the
+// daemon, like the rate limits of the API.
+const (
+	LockoutFailures = 5
+	LockoutWindow   = 15 * time.Minute
+	LockoutDuration = 15 * time.Minute
+	// MaxTrackedUsernames bounds the counter map: beyond it the oldest
+	// username is evicted (a memory-exhaustion guard against garbage
+	// usernames; the map only grows through failed logins).
+	MaxTrackedUsernames = 1024
+)
+
+// lockouts is the in-memory lockout state, per Accounts instance.
+type lockouts struct {
+	mu    sync.Mutex
+	fails map[string][]time.Time
+	until map[string]time.Time
+	order []string // usernames in first-seen order, for the bounded eviction
+}
+
+func newLockouts() *lockouts {
+	return &lockouts{fails: map[string][]time.Time{}, until: map[string]time.Time{}}
+}
+
+// locked reports whether the username is locked at now. No hash is
+// computed while locked (checked before any verification).
+func (l *lockouts) locked(name string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.until[name].After(now)
+}
+
+// recordFailure counts one failed login for the username. Failures outside
+// the window do not count.
+func (l *lockouts) recordFailure(name string, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.track(name)
+	cut := now.Add(-LockoutWindow)
+	kept := l.fails[name][:0]
+	for _, t := range l.fails[name] {
+		if t.After(cut) {
+			kept = append(kept, t)
+		}
+	}
+	kept = append(kept, now)
+	l.fails[name] = kept
+	if len(kept) >= LockoutFailures {
+		l.until[name] = now.Add(LockoutDuration)
+	}
+}
+
+// reset clears the counters of a username (after a successful login).
+func (l *lockouts) reset(name string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.fails, name)
+	delete(l.until, name)
+}
+
+// track registers a username in the bounded map, evicting the oldest.
+func (l *lockouts) track(name string) {
+	if _, ok := l.fails[name]; ok {
+		return
+	}
+	l.fails[name] = nil
+	l.order = append(l.order, name)
+	if len(l.order) > MaxTrackedUsernames {
+		oldest := l.order[0]
+		l.order = l.order[1:]
+		delete(l.fails, oldest)
+		delete(l.until, oldest)
+	}
+}
+
+// Accounts is the dashboard account service: the store, the clock (tests
+// inject a fake) and the in-memory lockout counters.
+type Accounts struct {
+	st    *store.Store
+	clock func() time.Time
+	locks *lockouts
+}
+
+// New builds an Accounts on a store. One instance per process (the daemon
+// and each CLI command create their own; the lockout counters are not
+// shared between processes).
+func New(st *store.Store) *Accounts {
+	return &Accounts{st: st, clock: time.Now, locks: newLockouts()}
+}
+
+// SetClock replaces the clock (tests).
+func (a *Accounts) SetClock(now func() time.Time) { a.clock = now }
+
+// Exists reports whether an operator account exists (GET /health reports
+// it; the installer prints a setup code only while it does not).
+func (a *Accounts) Exists() (bool, error) {
+	_, ok, err := a.st.DashboardOperator()
+	return ok, err
+}
+
+// DefaultSetupCodeTTL is the lifetime of a setup code (spec 07 §2.1).
+const DefaultSetupCodeTTL = 24 * time.Hour
+
+// MintSetupCode mints a one-time code dsc_<12hex>_<48hex> and returns it
+// exactly once — the store keeps only its SHA-256. Minting invalidates
+// every earlier unused code. ttl <= 0 means the default of 24 h.
+func (a *Accounts) MintSetupCode(ttl time.Duration) (code string, expires time.Time, err error) {
+	if ttl <= 0 {
+		ttl = DefaultSetupCodeTTL
+	}
+	id := store.RandID("dsc_")
+	secret := make([]byte, 24)
+	if _, err := rand.Read(secret); err != nil {
+		return "", time.Time{}, err
+	}
+	code = id + "_" + hex.EncodeToString(secret)
+	now := a.clock()
+	expires = now.Add(ttl)
+	if err := a.st.InsertDashboardSetupCode(id, store.HashToken(code), rfc3339(now), rfc3339(expires)); err != nil {
+		return "", time.Time{}, err
+	}
+	return code, expires, nil
+}
+
+// setupCodeID validates the format dsc_<12hex>_<48hex> and returns the id
+// part (dsc_<12hex>), which is the primary key of the store row.
+func setupCodeID(code string) (string, bool) {
+	parts := strings.Split(code, "_")
+	if len(parts) != 3 || parts[0] != "dsc" {
+		return "", false
+	}
+	if len(parts[1]) != 12 || len(parts[2]) != 48 || !isHex(parts[1]) || !isHex(parts[2]) {
+		return "", false
+	}
+	return parts[0] + "_" + parts[1], true
+}
+
+func isHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// Setup consumes a one-time code and creates or resets the account
+// (POST /setup of Pass 4). The code is consumed atomically before the
+// account is touched — exactly one row, so a second setup with the same
+// code fails. A reset revokes every session and rotates the dashboard
+// token, and always returns a fresh session.
+func (a *Accounts) Setup(code, username, password, ip string) (Session, error) {
+	now := a.clock()
+	if !validUsername(username) {
+		return Session{}, ErrUsernamePolicy
+	}
+	if !validPassword(password) {
+		return Session{}, ErrPasswordPolicy
+	}
+	id, ok := setupCodeID(code)
+	if !ok {
+		return Session{}, ErrSetupCodeInvalid
+	}
+	// A reset keeps the username (design review): the check only reads.
+	row, exists, err := a.st.DashboardOperator()
+	if err != nil {
+		return Session{}, err
+	}
+	if exists && row.Username != username {
+		return Session{}, ErrUsernamePolicy
+	}
+	// The consume happens first and must change exactly one row: the
+	// single-use guarantee holds even under concurrent setups.
+	consumed, err := a.st.ConsumeDashboardSetupCode(id, store.HashToken(code), rfc3339(now))
+	if err != nil {
+		return Session{}, err
+	}
+	if !consumed {
+		return Session{}, ErrSetupCodeInvalid
+	}
+	hash, err := hashPasswordGated(password)
+	if err != nil {
+		return Session{}, err
+	}
+	if err := a.st.SetDashboardOperator(username, hash); err != nil {
+		return Session{}, err
+	}
+	// Reset semantics: no session and no dashboard token survives.
+	if _, err := a.st.RevokeDashboardSessions(operatorRowID, ""); err != nil {
+		return Session{}, err
+	}
+	if _, err := a.st.RotateDashboardToken(); err != nil {
+		return Session{}, err
+	}
+	row, exists, err = a.st.DashboardOperator()
+	if err != nil {
+		return Session{}, err
+	}
+	if !exists {
+		return Session{}, ErrNoAccount
+	}
+	return a.createSession(row, ip, now)
+}
+
+// Set creates or updates the account without a code (root on the host:
+// `aiployd operator set`, installer flags). Unlike Setup it may change the
+// username; like Setup it revokes every session and rotates the dashboard
+// token.
+func (a *Accounts) Set(username, password string) error {
+	if !validUsername(username) {
+		return ErrUsernamePolicy
+	}
+	if !validPassword(password) {
+		return ErrPasswordPolicy
+	}
+	hash, err := hashPasswordGated(password)
+	if err != nil {
+		return err
+	}
+	if err := a.st.SetDashboardOperator(username, hash); err != nil {
+		return err
+	}
+	if _, err := a.st.RevokeDashboardSessions(operatorRowID, ""); err != nil {
+		return err
+	}
+	_, err = a.st.RotateDashboardToken()
+	return err
+}
+
+// Login verifies the credentials and always creates a new session (an id
+// is never reused). Failures are counted per username regardless of the
+// address; the ip is stored for information only.
+func (a *Accounts) Login(username, password, ip string) (Session, error) {
+	now := a.clock()
+	// The lockout check comes first: no hash is computed while locked.
+	if a.locks.locked(username, now) {
+		return Session{}, ErrAccountLocked
+	}
+	row, exists, err := a.st.DashboardOperator()
+	if err != nil {
+		return Session{}, err
+	}
+	if !exists {
+		return Session{}, ErrNoAccount
+	}
+	// The verification runs under the gate; an unknown username runs the
+	// same-shaped verification against the fixed dummy hash.
+	hash := dummyHash
+	if row.Username == username {
+		hash = row.PasswordHash
+	}
+	ok, err := verifyPasswordGated(hash, password)
+	if err != nil {
+		return Session{}, err // ErrBusy
+	}
+	if !ok {
+		a.locks.recordFailure(username, now)
+		return Session{}, ErrInvalidCredentials
+	}
+	a.locks.reset(username)
+	return a.createSession(row, ip, now)
+}
+
+// ChangePassword verifies the old password, sets the new one and ends
+// every other session (the current one stays, spec 07 §2.2).
+func (a *Accounts) ChangePassword(s Session, oldPassword, newPassword string) error {
+	// The session must still be valid: an expired or revoked session
+	// cannot change the password (Lookup fails closed).
+	cur, err := a.Lookup(s.ID)
+	if err != nil {
+		return err
+	}
+	if !validPassword(newPassword) {
+		return ErrPasswordPolicy
+	}
+	row, exists, err := a.st.DashboardOperator()
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return ErrNoAccount
+	}
+	ok, err := verifyPasswordGated(row.PasswordHash, oldPassword)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrWrongPassword
+	}
+	hash, err := hashPasswordGated(newPassword)
+	if err != nil {
+		return err
+	}
+	if err := a.st.SetDashboardOperator(cur.Username, hash); err != nil {
+		return err
+	}
+	_, err = a.st.RevokeDashboardSessions(operatorRowID, store.HashToken(cur.ID))
+	return err
+}
+
+// Logout ends one session.
+func (a *Accounts) Logout(id string) error {
+	return a.st.RevokeDashboardSession(store.HashToken(id))
+}
+
+// RevokeAll ends every session ("log out everywhere").
+func (a *Accounts) RevokeAll() error {
+	_, err := a.st.RevokeDashboardSessions(operatorRowID, "")
+	return err
+}
+
+// DashboardToken returns the active token the dashboard acts through
+// (fails closed with store.ErrDashboardToken when it is missing or
+// revoked — the HTTP layer answers the setup page in that state).
+func (a *Accounts) DashboardToken() (string, error) {
+	return a.st.DashboardToken()
+}
+
+// Prune deletes ended sessions and used/expired setup codes (older than
+// 24 h for sessions). The daemon calls it with its daily sweep.
+func (a *Accounts) Prune() error {
+	now := rfc3339(a.clock())
+	if _, err := a.st.PruneDashboardSessions(now); err != nil {
+		return err
+	}
+	_, err := a.st.PruneDashboardSetupCodes(now)
+	return err
+}
+
+// rfc3339 formats a time the way every store timestamp is written.
+func rfc3339(t time.Time) string { return t.UTC().Format(time.RFC3339) }

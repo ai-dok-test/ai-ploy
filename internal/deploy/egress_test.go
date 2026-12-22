@@ -847,7 +847,7 @@ func TestEgressKillSwitchRemovesRules(t *testing.T) {
 	t.Cleanup(func() { egressLookPath = oldLook })
 	mf := Manifest{}
 	mf.Egress.Allow = []string{"203.0.113.0/24", "github.com:443"}
-	if err := f.mgr.egressPreflight(&mf); err != nil {
+	if err := f.mgr.egressPreflight(f.cfg, &mf); err != nil {
 		t.Errorf("preflight with kill switch = %v, want nil", err)
 	}
 	changed, err := f.mgr.egressReconcileEnvCount(&env, "")
@@ -904,7 +904,7 @@ func TestEgressPreflightTools(t *testing.T) {
 	}
 	mf := Manifest{}
 	mf.Egress.Allow = []string{"1.1.1.1", "github.com:443"}
-	err := f.mgr.egressPreflight(&mf)
+	err := f.mgr.egressPreflight(f.cfg, &mf)
 	if err == nil {
 		t.Fatal("the preflight must fail without ipset")
 	}
@@ -913,12 +913,12 @@ func TestEgressPreflightTools(t *testing.T) {
 	}
 	// An invalid entry fails with invalid_egress_rule.
 	mf.Egress.Allow = []string{"fe80::1"}
-	if err := f.mgr.egressPreflight(&mf); err == nil || !strings.Contains(err.Error(), "invalid_egress_rule") {
+	if err := f.mgr.egressPreflight(f.cfg, &mf); err == nil || !strings.Contains(err.Error(), "invalid_egress_rule") {
 		t.Errorf("preflight with an invalid entry = %v, want invalid_egress_rule", err)
 	}
 	// Without an allowlist the tools do not matter.
 	mf.Egress.Allow = nil
-	if err := f.mgr.egressPreflight(&mf); err != nil {
+	if err := f.mgr.egressPreflight(f.cfg, &mf); err != nil {
 		t.Errorf("preflight without allowlist = %v, want nil", err)
 	}
 }
@@ -1377,20 +1377,20 @@ func TestEgressPreflightTypedErrors(t *testing.T) {
 	// does not matter: the parse error wins).
 	mf := Manifest{}
 	mf.Egress.Allow = []string{"169.254.169.254/32"}
-	err := f.mgr.egressPreflight(&mf)
+	err := f.mgr.egressPreflight(f.cfg, &mf)
 	var typed *egress.TypedError
 	if !errors.As(err, &typed) || typed.Code != "egress_rule_protected" {
 		t.Errorf("protected entry: error %v, want typed egress_rule_protected", err)
 	}
 	// A malformed entry is typed invalid_egress_rule.
 	mf.Egress.Allow = []string{"fe80::1"}
-	err = f.mgr.egressPreflight(&mf)
+	err = f.mgr.egressPreflight(f.cfg, &mf)
 	if !errors.As(err, &typed) || typed.Code != "invalid_egress_rule" {
 		t.Errorf("malformed entry: error %v, want typed invalid_egress_rule", err)
 	}
 	// A valid allowlist with a missing tool stays tooling.
 	mf.Egress.Allow = []string{"203.0.113.0/24", "github.com:443"}
-	err = f.mgr.egressPreflight(&mf)
+	err = f.mgr.egressPreflight(f.cfg, &mf)
 	if err == nil || errors.As(err, &typed) {
 		t.Errorf("missing tool: error %v, want untyped (egress_unavailable)", err)
 	}
@@ -1686,7 +1686,7 @@ func TestEgressLoopReconcilesRunningSHA(t *testing.T) {
 	}
 	// The new deployment started its up (pre-health) — the memory holds B;
 	// B's manifest has a port entry, A's does not.
-	if err := f.mgr.egressReconcilePreHealth(&env, shaB); err != nil {
+	if err := f.mgr.egressReconcilePreHealth(f.cfg, &env, shaB); err != nil {
 		t.Fatalf("pre-health: %v", err)
 	}
 	chain := st.chains[egress.EnvChain("shop", "dev", "")]

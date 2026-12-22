@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"aiploy/internal/config"
 	"aiploy/internal/store"
 )
 
@@ -66,25 +67,36 @@ func parseEnvFile(path string) ([]string, error) {
 	return out, nil
 }
 
-// resticEnv builds the environment for every restic call. The optional env
-// file (cfg.BackupResticEnvFile) is read on every call, so rotated
-// credentials take effect without a restart.
-func (m *Manager) resticEnv() ([]string, error) {
+// resticEnv builds the environment for every restic call from the given
+// snapshot view. The optional env file (backup_restic_env_file) is read on
+// every call, so rotated credentials take effect without a restart.
+func (m *Manager) resticEnvCfg(cfg config.Config) ([]string, error) {
 	env := append([]string{}, os.Environ()...)
-	if path := strings.TrimSpace(m.cfg.BackupResticEnvFile); path != "" {
+	if path := strings.TrimSpace(cfg.BackupResticEnvFile); path != "" {
 		vars, err := parseEnvFile(path)
 		if err != nil {
 			return nil, err
 		}
 		env = append(env, vars...)
 	}
-	env = append(env, "RESTIC_REPOSITORY="+m.cfg.BackupRepo)
-	env = append(env, "RESTIC_PASSWORD_FILE="+m.cfg.BackupPassFile)
+	env = append(env, "RESTIC_REPOSITORY="+cfg.BackupRepo)
+	env = append(env, "RESTIC_PASSWORD_FILE="+cfg.BackupPassFile)
 	return env, nil
 }
 
+// resticEnv reads the backup settings from the current snapshot (the tests
+// call this form; the backup passes pass their own snapshot through
+// resticEnvCfg).
+func (m *Manager) resticEnv() ([]string, error) {
+	return m.resticEnvCfg(m.Cfg())
+}
+
 func (m *Manager) ensureResticRepo() error {
-	env, err := m.resticEnv()
+	return m.ensureResticRepoCfg(m.Cfg())
+}
+
+func (m *Manager) ensureResticRepoCfg(cfg config.Config) error {
+	env, err := m.resticEnvCfg(cfg)
 	if err != nil {
 		return err
 	}
@@ -99,13 +111,13 @@ func (m *Manager) ensureResticRepo() error {
 	// or with the hint "Is there a repository at the following location".
 	if strings.Contains(text, "repository does not exist") ||
 		strings.Contains(text, "Is there a repository at the following location") {
-		if !isRemoteRepo(m.cfg.BackupRepo) {
+		if !isRemoteRepo(cfg.BackupRepo) {
 			// Only a local repository is a directory that we may create.
-			if err := os.MkdirAll(m.cfg.BackupRepo, 0o750); err != nil {
+			if err := os.MkdirAll(cfg.BackupRepo, 0o750); err != nil {
 				return err
 			}
 		}
-		initEnv, err := m.resticEnv()
+		initEnv, err := m.resticEnvCfg(cfg)
 		if err != nil {
 			return err
 		}
@@ -146,10 +158,14 @@ type resticSnapshot struct {
 }
 
 func (m *Manager) listSnapshots(project string) ([]resticSnapshot, error) {
-	if err := m.ensureResticRepo(); err != nil {
+	return m.listSnapshotsCfg(m.Cfg(), project)
+}
+
+func (m *Manager) listSnapshotsCfg(cfg config.Config, project string) ([]resticSnapshot, error) {
+	if err := m.ensureResticRepoCfg(cfg); err != nil {
 		return nil, err
 	}
-	env, err := m.resticEnv()
+	env, err := m.resticEnvCfg(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +183,11 @@ func (m *Manager) listSnapshots(project string) ([]resticSnapshot, error) {
 }
 
 func (m *Manager) ListBackups(project string) ([]BackupInfo, error) {
-	snaps, err := m.listSnapshots(project)
+	return m.listBackupsCfg(m.Cfg(), project)
+}
+
+func (m *Manager) listBackupsCfg(cfg config.Config, project string) ([]BackupInfo, error) {
+	snaps, err := m.listSnapshotsCfg(cfg, project)
 	if err != nil {
 		return nil, err
 	}
@@ -185,12 +205,18 @@ func (m *Manager) ListBackups(project string) ([]BackupInfo, error) {
 	return out, nil
 }
 
-// CreateBackup backs up all named volumes of the beta environment.
+// CreateBackup backs up all named volumes of the beta environment. One
+// backup is one pass (phase D): the backup settings are read from the
+// snapshot once at its start.
 func (m *Manager) CreateBackup(project string) ([]BackupInfo, error) {
+	return m.createBackupCfg(m.Cfg(), project)
+}
+
+func (m *Manager) createBackupCfg(cfg config.Config, project string) ([]BackupInfo, error) {
 	if _, ok := m.st.EnvironmentByKind(project, "beta"); !ok {
 		return nil, fmt.Errorf("beta environment not found")
 	}
-	if err := m.ensureResticRepo(); err != nil {
+	if err := m.ensureResticRepoCfg(cfg); err != nil {
 		return nil, err
 	}
 	vols, err := m.betaVolumes(project)
@@ -208,7 +234,7 @@ func (m *Manager) CreateBackup(project string) ([]BackupInfo, error) {
 		}
 		var stderr bytes.Buffer
 		tarCmd.Stderr = &stderr
-		resticEnv, err := m.resticEnv()
+		resticEnv, err := m.resticEnvCfg(cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -227,13 +253,17 @@ func (m *Manager) CreateBackup(project string) ([]BackupInfo, error) {
 			return nil, fmt.Errorf("restic backup %s: %v %s", vol, rerr, rout.String())
 		}
 	}
-	return m.ListBackups(project)
+	return m.listBackupsCfg(cfg, project)
 }
 
 // RestoreBackup restores a volume from a snapshot and restarts
 // danach die beta-Environment auf dem target state neu.
 func (m *Manager) RestoreBackup(project, snapshotID string) error {
-	snaps, err := m.listSnapshots(project)
+	return m.restoreBackupCfg(m.Cfg(), project, snapshotID)
+}
+
+func (m *Manager) restoreBackupCfg(cfg config.Config, project, snapshotID string) error {
+	snaps, err := m.listSnapshotsCfg(cfg, project)
 	if err != nil {
 		return err
 	}
@@ -270,7 +300,7 @@ func (m *Manager) RestoreBackup(project, snapshotID string) error {
 	_ = exec.Command("docker", append(args, "stop")...).Run()
 
 	// Unpack the snapshot into the volume: restic dump -> tar into container
-	resticEnv, err := m.resticEnv()
+	resticEnv, err := m.resticEnvCfg(cfg)
 	if err != nil {
 		return err
 	}

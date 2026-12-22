@@ -17,6 +17,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"aiploy/internal/config"
 	"aiploy/internal/egress"
 	"aiploy/internal/store"
 )
@@ -140,21 +141,31 @@ func egressToolsAvailable() error {
 // a missing tool is plain tooling (egress_unavailable). Either way the
 // deployment fails closed before the build: a stack that asked for an
 // allowlist must not start unfiltered.
-func (m *Manager) egressPreflight(mf *Manifest) error {
+// egressPreflight validates the allowlist of the incoming deployment
+// against the pass's snapshot view of egress_allow_private.
+func (m *Manager) egressPreflight(cfg config.Config, mf *Manifest) error {
 	if !egressEnabled() {
 		return nil
 	}
 	if len(mf.Egress.Allow) == 0 {
 		return nil
 	}
-	if _, err := egress.ParseRules(mf.Egress.Allow, m.cfg.EgressAllowPrivateEnabled()); err != nil {
+	if _, err := egress.ParseRules(mf.Egress.Allow, cfg.EgressAllowPrivateEnabled()); err != nil {
 		return err
 	}
 	return egressToolsAvailable()
 }
 
+// egressReconcileEnv reconciles one environment against its current
+// snapshot view (destroy path; the deployment thread passes its pass
+// config through egressReconcileEnvWith).
 func (m *Manager) egressReconcileEnv(env *store.Environment) error {
-	_, err := m.egressReconcileEnvCount(env, "")
+	return m.egressReconcileEnvWith(m.Cfg(), env)
+}
+
+// egressReconcileEnvWith is egressReconcileEnv with the pass's snapshot.
+func (m *Manager) egressReconcileEnvWith(cfg config.Config, env *store.Environment) error {
+	_, err := m.egressReconcileEnvCountWith(cfg, env, "")
 	return err
 }
 
@@ -179,7 +190,16 @@ const (
 // of sha (or of its current deployment when sha is empty) and reports
 // whether its rules changed (see egress.Apply). With the kill switch on it
 // removes the environment's rules instead: the platform default applies.
+// egressReconcileEnvCount reconciles against the current snapshot (the
+// tests and the wrappers call this form).
 func (m *Manager) egressReconcileEnvCount(env *store.Environment, sha string) (int, error) {
+	return m.egressReconcileEnvCountWith(m.Cfg(), env, sha)
+}
+
+// egressReconcileEnvCountWith is egressReconcileEnvCount with the pass's
+// snapshot view of egress_allow_private: one egress pass reconciles every
+// environment against the configuration it started with.
+func (m *Manager) egressReconcileEnvCountWith(cfg config.Config, env *store.Environment, sha string) (int, error) {
 	if !egressEnabled() {
 		// Kill switch: the rules go (chains, jumps, sets — once; the
 		// steady state after removal is command-free).
@@ -188,7 +208,7 @@ func (m *Manager) egressReconcileEnvCount(env *store.Environment, sha string) (i
 	if _, err := egressLookPath("iptables"); err != nil {
 		return 0, fmt.Errorf("iptables is required for the egress reconciliation (%v)", err)
 	}
-	rules, state := m.egressRules(env, sha)
+	rules, state := m.egressRules(cfg, env, sha)
 	switch state {
 	case egressRulesKnown:
 		if len(rules) == 0 {
@@ -196,7 +216,7 @@ func (m *Manager) egressReconcileEnvCount(env *store.Environment, sha string) (i
 			// chains of the environment go.
 			return m.egressRemoveEnvCount(env)
 		}
-		return m.egressApplyRules(env, rules)
+		return m.egressApplyRules(cfg, env, rules)
 	case egressRulesProtected:
 		// The opt-in is off and the manifest carries a protected entry: the
 		// installed rules must not survive (they were built under the
@@ -221,27 +241,27 @@ func (m *Manager) egressReconcileEnvCount(env *store.Environment, sha string) (i
 // serving until the post-success reconcile applies the new state. It also
 // records the commit whose up last started (the loop reconciles the running
 // stack; the memory falls back to the last good deployment after a restart).
-func (m *Manager) egressReconcilePreHealth(env *store.Environment, sha string) error {
+func (m *Manager) egressReconcilePreHealth(cfg config.Config, env *store.Environment, sha string) error {
 	egressSetRunningSHA(env.ID, sha)
-	newRules, state := m.egressRules(env, sha)
+	newRules, state := m.egressRules(cfg, env, sha)
 	if state != egressRulesKnown || len(newRules) == 0 {
 		return nil
 	}
 	rules := newRules
-	oldRules, oldState := m.egressRules(env, "")
+	oldRules, oldState := m.egressRules(cfg, env, "")
 	if oldState == egressRulesKnown && len(oldRules) > 0 {
 		rules = egress.MergeRules(newRules, oldRules)
 	}
 	// Old state unknown/protected/no current deployment: the incoming rules
 	// are applied as they are (a first deployment has no old rules; a
 	// failing restore is covered by the failure and abort paths).
-	_, err := m.egressApplyRules(env, rules)
+	_, err := m.egressApplyRules(cfg, env, rules)
 	return err
 }
 
 // egressApplyRules brings the environment's rules in line with the given
 // (already validated) rules: sets, chain, jumps, stale removals.
-func (m *Manager) egressApplyRules(env *store.Environment, rules []egress.Rule) (int, error) {
+func (m *Manager) egressApplyRules(cfg config.Config, env *store.Environment, rules []egress.Rule) (int, error) {
 	if err := egressToolsAvailable(); err != nil {
 		return 0, err
 	}
@@ -252,7 +272,7 @@ func (m *Manager) egressApplyRules(env *store.Environment, rules []egress.Rule) 
 	if err != nil {
 		return 0, err
 	}
-	privateUsed, rerr := m.egressResolveHosts(env, rules)
+	privateUsed, rerr := m.egressResolveHosts(cfg, env, rules)
 	if rerr != nil {
 		// A hostname that does not resolve contributes no entries; its old
 		// entries expire via the ipset timeout (that destination is blocked
@@ -307,13 +327,13 @@ func (m *Manager) egressRefreshSetMembers(env *store.Environment) (int, error) {
 // the serving slot runs the old version, and the loop must not re-apply the
 // failed deployment's rules. Used by the blue-green failure path and the
 // abort path.
-func (m *Manager) egressRestoreLastGood(env *store.Environment) {
+func (m *Manager) egressRestoreLastGood(cfg config.Config, env *store.Environment) {
 	dep, ok := m.st.DeploymentByID(env.CurrentDeploymentID)
 	if !ok || dep.SHA == "" {
 		return // nothing determinable: the loop keeps refreshing the members
 	}
 	egressSetRunningSHA(env.ID, dep.SHA)
-	if _, err := m.egressReconcileEnvCount(env, dep.SHA); err != nil {
+	if _, err := m.egressReconcileEnvCountWith(cfg, env, dep.SHA); err != nil {
 		log.Printf("egress %s/%s: restoring the rules of %s: %v", env.Project, env.Kind, shortSHA(dep.SHA), err)
 	}
 }
@@ -344,7 +364,7 @@ func egressRunner(ctx context.Context, bin string, args []string) (string, error
 //     protected range and the opt-in is off — the installed rules must not
 //     survive; the caller removes them. Audited as egress.rules_protected
 //     (403).
-func (m *Manager) egressRules(env *store.Environment, sha string) ([]egress.Rule, egressRulesState) {
+func (m *Manager) egressRules(cfg config.Config, env *store.Environment, sha string) ([]egress.Rule, egressRulesState) {
 	resource := env.Project + "/" + env.Kind
 	unknown := func(why, detail string) ([]egress.Rule, egressRulesState) {
 		return nil, m.egressAuditRulesUnknown(env, why, detail)
@@ -376,7 +396,7 @@ func (m *Manager) egressRules(env *store.Environment, sha string) ([]egress.Rule
 	if len(mf.Egress.Allow) == 0 {
 		return nil, egressRulesKnown
 	}
-	rules, err := egress.ParseRules(mf.Egress.Allow, m.cfg.EgressAllowPrivateEnabled())
+	rules, err := egress.ParseRules(mf.Egress.Allow, cfg.EgressAllowPrivateEnabled())
 	if err != nil {
 		var typed *egress.TypedError
 		if errors.As(err, &typed) && typed.Code == "egress_rule_protected" {
@@ -426,9 +446,9 @@ func (m *Manager) egressSubnets(env *store.Environment) ([]string, error) {
 // are returned for the egress.private_allowed audit. The errors of single
 // names are collected and returned together; only the caller decides how to
 // proceed (see egressReconcileEnvCount).
-func (m *Manager) egressResolveHosts(env *store.Environment, rules []egress.Rule) ([]string, error) {
-	allowPrivate := m.cfg.EgressAllowPrivateEnabled()
-	resolver := egressResolverFor(m.cfg.DNSAddr)
+func (m *Manager) egressResolveHosts(cfg config.Config, env *store.Environment, rules []egress.Rule) ([]string, error) {
+	allowPrivate := cfg.EgressAllowPrivateEnabled()
+	resolver := egressResolverFor(cfg.DNSAddr)
 	var errs []error
 	var privateUsed []string
 	for i := range rules {
@@ -525,6 +545,10 @@ func (m *Manager) EgressReconcileAll() (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	// One egress pass reads the snapshot once at its start (phase D):
+	// every environment of this pass is reconciled against the same view
+	// of egress_allow_private.
+	cfg := m.Cfg()
 	changed := 0
 	var errs []error
 	for i := range envs {
@@ -537,7 +561,7 @@ func (m *Manager) EgressReconcileAll() (int, error) {
 		var n int
 		var err error
 		if egressEnabled() {
-			n, err = m.egressReconcileEnvCount(&env, "")
+			n, err = m.egressReconcileEnvCountWith(cfg, &env, "")
 		} else {
 			n, err = m.egressRemoveEnvCount(&env)
 		}

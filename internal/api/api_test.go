@@ -21,6 +21,9 @@ type testEnv struct {
 	oper   string
 	scoped string
 	st     *store.Store
+	// api is the server itself (for tests that need the unexported
+	// methods, e.g. the settings tests).
+	api *Server
 }
 
 // startFakeCaddy starts the admin socket of a fake Caddy: it answers the
@@ -60,7 +63,7 @@ func setup(t *testing.T) testEnv {
 	agent, _, _ := st.NewToken("agent", "agent", "")
 	oper, _, _ := st.NewToken("operator", "operator", "")
 	scoped, _, _ := st.NewToken("scoped", "agent", "shop")
-	return testEnv{srv: ts, agent: agent, oper: oper, scoped: scoped, st: st}
+	return testEnv{srv: ts, agent: agent, oper: oper, scoped: scoped, st: st, api: srv}
 }
 
 func (e testEnv) do(t *testing.T, method, path, token string, body any) (int, map[string]any) {

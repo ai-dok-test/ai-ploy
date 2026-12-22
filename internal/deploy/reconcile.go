@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"aiploy/internal/config"
 	"aiploy/internal/store"
 )
 
@@ -204,12 +205,32 @@ func (m *Manager) ReconcileAll() {
 }
 
 // StartReconciler starts the periodic check (interval with ±20% jitter).
+// The signature keeps the start-up interval; when a settings manager is
+// attached, reconcile_interval_sec from the snapshot wins per iteration.
 func (m *Manager) StartReconciler(interval time.Duration) {
 	go func() {
+		last := time.Duration(0)
 		for {
+			if m.set != nil {
+				live := m.reconcileInterval()
+				if live != interval {
+					intervalLoopLog("reconciler", last, live)
+					interval = live
+				}
+				last = live
+			}
 			m.ReconcileAll()
 			jitter := time.Duration(float64(interval) * 0.2 * (randFloat()*2 - 1))
-			time.Sleep(interval + jitter)
+			<-m.after(interval + jitter)
 		}
 	}()
+}
+
+// reconcileInterval returns the reconciler interval from the snapshot.
+func (m *Manager) reconcileInterval() time.Duration {
+	secs := m.Cfg().ReconcileIntervalSec
+	if secs < config.MinReconcileIntervalSec {
+		secs = config.DefaultReconcileIntervalSec
+	}
+	return time.Duration(secs) * time.Second
 }

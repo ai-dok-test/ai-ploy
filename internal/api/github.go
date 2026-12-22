@@ -119,7 +119,9 @@ func (s *Server) githubClient() (*github.Client, error) {
 	if !ok {
 		return nil, github.ErrNotConfigured
 	}
-	return github.ForApp(appID, keyPEM, s.cfg.GitHubAPI())
+	// github_api_url is a runtime setting (phase D): the snapshot decides
+	// per call.
+	return github.ForApp(appID, keyPEM, s.Cfg().GitHubAPI())
 }
 
 // githubOwnerRepo extracts owner and repo from an https github.com URL;

@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"aiploy/internal/proxy"
+	"aiploy/internal/config"
 	"aiploy/internal/store"
 )
 
@@ -28,6 +28,12 @@ import (
 const (
 	monitorFallbackIntervalSec = 30
 	monitorFallbackThreshold   = 3
+
+	// The bounds below which the pass falls back to the defaults (a
+	// normalized configuration never has such values; ApplySetting
+	// rejects them for the API).
+	monitorMinIntervalSec = config.MinMonitorIntervalSec
+	monitorMinThreshold   = config.MinMonitorFailThreshold
 )
 
 // monitorState keeps the number of consecutive failed probes per
@@ -71,10 +77,12 @@ func (m *Manager) counters() *monitorState {
 	return m.monCounters
 }
 
-// monitorInterval returns the interval of the monitoring loop.
+// monitorInterval returns the interval of the monitoring loop from the
+// current snapshot. A loaded configuration is normalized; the fallbacks
+// only catch a Config literal built by hand.
 func (m *Manager) monitorInterval() time.Duration {
-	secs := m.cfg.MonitorIntervalSec
-	if secs < 5 {
+	secs := m.Cfg().MonitorIntervalSec
+	if secs < monitorMinIntervalSec {
 		secs = monitorFallbackIntervalSec
 	}
 	return time.Duration(secs) * time.Second
@@ -82,18 +90,25 @@ func (m *Manager) monitorInterval() time.Duration {
 
 // monitorThreshold returns the number of consecutive failed probes that
 // raise an alarm.
-func (m *Manager) monitorThreshold() int {
-	if m.cfg.MonitorFailThreshold < 1 {
+func monitorThresholdFrom(cfg config.Config) int {
+	if cfg.MonitorFailThreshold < monitorMinThreshold {
 		return monitorFallbackThreshold
 	}
-	return m.cfg.MonitorFailThreshold
+	return cfg.MonitorFailThreshold
 }
 
-// monitorPass is the state of one monitoring pass.
+// monitorPass is the state of one monitoring pass. The pass reads the
+// snapshot once at its start: threshold, automatic rollback, webhook and
+// domain are fixed for the whole pass even if a setting changes in
+// between.
 type monitorPass struct {
 	mgr       *Manager
+	cfg       config.Config
 	threshold int
-	counters  *monitorState
+	// autoRollback and webhook are the pass's view of the settings.
+	autoRollback bool
+	webhook      string
+	counters     *monitorState
 	// portChanged reports that at least one stored port was corrected in
 	// this pass; the proxy configuration is reloaded once after the pass.
 	portChanged bool
@@ -111,7 +126,16 @@ func (m *Manager) MonitorOnce() {
 		log.Printf("monitor: reading the environments failed: %v", err)
 		return
 	}
-	pass := &monitorPass{mgr: m, threshold: m.monitorThreshold(), counters: m.counters()}
+	// One snapshot read per pass (phase D).
+	cfg := m.Cfg()
+	pass := &monitorPass{
+		mgr:          m,
+		cfg:          cfg,
+		threshold:    monitorThresholdFrom(cfg),
+		autoRollback: cfg.MonitorAutoRollback,
+		webhook:      cfg.MonitorWebhookURL,
+		counters:     m.counters(),
+	}
 	for _, e := range envs {
 		pass.environment(e)
 	}
@@ -126,15 +150,26 @@ func (m *Manager) MonitorOnce() {
 }
 
 // StartMonitor starts the runtime monitoring. The first pass runs after one
-// interval, not immediately after the start.
+// interval, not immediately after the start. The interval is read from the
+// snapshot per iteration: a changed monitor_interval_sec is effective in
+// the next pass.
 func (m *Manager) StartMonitor() {
-	interval := m.monitorInterval()
-	go func() {
-		for {
-			time.Sleep(interval)
-			m.MonitorOnce()
+	go m.runMonitorLoop()
+}
+
+// runMonitorLoop is the loop body of the runtime monitoring (started by
+// StartMonitor; tests start it directly with a fake clock).
+func (m *Manager) runMonitorLoop() {
+	last := time.Duration(0)
+	for {
+		interval := m.monitorInterval()
+		if last != 0 && interval != last {
+			log.Printf("monitor: interval now %s", interval)
 		}
-	}()
+		last = interval
+		<-m.after(interval)
+		m.MonitorOnce()
+	}
 }
 
 // environment probes one environment of the pass.
@@ -199,7 +234,7 @@ func (p *monitorPass) probe(e store.Environment) (int, error) {
 	if mf, err := p.mgr.loadManifest(p.mgr.checkoutDir(e.Project, e.Kind, e.Branch)); err == nil && mf.Health.Path != "" {
 		path = mf.Health.Path
 	}
-	host := e.Host(p.mgr.cfg.Domain)
+	host := e.Host(p.cfg.Domain)
 	client := &http.Client{Timeout: 3 * time.Second}
 	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d%s", e.Port, path), nil)
 	if err != nil {
@@ -247,7 +282,7 @@ type monitorEvent struct {
 // notify sends the degradation event to the configured webhook. A failing
 // webhook is logged and never stops the pass.
 func (p *monitorPass) notify(e store.Environment, failures int, message string) {
-	hook := p.mgr.cfg.MonitorWebhookURL
+	hook := p.webhook
 	if hook == "" {
 		return
 	}
@@ -255,7 +290,7 @@ func (p *monitorPass) notify(e store.Environment, failures int, message string) 
 		Event:    "env.degraded",
 		Project:  e.Project,
 		Env:      e.Kind,
-		URL:      e.URL(p.mgr.cfg.Domain),
+		URL:      e.URL(p.cfg.Domain),
 		Failures: failures,
 		Error:    message,
 		TS:       time.Now().UTC().Format(time.RFC3339),
@@ -285,7 +320,7 @@ func (p *monitorPass) notify(e store.Environment, failures int, message string) 
 // differs from the current one — a rollback to the current deployment would
 // only restart the same broken state and could loop.
 func (p *monitorPass) rollback(e store.Environment) {
-	if !p.mgr.cfg.MonitorAutoRollback {
+	if !p.autoRollback {
 		return
 	}
 	if e.Kind != "preview" && e.Kind != "beta" {
@@ -311,7 +346,7 @@ func (p *monitorPass) reloadProxy() {
 		return
 	}
 	p.reloaded = true
-	if err := proxy.ReloadFromStore(p.mgr.cfg, p.mgr.st); err != nil {
+	if err := p.mgr.ReloadProxy(); err != nil {
 		log.Printf("monitor: reloading the proxy configuration failed: %v", err)
 	}
 }

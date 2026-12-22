@@ -26,11 +26,16 @@ import (
 	"aiploy/internal/config"
 	"aiploy/internal/deploy"
 	"aiploy/internal/pki"
+	"aiploy/internal/settings"
 	"aiploy/internal/store"
 )
 
 type Server struct {
-	cfg     config.Config
+	cfg config.Config
+	// set holds the live configuration (phase D); nil keeps the start-up
+	// copy. Runtime settings are read through Cfg() so that a change over
+	// PUT /v1/settings is effective for the next request.
+	set     *settings.Manager
 	st      *store.Store
 	mgr     *deploy.Manager
 	mu      sync.Mutex
@@ -40,10 +45,45 @@ type Server struct {
 	// dispatch of the dashboard (phase D) run their requests on the same one.
 	handlerOnce sync.Once
 	handler     http.Handler
+	// accountExists reports whether the dashboard account exists (GET
+	// /v1/health, spec 07 §4.9). The daemon start sets it: this package must
+	// not import the dashboard package (which will import this one).
+	accountExists func() (bool, error)
 }
 
 func NewServer(cfg config.Config, st *store.Store, mgr *deploy.Manager) *Server {
 	return &Server{cfg: cfg, st: st, mgr: mgr, rate: map[string]map[string]int{}}
+}
+
+// Cfg returns the configuration the request handlers use: the current
+// settings snapshot when a manager is attached, the start-up copy
+// otherwise.
+func (s *Server) Cfg() config.Config {
+	if s.set != nil {
+		return s.set.Get().Config()
+	}
+	return s.cfg
+}
+
+// UseSettings attaches the live configuration. Called once at daemon
+// start; the server keeps no snapshot of its own afterwards.
+func (s *Server) UseSettings(m *settings.Manager) { s.set = m }
+
+// DashboardAccountStatus lets GET /v1/health report whether the operator
+// account exists (spec 07 §4.9); the daemon start provides the lookup.
+func (s *Server) DashboardAccountStatus(accountExists func() (bool, error)) {
+	s.accountExists = accountExists
+}
+
+// dashboardHealth reports whether the dashboard is switched on
+// (dashboard_listen set) and whether the operator account exists — the
+// installer prints a setup code only while it does not.
+func (s *Server) dashboardHealth() map[string]any {
+	account := false
+	if s.accountExists != nil {
+		account, _ = s.accountExists()
+	}
+	return map[string]any{"enabled": s.Cfg().DashboardListen != "", "account": account}
 }
 
 type apiError struct {
@@ -199,7 +239,11 @@ func (s *Server) auth(next http.HandlerFunc, write bool) http.HandlerFunc {
 // certificate from another machine, which Caddy's require_and_verify already
 // fails at the TLS layer.
 func (s *Server) mtlsBindingOK(w http.ResponseWriter, r *http.Request, tok store.Token) bool {
-	if !s.cfg.MTLSEnabled() {
+	// mtls_mode is a guarded setting (phase D): the snapshot decides — a
+	// guarded switch that changed the mode is effective for the next
+	// request without a restart.
+	cfg := s.Cfg()
+	if !cfg.MTLSEnabled() {
 		return true
 	}
 	values, present := r.Header["X-Aiploy-Client-Serial"]
@@ -208,7 +252,7 @@ func (s *Server) mtlsBindingOK(w http.ResponseWriter, r *http.Request, tok store
 	}
 	serialHdr := strings.TrimSpace(strings.Join(values, ","))
 	if serialHdr == "" || serialHdr == "<nil>" {
-		if s.cfg.MTLSMode == config.MTLSRequired {
+		if cfg.MTLSMode == config.MTLSRequired {
 			writeErr(w, 401, "client_certificate_required",
 				"A client certificate is required",
 				"enroll with aiploy mtls enroll, then present the certificate", nil)
@@ -226,7 +270,13 @@ func (s *Server) mtlsBindingOK(w http.ResponseWriter, r *http.Request, tok store
 			"renew the certificate (aiploy mtls renew) or enroll again with a new enrollment token", nil)
 		return false
 	}
-	if cert.TokenID != tok.ID {
+	// The binding (certificate belongs to exactly this token) does not
+	// apply to a request the dashboard dispatched in-process (phase D, design
+	// review): the operator's browser certificate is bound to an API token of
+	// the operator, never to the dashboard's own token. Everything else stays
+	// enforced here — Caddy has no revocation list, so a revoked or expired
+	// browser certificate must not keep the dashboard open.
+	if cert.TokenID != tok.ID && !inProcessDispatched(r) {
 		writeErr(w, 401, "client_certificate_invalid",
 			"Client certificate is not bound to this token", "", nil)
 		return false
@@ -456,6 +506,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /v1/mtls/certs/{serial}", s.auth(s.revokeClientCert, true))
 	mux.HandleFunc("GET /v1/overview", s.auth(s.overview, false))
 	mux.HandleFunc("GET /v1/audit", s.auth(s.auditList, false))
+	// Live configuration (phase D, spec 07 §4.1): read the sources, change
+	// the runtime settings. Operator only.
+	mux.HandleFunc("GET /v1/settings", s.auth(s.listSettings, false))
+	mux.HandleFunc("PUT /v1/settings", s.auth(s.putSettings, true))
 	mux.HandleFunc("GET /v1/projects/{p}/environments/{env}/backups", s.auth(s.listBackups, false))
 	mux.HandleFunc("POST /v1/projects/{p}/environments/{env}/backups", s.auth(s.createBackup, true))
 	mux.HandleFunc("POST /v1/projects/{p}/environments/{env}/backups/{id}/restore", s.auth(s.restoreBackup, true))
@@ -490,7 +544,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	if checks["docker"] != "ok" {
 		status = 503
 	}
-	writeJSON(w, status, map[string]any{"ok": status == 200, "checks": checks, "ca": s.caHealth(), "mtls": s.mtlsHealth()})
+	writeJSON(w, status, map[string]any{"ok": status == 200, "checks": checks, "ca": s.caHealth(), "mtls": s.mtlsHealth(), "dashboard": s.dashboardHealth()})
 }
 
 // caHealth reports the CA mode and, in offline mode, the remaining lifetime
@@ -515,7 +569,7 @@ func (s *Server) caHealth() map[string]any {
 // mtlsHealth reports the mode and the fingerprint of the client CA (no key
 // material). When the CA file is not readable the error is reported instead.
 func (s *Server) mtlsHealth() map[string]any {
-	out := map[string]any{"mode": s.cfg.MTLSMode}
+	out := map[string]any{"mode": s.Cfg().MTLSMode}
 	cert, err := pki.ParseCertificateFile(filepath.Join(s.cfg.PKIDir, pki.ClientCACertFile))
 	if err != nil {
 		out["error"] = "client CA unreadable"
@@ -581,7 +635,9 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid_request", "repo_url must not start with -", "", nil)
 		return
 	}
-	if !validRepoURL(body.RepoURL, s.cfg.AllowLocalRepos) {
+	// allow_local_repos is a runtime setting: the snapshot decides per
+	// request (phase D).
+	if !validRepoURL(body.RepoURL, s.Cfg().AllowLocalRepos) {
 		writeErr(w, 400, "invalid_request", "repo_url is not allowed (ssh/https only, no local paths/IPs without explicit allowance)", "", nil)
 		return
 	}
@@ -677,7 +733,7 @@ func (s *Server) verifyProject(w http.ResponseWriter, r *http.Request) {
 	// Same credentials as the deployment pipeline (phase C6). A failure is
 	// logged and falls back to the deploy key / anonymous HTTPS — a wrong or
 	// rotated App key must not look exactly like a broken repository.
-	extra, gerr := deploy.GitCredentialEnv(s.cfg, s.st, name, p.RepoURL)
+	extra, gerr := deploy.GitCredentialEnv(s.Cfg(), s.st, name, p.RepoURL)
 	if gerr != nil {
 		log.Printf("github app credentials for %s: %v (falling back to the deploy key / anonymous HTTPS)", name, gerr)
 	} else {
@@ -783,8 +839,9 @@ func (s *Server) createEnv(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Public instance: access protection is mandatory and cannot be bypassed via
-	// access_mode:"lan" (review finding).
-	if s.cfg.Exposure == "public" {
+	// access_mode:"lan" (review finding). The exposure is a guarded setting
+	// (phase D): the snapshot decides per request.
+	if s.Cfg().Exposure == "public" {
 		accessMode = "token"
 		if body.AccessPassword == "" && false {
 			// Password is generated below.

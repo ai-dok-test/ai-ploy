@@ -864,33 +864,23 @@ func TestQuotaLoopSkipsEnvironmentWithDeploymentInFlight(t *testing.T) {
 	}
 }
 
-// The loop interval comes from the configuration (published by the
-// manager), falls back to the environment override and to the default, and
-// never goes below the minimum.
+// The loop interval comes from the snapshot: the default applies below the
+// minimum, a configured value is used as it is. (Before phase D the
+// interval was published from the start-up copy with a package-level
+// fallback to the environment; the environment now flows through the
+// settings layers.)
 func TestVolumeCheckInterval(t *testing.T) {
-	old := volumeIntervalSec.Load()
-	t.Cleanup(func() { volumeIntervalSec.Store(old) })
-
-	t.Setenv("AIPLOY_VOLUME_CHECK_INTERVAL_SEC", "")
-	volumeIntervalSec.Store(0)
-	if got := volumeCheckInterval(); got != 300*time.Second {
+	f := setupPipeline(t)
+	f.mgr.cfg.VolumeCheckIntervalSec = 0
+	if got := f.mgr.volumeInterval(); got != 300*time.Second {
 		t.Errorf("interval = %v, want the default 300s", got)
 	}
-	t.Setenv("AIPLOY_VOLUME_CHECK_INTERVAL_SEC", "45")
-	if got := volumeCheckInterval(); got != 45*time.Second {
-		t.Errorf("interval = %v, want 45s (environment override)", got)
+	f.mgr.cfg.VolumeCheckIntervalSec = 45
+	if got := f.mgr.volumeInterval(); got != 45*time.Second {
+		t.Errorf("interval = %v, want 45s (configuration)", got)
 	}
-	t.Setenv("AIPLOY_VOLUME_CHECK_INTERVAL_SEC", "10")
-	if got := volumeCheckInterval(); got != 300*time.Second {
+	f.mgr.cfg.VolumeCheckIntervalSec = 10
+	if got := f.mgr.volumeInterval(); got != 300*time.Second {
 		t.Errorf("interval = %v, want 300s (10 is below the minimum of 30)", got)
-	}
-	// The published configuration wins over the environment.
-	volumeIntervalSec.Store(600)
-	if got := volumeCheckInterval(); got != 600*time.Second {
-		t.Errorf("interval = %v, want 600s (published configuration)", got)
-	}
-	t.Setenv("AIPLOY_VOLUME_CHECK_INTERVAL_SEC", "999")
-	if got := volumeCheckInterval(); got != 600*time.Second {
-		t.Errorf("interval = %v, want 600s (the configuration wins)", got)
 	}
 }

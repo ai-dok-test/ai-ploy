@@ -6,8 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"time"
-
-	"aiploy/internal/proxy"
 )
 
 // Phases 3/4: cleanup (TTL), backup loop and beta volume backups with restic.
@@ -62,7 +60,7 @@ func (m *Manager) DestroyEnvironment(project, kind, branch string) error {
 	if _, err := m.st.PruneVolumeQuotas(); err != nil {
 		log.Printf("volume quotas: pruning after destroy failed: %v", err)
 	}
-	return proxy.ReloadFromStore(m.cfg, m.st)
+	return m.ReloadProxy()
 }
 
 func parseTime(s string) (time.Time, error) {
@@ -222,74 +220,103 @@ func sweepCredentialDirsIn(dir string) int {
 	return removed
 }
 
+// intervalLoopLog logs an interval change of a loop once (the live check
+// of the release notes looks for the line in the journal).
+func intervalLoopLog(loop string, last, interval time.Duration) {
+	if last != 0 && interval != last {
+		log.Printf("%s: interval now %s", loop, interval)
+	}
+}
+
 func (m *Manager) StartLoops() {
 	// Transient credentials (phase C7): the sweep runs synchronously before
 	// the loops — a crash of the previous process must not leave the
 	// DOCKER_CONFIG or the build secret files on disk for a day.
 	m.sweepTransientCredentials()
-	go func() {
-		m.CleanupOnce()
-		time.Sleep(24 * time.Hour)
-		for {
-			m.CleanupOnce()
-			time.Sleep(24 * time.Hour)
-		}
-	}()
-	go func() {
-		// Daily beta backups — first run only after 24 h (no spam on every restart).
-		for {
-			time.Sleep(24 * time.Hour)
-			m.BackupAllBeta()
-		}
-	}()
-	go func() {
-		// Docker assigns a new ephemeral host port on every container start;
-		// after a restart the stored port is stale and the route is dead.
-		// First run only after one interval.
-		interval := portRefreshInterval()
-		for {
-			time.Sleep(interval)
-			n, err := m.RefreshPorts()
-			if err != nil {
-				log.Printf("port refresh: %v", err)
-				continue
-			}
-			if n > 0 {
-				log.Printf("port refresh: %d environment(s) updated", n)
-			}
-		}
-	}()
-	go func() {
-		// Egress allowlist (phase C3): the rules are reconciled from the
-		// actual networks, so a Docker restart that dropped or moved them is
-		// repaired (the firewall script never flushes them). First run only
-		// after one interval.
-		for {
-			time.Sleep(egressRefreshInterval())
-			if n, err := m.EgressReconcileAll(); err != nil {
-				log.Printf("egress reconcile: %v", err)
-			} else if n > 0 {
-				log.Printf("egress reconcile: %d environment(s) updated", n)
-			}
-		}
-	}()
-	go func() {
-		// Volume quotas (phase C4): usage of the named volumes is measured
-		// periodically; an environment over its quota is marked, alarmed and
-		// gets no new deployment. First run only after one interval.
-		for {
-			time.Sleep(volumeCheckInterval())
-			if n, err := m.QuotaOnce(); err != nil {
-				log.Printf("volume quotas: %v", err)
-			} else if n > 0 {
-				log.Printf("volume quotas: %d environment(s) over quota", n)
-			}
-		}
-	}()
+	go m.runCleanupLoop()
+	go m.runBackupLoop()
+	go m.runPortRefreshLoop()
+	go m.runEgressLoop()
+	go m.runQuotaLoop()
 	// Runtime monitoring: the ready environments are probed, an environment
 	// that fails repeatedly raises an alarm (and is rolled back in preview
 	// and beta). First run only after one interval.
 	m.StartMonitor()
+}
+
+// runCleanupLoop runs the TTL cleanup and the daily sweeps. The cleanup has
+// no configurable interval (24 h); the passes read the snapshot for their
+// own settings.
+func (m *Manager) runCleanupLoop() {
+	for {
+		m.CleanupOnce()
+		<-m.after(24 * time.Hour)
+	}
+}
+
+// runBackupLoop runs the daily beta backups. The backup settings
+// (backup_repo and friends) are read per CreateBackup call from the
+// snapshot.
+func (m *Manager) runBackupLoop() {
+	for {
+		// Daily beta backups — first run only after 24 h (no spam on every restart).
+		<-m.after(24 * time.Hour)
+		m.BackupAllBeta()
+	}
+}
+
+// runPortRefreshLoop refreshes the stored host ports. The interval is read
+// from the snapshot per iteration: a changed port_refresh_interval_sec is
+// effective in the next pass.
+func (m *Manager) runPortRefreshLoop() {
+	last := time.Duration(0)
+	for {
+		interval := m.portRefreshInterval()
+		intervalLoopLog("port refresh", last, interval)
+		last = interval
+		<-m.after(interval)
+		n, err := m.RefreshPorts()
+		if err != nil {
+			log.Printf("port refresh: %v", err)
+			continue
+		}
+		if n > 0 {
+			log.Printf("port refresh: %d environment(s) updated", n)
+		}
+	}
+}
+
+// runEgressLoop reconciles the egress allowlists from the actual networks,
+// so a Docker restart that dropped or moved them is repaired (the firewall
+// script never flushes them). The loop interval is fixed (60 s); the passes
+// read egress_allow_private from the snapshot.
+func (m *Manager) runEgressLoop() {
+	for {
+		<-m.after(egressRefreshInterval())
+		if n, err := m.EgressReconcileAll(); err != nil {
+			log.Printf("egress reconcile: %v", err)
+		} else if n > 0 {
+			log.Printf("egress reconcile: %d environment(s) updated", n)
+		}
+	}
+}
+
+// runQuotaLoop measures the named volumes periodically. The interval is
+// read from the snapshot per iteration: a changed
+// volume_check_interval_sec is effective in the next pass.
+func (m *Manager) runQuotaLoop() {
+	last := time.Duration(0)
+	for {
+		interval := m.volumeInterval()
+		intervalLoopLog("volume quotas", last, interval)
+		last = interval
+		<-m.after(interval)
+		if n, err := m.QuotaOnce(); err != nil {
+			log.Printf("volume quotas: %v", err)
+		} else if n > 0 {
+			log.Printf("volume quotas: %d environment(s) over quota", n)
+		}
+	}
 }
 
 func (m *Manager) BackupAllBeta() {
