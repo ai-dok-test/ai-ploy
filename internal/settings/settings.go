@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -210,34 +211,30 @@ func New(file config.File, st *store.Store, getenv func(string) string) (*Manage
 	}
 
 	cfg := file.Config
-	// The environment layer: a variable that changes nothing (a lenient
-	// file-parser value such as "yes" for a boolean, or a garbage integer
-	// that normalizes back to the file value) must not claim the layer —
-	// the key would be shown as environment-overridden and locked for
-	// PUT although nothing is overridden. The comparison runs on
-	// normalized copies: a garbage integer that lands on the file value
-	// after the fallback has no effect either.
-	var envKeys []config.SettingKey
-	for _, sk := range config.SettingKeys() {
-		if getenv(sk.Env) != "" {
-			envKeys = append(envKeys, sk)
-		}
-	}
-	before := cfg
-	config.Normalize(&before)
-	config.ApplyEnv(&cfg, getenv)
-	after := cfg
-	config.Normalize(&after)
+	// The environment layer: a variable that the lenient file-parser
+	// semantics ignore must not claim the layer — the key would be
+	// locked for PUT although nothing is overridden. Ignored are a
+	// boolean word that is neither true nor false and an integer that
+	// does not parse ("yes" for a boolean, "abc" for an interval).
+	//
+	// A comparison of the value before and after ApplyEnv cannot decide
+	// this: the daemon passes its start-up configuration, which already
+	// carries the environment (config.Load applies it), so both values
+	// are always the same. The decision is therefore taken on the value
+	// itself.
 	sources := map[string]Source{}
-	for _, sk := range envKeys {
-		v0, _ := config.ReadSetting(before, sk.Key)
-		v1, _ := config.ReadSetting(after, sk.Key)
-		if v0 == v1 {
-			log.Printf("warn: settings: environment variable %s has no effect (value %q ignored)", sk.Env, getenv(sk.Env))
+	for _, sk := range config.SettingKeys() {
+		value := getenv(sk.Env)
+		if value == "" {
+			continue
+		}
+		if !envValueEffective(sk.Key, value) {
+			log.Printf("warn: settings: environment variable %s has no effect (value %q ignored)", sk.Env, value)
 			continue
 		}
 		sources[sk.Key] = SourceEnvironment
 	}
+	config.ApplyEnv(&cfg, getenv)
 
 	rows, err := st.SettingsAll()
 	if err != nil {
@@ -353,6 +350,28 @@ func applyDBRows(base config.Config, rows []dbRow) (config.Config, bool) {
 		return trial, false
 	}
 	return trial, true
+}
+
+// envValueEffective reports whether an environment value has an effect at
+// all: the lenient file-parser semantics ignore a boolean word that is
+// neither true nor false and an integer that does not parse. Such a
+// variable must not claim the environment layer. Keys that are neither
+// boolean nor integer take the value as it is (always effective).
+func envValueEffective(key, value string) bool {
+	switch key {
+	case "monitor_auto_rollback", "allow_local_repos", "egress_allow_private":
+		switch strings.TrimSpace(value) {
+		case "true", "false":
+			return true
+		}
+		return false
+	case "mtls_cert_ttl_hours", "monitor_interval_sec", "monitor_fail_threshold",
+		"volume_check_interval_sec", "reconcile_interval_sec", "port_refresh_interval_sec",
+		"metrics_interval_sec":
+		_, err := strconv.Atoi(strings.TrimSpace(value))
+		return err == nil
+	}
+	return true
 }
 
 // Get returns the current snapshot. Atomic: a pass holds one consistent
