@@ -711,6 +711,58 @@ func TestMigrationV5VolumeQuotas(t *testing.T) {
 	}
 }
 
+// TestMigrationV7V8DashboardSettings: the migrations to versions 7 and 8
+// (phase D) create the tables of the dashboard account and of the live
+// configuration, the data of the v6 database stays intact, a backup is taken
+// before each of the two migrations and the versions stay contiguous.
+func TestMigrationV7V8DashboardSettings(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "aiploy.db")
+	keyPath := filepath.Join(dir, "master.key")
+
+	// A database at version 6 with one project as data.
+	first6 := append([]migration{}, migrations[:6]...)
+	st, err := openWith(dbPath, keyPath, first6)
+	if err != nil {
+		t.Fatalf("open at v6: %v", err)
+	}
+	if err := st.CreateProject(Project{Name: "shop", RepoURL: "https://github.com/a/shop", DefaultBranch: "main"}); err != nil {
+		t.Fatalf("v6 fixture project: %v", err)
+	}
+	st.Close()
+
+	st2, err := openWith(dbPath, keyPath, migrations)
+	if err != nil {
+		t.Fatalf("open at %d: %v", len(migrations), err)
+	}
+	defer st2.Close()
+
+	for _, table := range []string{"dashboard_operator", "dashboard_sessions", "dashboard_setup_codes", "settings", "settings_pending"} {
+		if !hasTable(t, dbPath, table) {
+			t.Fatalf("table %s is missing", table)
+		}
+	}
+	if p, ok := st2.ProjectByName("shop"); !ok || p.Name != "shop" {
+		t.Fatalf("v6 data lost: %+v %v", p, ok)
+	}
+	expectVersionRows(t, dbPath, len(migrations))
+	for _, v := range []int{6, 7} {
+		if _, err := os.Stat(fmt.Sprintf("%s.bak-%d", dbPath, v)); err != nil {
+			t.Fatalf("backup of the v%d state missing: %v", v, err)
+		}
+	}
+	// The single-account constraint: only the row with id 1 fits.
+	if _, err := st2.db.Exec(`INSERT INTO dashboard_operator(id, username, password_hash, created_at, updated_at) VALUES(2, 'second', 'x', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`); err == nil {
+		t.Fatal("a second operator account must be refused by the schema")
+	}
+	// The versions are contiguous 1..n in order.
+	for i, m := range migrations {
+		if m.Version != i+1 {
+			t.Fatalf("migration %d has version %d; the versions must stay contiguous", i, m.Version)
+		}
+	}
+}
+
 // TestMigrationFailureRollsBack: a failing statement rolls the whole
 // migration back, the version stays and the backup stays.
 func TestMigrationFailureRollsBack(t *testing.T) {

@@ -149,6 +149,9 @@ var ReservedNames = map[string]bool{
 	// Platform hosts of the PKI hardening (phase C): a project must never
 	// take over the enrollment host of the client certificates.
 	"enroll": true, "mtls": true,
+	// Phase D (spec 07 §1): the dashboard is served as ai-ploy.<domain>;
+	// "dashboard" and "console" are the obvious names for it and stay free.
+	"ai-ploy": true, "dashboard": true, "console": true,
 }
 
 // EnsureDeployKey creates (if needed) a deploy key per project and stores

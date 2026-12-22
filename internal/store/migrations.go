@@ -23,8 +23,14 @@ type migration struct {
 }
 
 // migrations is the ordered list of schema migrations contained in this
-// binary. Version 1 is the baseline schema (the tables of the first release),
-// the next schema change must be appended as version 6.
+// binary. Version 1 is the baseline schema (the tables of the first release);
+// every schema change is appended with the next free version number. The
+// versions must stay contiguous (1..len(migrations)): the framework compares
+// the database version with len(list), and the backup files (<db>.bak-<n>)
+// are named after the version they contain. The versions of spec 07
+// (docs/spec/07-dashboard.md §5) are therefore added in their fixed order —
+// a pass that implements a later version adds the DDL of the versions before
+// it as well, so that an empty table exists at most one pass early.
 var migrations = []migration{
 	{
 		Version: 1,
@@ -96,6 +102,30 @@ var migrations = []migration{
 			// github_installation; name is the host, the secret name or the
 			// credential field. Only value_enc holds a secret (AES-GCM).
 			`CREATE TABLE IF NOT EXISTS credentials(scope TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, value_enc BLOB NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(scope, kind, name))`,
+		},
+	},
+	{
+		// The operator account of the dashboard (phase D, spec 07 §2):
+		// exactly one account (id = 1), its sessions (only the SHA-256 of
+		// the session id) and the one-time setup codes (only their SHA-256).
+		Version: 7,
+		Name:    "dashboard",
+		Stmts: []string{
+			`CREATE TABLE IF NOT EXISTS dashboard_operator(id INTEGER PRIMARY KEY CHECK (id = 1), username TEXT UNIQUE, password_hash TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+			`CREATE TABLE IF NOT EXISTS dashboard_sessions(id_hash TEXT PRIMARY KEY, operator_id INTEGER NOT NULL, csrf TEXT NOT NULL, ip TEXT DEFAULT '', created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT DEFAULT '')`,
+			`CREATE TABLE IF NOT EXISTS dashboard_setup_codes(id TEXT PRIMARY KEY, hash TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT DEFAULT '')`,
+		},
+	},
+	{
+		// Live configuration (phase D, spec 07 §4.1): the settings set over
+		// the API (precedence: AIPLOY_* environment variable > this table >
+		// config file > default) and the pending guarded switch of the proxy
+		// configuration (changes, previous values, deadline).
+		Version: 8,
+		Name:    "settings",
+		Stmts: []string{
+			`CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+			`CREATE TABLE IF NOT EXISTS settings_pending(id INTEGER PRIMARY KEY, changes TEXT NOT NULL, previous TEXT NOT NULL, confirm_until TEXT NOT NULL, created_at TEXT NOT NULL)`,
 		},
 	},
 }

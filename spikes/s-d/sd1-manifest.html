@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Spike S-D1 — GitHub App aus einem Manifest (ai-ploy Phase D)</title>
+</head>
+<body>
+<h1>Spike S-D1 — GitHub App aus einem Manifest</h1>
+<p>
+  Diese Seite gehört zum Spike S-D1 (<code>docs/plan/phaseD.md</code> §1).
+  Sie öffnet GitHub im Browser und legt dort eine <b>Wegwerf-App</b> an.
+  Die App hinterher unter GitHub → Settings → Developer settings → GitHub Apps
+  wieder löschen.
+</p>
+<p>
+  Erfolg ist, dass der Browser nach dem Anlegen auf
+  <code>https://shop.dev.test-03.lan/</code> landet und die Adresszeile
+  <code>?code=…&amp;state=sd1-spike…</code> enthält.
+  Den Wert von <code>code</code> bitte nirgends hineinkopieren
+  (er ist einmalig und nur kurz gültig); gemeldet wird nur, ob er dastand.
+</p>
+<p>
+  Vorher: in GitHub anmelden. Der Browser muss <code>test-03.lan</code> auflösen
+  können und das Wurzelzertifikat der Test-Plattform vertrauen
+  (oder die Warnung bestätigen — auch dann steht die Adresse in der Leiste).
+</p>
+<h2>1. Organisation <code>ai-dok-test</code></h2>
+<form method="post" action="https://github.com/organizations/ai-dok-test/settings/apps/new">
+  <textarea name="manifest" id="manifest-org" rows="12" cols="80" readonly>{
+  "name": "ai-ploy-spike-sd1",
+  "url": "https://ai-ploy.test-03.lan/",
+  "redirect_url": "https://shop.dev.test-03.lan/",
+  "setup_url": "https://ai-ploy.test-03.lan/",
+  "description": "Throwaway App of the spike S-D1 (ai-ploy Phase D); delete after the test.",
+  "public": false,
+  "default_permissions": { "contents": "read", "metadata": "read" },
+  "state": "sd1-spike-org-7d4f2a9c"
+}</textarea><br><br>
+  <button type="submit">App in der Organisation ai-dok-test anlegen</button>
+</form>
+<h2>2. Eigenes Benutzerkonto</h2>
+<form method="post" action="https://github.com/settings/apps/new">
+  <textarea name="manifest" id="manifest-user" rows="12" cols="80" readonly>{
+  "name": "ai-ploy-spike-sd1-user",
+  "url": "https://ai-ploy.test-03.lan/",
+  "redirect_url": "https://shop.dev.test-03.lan/",
+  "setup_url": "https://ai-ploy.test-03.lan/",
+  "description": "Throwaway App of the spike S-D1 (ai-ploy Phase D); delete after the test.",
+  "public": false,
+  "default_permissions": { "contents": "read", "metadata": "read" },
+  "state": "sd1-spike-user-7d4f2a9c"
+}</textarea><br><br>
+  <button type="submit">App im eigenen Benutzerkonto anlegen</button>
+</form>
+</body>
+</html>

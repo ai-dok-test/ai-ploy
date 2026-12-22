@@ -42,7 +42,8 @@ editing `aiploy.yaml` values in the dashboard, replacing the installer.
 
 ## 1. Design spikes (before Pass 1)
 
-Throwaway setups on `test-03`; nothing of them is kept.
+Throwaway setups on `test-03`; nothing of them is kept on the host. Scripts and
+fixtures: `spikes/s-d/` (Caddy 2.11.9, Docker 29.10.2, systemd 257, 2026-12-22).
 
 | # | Question | How | Decides |
 |---|---|---|---|
@@ -50,6 +51,21 @@ Throwaway setups on `test-03`; nothing of them is kept.
 | S-D2 | What does `docker stats --no-stream --format '{{json .}}'` cost and return for about 30 containers on Docker 29? | One call, timed, three times; output kept | Parser fixture of D5 and the sample interval (§4.6, default 60 s) |
 | S-D3 | Can a switch that makes the platform unreachable be reverted by the daemon alone? | Throwaway Caddy on a high port; load a configuration that must fail (ACME for an unroutable name); revert over the admin socket on loopback, without a browser | State machine of the guarded switch (§4.1.2); live drill of OPS-11 |
 | S-D4 | What does `journalctl` return on the host, and how fast? | `journalctl -u aiployd --since -24h -n 500 --no-pager -o short-iso` as root; the secret marker of SEC-08 must not appear | Format and limit of the platform logs (§4.4) |
+
+**Results (2026-12-22):**
+
+| # | Result |
+|---|---|
+| S-D1 | **Open** — the operator's browser login is needed (`spikes/s-d/sd1-manifest.html` has both form targets). It decides only lane H0 in Pass 3; every other lane runs without it. |
+| S-D2 | 30 containers (18 of the platform, 12 spike containers, three of them under load): **2.15–2.39 s** per call, 30 JSON lines, exit 0 — fine for a 60 s interval. Keys: `BlockIO`, `CPUPerc` (`"0.00%"`), `Container` (64-hex id), `ID` (12-hex), `MemPerc`, `MemUsage` (`"<used> / <limit>"` in Docker units such as `372KiB / 4GiB`), `Name`, `NetIO` (`"<in> / <out>"`), `PIDs`. **The output carries no label**: the assignment to an environment needs a second call, `docker ps --no-trunc --format '{{.ID}}\t{{.Label "com.docker.compose.project"}}'`, joined over the container id. Compose projects on the host: `aiploy-<project>-<kind>` (base project: non-web services and cache) and `aiploy-<project>-<kind>-<slot>` (blue-green slot), branch environments `aiploy-<project>-dev-<slug>-<slot>`. Fixture (23 containers incl. two labelled spike containers): `spikes/s-d/fixtures/docker-stats.jsonl` and `docker-ps.tsv`. |
+| S-D3 | **Yes.** `/load` of a configuration whose certificate cannot be obtained (ACME against an unroutable directory and against Let's Encrypt staging for a name that does not resolve) answers **200 in 0.01 s**: Caddy accepts it, the failure is asynchronous (`tls.obtain: could not get certificate from issuer`, `tls: job failed`), and every TLS handshake of the site then fails (`tlsv1 alert internal error`, also for a client that ignores the certificate). A switch to ACME that cannot succeed is therefore **not a rejected load** — only the missing confirmation and the timer catch it. After the bad load the admin socket keeps answering (200); the revert — `/load` of the previous configuration over the Unix socket — answers 200 in 0.01 s and the site serves again at once. A Caddy restart while the bad configuration is loaded (file unchanged) starts the file: previous configuration active. A syntactically invalid configuration is rejected with 400 at once; the previous stays. Side finding: the throwaway Caddy could not bind `:80` (the platform's Caddy owns it, the spike process has no `CAP_NET_BIND_SERVICE`); the spike runs with `auto_https disable_redirects` and TLS-ALPN-01 only. |
+| S-D4 | **0.014–0.015 s**, 368 lines / 56 KB of the last 24 h (the 500-line limit was not reached). `short-iso`: `<RFC 3339 offset> <host> <identifier>[<pid>]: <message>` with `SYSLOG_IDENTIFIER=aiployd`; aiployd's own lines carry Go's second timestamp (`2026/12/22 12:56:51 …`). The SEC-08 markers (`geheim-wert-123`, `operator-wert`) and `Authorization: Bearer`: **0 hits**. Other sources of §4.4 in 24 h: `caddy` 1905 lines, `aiploy-firewall` 27 lines — the caps (5000 lines, 2 MiB) keep every call small, a call costs about 15 ms. |
+
+Consequences for the design (binding for the lanes): the guarded switch cannot
+detect a failing ACME switch at load time; the confirmation must prove that the
+browser came through the switched configuration (a marker the switched render
+stamps and a Caddy restart loses); and every Caddy load must be serialized with
+the switch state so that no stale render can undo a revert.
 
 **Design review (oracle) of spec 07 §2, §4.1.2 and §7 before Pass 1.** In Phase C the
 reviews of mTLS and of the override found their design defects before any code existed;
