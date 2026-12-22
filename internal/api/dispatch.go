@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"path"
 	"strings"
+
+	"aiploy/internal/config"
 )
 
 // In-process dispatch of the dashboard (phase D, spec 07 §1 and §2.2).
@@ -97,10 +99,16 @@ func (s *Server) Dispatch(w http.ResponseWriter, outer *http.Request, token stri
 	if !dispatchRequestOK(w, outer) {
 		return
 	}
+	// One snapshot for the whole dispatch: the mTLS mode must not change
+	// between the build of the inner request and the binding check. With
+	// two reads a switch in between could leave the inner request without
+	// a serial stamp — it would then be treated as a direct loopback
+	// request and skip the binding.
+	cfg := s.Cfg()
 	// Applied to the OUTER request before the clone: the inner request
 	// shares the body reader.
 	outer.Body = http.MaxBytesReader(w, outer.Body, dispatchBodyLimit)
-	s.Handler().ServeHTTP(w, s.innerRequest(outer, token))
+	s.Handler().ServeHTTP(w, s.innerRequestCfg(outer, token, cfg))
 }
 
 // dispatchRequestOK validates one dispatch request. It returns false and
@@ -125,6 +133,13 @@ func dispatchRequestOK(w http.ResponseWriter, r *http.Request) bool {
 	}
 	if hasEncodedSeparator(r.URL.RawPath) || hasEncodedSeparator(r.URL.RawQuery) {
 		return bad("Encoded slash or backslash is not allowed")
+	}
+	// The address of the operator comes from the X-Real-IP that Caddy
+	// stamped. A second value would let a browser smuggle an address in
+	// (the audit log and the per-IP limit would see the wrong one), so a
+	// duplicated header is refused.
+	if v := r.Header.Values("X-Real-IP"); len(v) > 1 || (len(v) == 1 && strings.Contains(v[0], ",")) {
+		return bad("More than one X-Real-IP header is not allowed")
 	}
 	if len(r.URL.RawQuery) > dispatchMaxQueryLen {
 		return bad("Query too long")
@@ -152,12 +167,20 @@ func hasEncodedSeparator(s string) bool {
 }
 
 // innerRequest builds the request of an in-process dispatch (see Dispatch).
+// It reads the configuration itself; Dispatch passes one snapshot to
+// innerRequestCfg.
 func (s *Server) innerRequest(outer *http.Request, token string) *http.Request {
+	return s.innerRequestCfg(outer, token, s.Cfg())
+}
+
+// innerRequestCfg builds the request of an in-process dispatch with the
+// given configuration snapshot (see Dispatch).
+func (s *Server) innerRequestCfg(outer *http.Request, token string, cfg config.Config) *http.Request {
 	ctx := DispatchContext(outer.Context())
 	inner := outer.Clone(ctx)
 	inner.Header = make(http.Header)
 	inner.Trailer = nil
-	inner.Host = "api." + s.cfg.Domain
+	inner.Host = "api." + cfg.Domain
 	inner.Header.Set("Authorization", "Bearer "+token)
 	ip := outer.Header.Get("X-Real-IP")
 	if ip == "" {
@@ -180,7 +203,7 @@ func (s *Server) innerRequest(outer *http.Request, token string) *http.Request {
 	// client_certificate_required). Only a peer that connected directly to
 	// the loopback listener sends no header, and it is not trusted more
 	// than a browser here.
-	if _, present := outer.Header["X-Aiploy-Client-Serial"]; !present && s.Cfg().MTLSEnabled() {
+	if _, present := outer.Header["X-Aiploy-Client-Serial"]; !present && cfg.MTLSEnabled() {
 		inner.Header.Set("X-Aiploy-Client-Serial", "<nil>")
 	}
 	// Parsed, not compared as a string: only a JSON body is forwarded, with

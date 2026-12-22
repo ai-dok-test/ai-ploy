@@ -8,6 +8,7 @@ package settings
 
 import (
 	"log"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -28,6 +29,55 @@ const (
 	SourceEnvironment Source = "environment"
 )
 
+// redactionPlaceholder marks a redacted secret (the password of a URL, a
+// webhook URL as a whole). A submitted value that still carries it means
+// "keep what is stored".
+const redactionPlaceholder = "***"
+
+// Redact masks the values that can embed credentials: a non-empty webhook
+// URL (it usually carries a secret token) and the password of a URL in
+// backup_repo (restic rest/S3 endpoints) and github_api_url. It is used for
+// every display path (GET /v1/settings, aiployd settings show) and for the
+// journal line of a change — the stored value itself stays untouched.
+func Redact(key, value string) string {
+	switch key {
+	case "monitor_webhook_url":
+		if value == "" {
+			return ""
+		}
+		return redactionPlaceholder
+	case "backup_repo", "github_api_url":
+		return redactURLPassword(value)
+	}
+	return value
+}
+
+// redactURLPassword replaces the password of the userinfo with the
+// placeholder. The restic rest endpoints are written as
+// "rest:https://user:pass@host/repo" — the rest: prefix wraps a URL, so it
+// is stripped and re-added. Values without a password pass unchanged. The
+// replacement is done on the raw string (url.UserPassword would escape the
+// placeholder).
+func redactURLPassword(value string) string {
+	prefix := ""
+	rest := value
+	if strings.HasPrefix(rest, "rest:") {
+		prefix, rest = "rest:", rest[len("rest:"):]
+	}
+	if rest == "" {
+		return value
+	}
+	u, err := url.Parse(rest)
+	if err != nil || u.User == nil {
+		return value
+	}
+	if _, has := u.User.Password(); !has {
+		return value
+	}
+	return prefix + strings.Replace(rest, u.User.String(),
+		u.User.Username()+":"+redactionPlaceholder, 1)
+}
+
 // Setting is one entry of the snapshot as the API and the dashboard show
 // it.
 type Setting struct {
@@ -37,6 +87,11 @@ type Setting struct {
 	Source   Source `json:"source"`
 	Writable bool   `json:"writable"`
 	Group    string `json:"group"`
+	// Ignored is true when the database holds a row for the key that was
+	// rejected at start-up (invalid value, start-up key): the entry shows
+	// the lower layer, and the next Set of this key overwrites the stale
+	// row even when the effective value stays the same.
+	Ignored bool `json:"ignored,omitempty"`
 }
 
 // Snapshot is the immutable effective configuration of one point in time.
@@ -46,6 +101,9 @@ type Snapshot struct {
 	cfg     config.Config
 	entries []Setting
 	byKey   map[string]Setting
+	// ignored holds the keys whose database row was rejected (see
+	// Setting.Ignored).
+	ignored map[string]bool
 }
 
 // Config returns the effective configuration. A pass reads it once at its
@@ -53,24 +111,32 @@ type Snapshot struct {
 func (s *Snapshot) Config() config.Config { return s.cfg }
 
 // List returns the settings in the stable registry order (a copy: the
-// snapshot is immutable).
+// snapshot is immutable). Values that can embed credentials are redacted.
 func (s *Snapshot) List() []Setting {
 	out := make([]Setting, len(s.entries))
 	copy(out, s.entries)
+	for i := range out {
+		out[i].Value = Redact(out[i].Key, out[i].Value)
+		out[i].Default = Redact(out[i].Key, out[i].Default)
+	}
 	return out
 }
 
-// Get returns one setting entry.
+// Get returns one setting entry (the value redacted like List).
 func (s *Snapshot) Get(key string) (Setting, bool) {
 	e, ok := s.byKey[key]
+	if ok {
+		e.Value = Redact(e.Key, e.Value)
+		e.Default = Redact(e.Key, e.Default)
+	}
 	return e, ok
 }
 
-// newSnapshot derives the settings list from the configuration and the
-// layer map. Unregistered layers are ignored.
-func newSnapshot(cfg config.Config, sources map[string]Source) *Snapshot {
+// newSnapshot derives the settings list from the configuration, the layer
+// map and the rejected database keys. Unregistered layers are ignored.
+func newSnapshot(cfg config.Config, sources map[string]Source, ignored map[string]bool) *Snapshot {
 	defaults := config.Defaults()
-	snap := &Snapshot{cfg: cfg, byKey: map[string]Setting{}}
+	snap := &Snapshot{cfg: cfg, byKey: map[string]Setting{}, ignored: map[string]bool{}}
 	for _, sk := range config.SettingKeys() {
 		value, _ := config.ReadSetting(cfg, sk.Key)
 		def, _ := config.ReadSetting(defaults, sk.Key)
@@ -85,6 +151,10 @@ func newSnapshot(cfg config.Config, sources map[string]Source) *Snapshot {
 			Source:   source,
 			Writable: sk.Kind == config.KindRuntime,
 			Group:    sk.Group,
+			Ignored:  ignored[sk.Key],
+		}
+		if entry.Ignored {
+			snap.ignored[sk.Key] = true
 		}
 		snap.entries = append(snap.entries, entry)
 		snap.byKey[sk.Key] = entry
@@ -115,12 +185,21 @@ type Manager struct {
 	keys map[string]config.SettingKey
 }
 
+// dbRow is one applicable database row.
+type dbRow struct {
+	key   string
+	value string
+}
+
 // New builds the first snapshot: the file configuration, overridden by the
-// environment, overridden by the database (per key, in this precedence).
-// The result is normalized and validated — an invalid environment value
-// fails like a config file value would (Load semantics); a database value
-// that no longer validates is skipped with one warning line and the lower
-// layer stays effective.
+// environment, overridden by the database (in this precedence). The
+// database is applied as ONE layer: a combination that is only valid
+// together — the confirmed reachability switch (exposure public + acme +
+// required + CIDRs) — must survive a restart. Only when the whole layer
+// does not validate, keys are dropped deterministically (from the end of
+// the registry order) and reported in the snapshot as ignored. An invalid
+// environment value fails like a config file value would (Load
+// semantics). New itself never writes.
 func New(file config.File, st *store.Store, getenv func(string) string) (*Manager, error) {
 	if getenv == nil {
 		getenv = os.Getenv
@@ -131,25 +210,44 @@ func New(file config.File, st *store.Store, getenv func(string) string) (*Manage
 	}
 
 	cfg := file.Config
-	sources := map[string]Source{}
+	// The environment layer: a variable that changes nothing (a lenient
+	// file-parser value such as "yes" for a boolean, or a garbage integer
+	// that normalizes back to the file value) must not claim the layer —
+	// the key would be shown as environment-overridden and locked for
+	// PUT although nothing is overridden. The comparison runs on
+	// normalized copies: a garbage integer that lands on the file value
+	// after the fallback has no effect either.
+	var envKeys []config.SettingKey
 	for _, sk := range config.SettingKeys() {
 		if getenv(sk.Env) != "" {
-			// The environment layer wins over the database below.
-			sources[sk.Key] = SourceEnvironment
+			envKeys = append(envKeys, sk)
 		}
 	}
+	before := cfg
+	config.Normalize(&before)
 	config.ApplyEnv(&cfg, getenv)
+	after := cfg
+	config.Normalize(&after)
+	sources := map[string]Source{}
+	for _, sk := range envKeys {
+		v0, _ := config.ReadSetting(before, sk.Key)
+		v1, _ := config.ReadSetting(after, sk.Key)
+		if v0 == v1 {
+			log.Printf("warn: settings: environment variable %s has no effect (value %q ignored)", sk.Env, getenv(sk.Env))
+			continue
+		}
+		sources[sk.Key] = SourceEnvironment
+	}
 
 	rows, err := st.SettingsAll()
 	if err != nil {
 		return nil, err
 	}
-	// Database layer: only keys the environment does not override. Each
-	// key is validated against the whole configuration (the value may
-	// have been written by an older binary or by hand): a value that does
-	// not produce a valid configuration is skipped, the lower layer stays
-	// effective.
-	var dbKeys []string
+	// The database layer: only keys the environment does not override and
+	// no start-up keys (Set refuses those; a hand-written row must not
+	// diverge from the copy the daemon actually uses).
+	var applicable []dbRow
+	var dropped []string
 	for _, sk := range config.SettingKeys() {
 		if sources[sk.Key] == SourceEnvironment {
 			continue
@@ -158,19 +256,62 @@ func New(file config.File, st *store.Store, getenv func(string) string) (*Manage
 		if !ok {
 			continue
 		}
-		trial := cfg
-		if err := config.ApplySetting(&trial, sk.Key, value); err != nil {
-			log.Printf("warn: settings: ignoring database value for %s: %v", sk.Key, err)
+		if sk.Kind == config.KindStartup {
+			log.Printf("warn: settings: ignoring database row for start-up key %s", sk.Key)
+			dropped = append(dropped, sk.Key)
 			continue
 		}
-		config.Normalize(&trial)
-		if err := trial.Validate(); err != nil {
-			log.Printf("warn: settings: ignoring database value for %s: %v", sk.Key, err)
+		// A row that does not even parse can never be part of a valid
+		// layer: dropped immediately (reported once below, with all
+		// dropped keys). The probe must not touch the base configuration.
+		probe := cfg
+		if err := config.ApplySetting(&probe, sk.Key, value); err != nil {
+			dropped = append(dropped, sk.Key)
 			continue
 		}
-		cfg = trial
-		sources[sk.Key] = SourceDatabase
-		dbKeys = append(dbKeys, sk.Key)
+		applicable = append(applicable, dbRow{key: sk.Key, value: value})
+	}
+	// Apply the remaining rows to one trial configuration. While the whole
+	// layer is invalid, drop keys deterministically from the end of the
+	// registry order until the rest validates; when no single removal
+	// helps, the whole layer goes (the lower layer stays effective).
+	for {
+		trial, ok := applyDBRows(cfg, applicable)
+		if ok {
+			cfg = trial
+			break
+		}
+		removed := -1
+		for i := len(applicable) - 1; i >= 0; i-- {
+			without := append(append([]dbRow{}, applicable[:i]...), applicable[i+1:]...)
+			if _, ok := applyDBRows(cfg, without); ok {
+				removed = i
+				break
+			}
+		}
+		if removed < 0 {
+			// No single removal helps: the whole layer is dropped.
+			for _, r := range applicable {
+				dropped = append(dropped, r.key)
+			}
+			applicable = nil
+			break
+		}
+		dropped = append(dropped, applicable[removed].key)
+		applicable = append(applicable[:removed], applicable[removed+1:]...)
+	}
+	for _, r := range applicable {
+		sources[r.key] = SourceDatabase
+	}
+	if len(dropped) > 0 {
+		sort.Strings(dropped)
+		log.Printf("warn: settings: ignoring database row(s): %s", strings.Join(dropped, ", "))
+	}
+	var dbKeys []string
+	for _, sk := range config.SettingKeys() {
+		if sources[sk.Key] == SourceDatabase {
+			dbKeys = append(dbKeys, sk.Key)
+		}
 	}
 	if len(dbKeys) > 0 {
 		log.Printf("settings: database overrides: %s", strings.Join(dbKeys, ", "))
@@ -190,8 +331,28 @@ func New(file config.File, st *store.Store, getenv func(string) string) (*Manage
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	m.snap.Store(newSnapshot(cfg, sources))
+	ignored := map[string]bool{}
+	for _, key := range dropped {
+		ignored[key] = true
+	}
+	m.snap.Store(newSnapshot(cfg, sources, ignored))
 	return m, nil
+}
+
+// applyDBRows applies the rows to base in one go and reports whether the
+// result is a valid configuration.
+func applyDBRows(base config.Config, rows []dbRow) (config.Config, bool) {
+	trial := base
+	for _, r := range rows {
+		if err := config.ApplySetting(&trial, r.key, r.value); err != nil {
+			return trial, false
+		}
+	}
+	config.Normalize(&trial)
+	if err := trial.Validate(); err != nil {
+		return trial, false
+	}
+	return trial, true
 }
 
 // Get returns the current snapshot. Atomic: a pass holds one consistent
@@ -202,7 +363,10 @@ func (m *Manager) Get() *Snapshot { return m.snap.Load() }
 // (unknown key, read-only kind, environment override, strict value rules),
 // then the whole resulting configuration is normalized and validated,
 // then the rows are written and the snapshot is swapped. It returns the
-// new snapshot and the keys whose value really changed.
+// new snapshot and the keys whose value really changed — a key with an
+// ignored (rejected) database row counts as changed whenever a value is
+// submitted for it, even when the effective value stays the same: the
+// stale row is overwritten and the ignored flag disappears.
 func (m *Manager) Set(changes map[string]string) (*Snapshot, []string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -217,6 +381,7 @@ func (m *Manager) Set(changes map[string]string) (*Snapshot, []string, error) {
 	sort.Strings(keys)
 
 	next := cur.Config()
+	values := map[string]string{}
 	for _, key := range keys {
 		if _, known := m.keys[key]; !known {
 			return nil, nil, &Error{Status: 400, Code: "invalid_setting",
@@ -240,10 +405,19 @@ func (m *Manager) Set(changes map[string]string) (*Snapshot, []string, error) {
 				Message: key + " is overridden by the environment variable " + sk.Env,
 				Hint:    "remove the environment variable to make the setting changeable here"}
 		}
-		if err := config.ApplySetting(&next, key, changes[key]); err != nil {
+		// A submitted redaction placeholder means "keep what is stored":
+		// a form round trip (GET shows ***, PUT sends it back) must not
+		// overwrite a secret with the placeholder. An empty webhook URL
+		// clears it as usual.
+		value := changes[key]
+		if kept, keep := keepStoredValue(cur.Config(), key, value); keep {
+			value = kept
+		}
+		if err := config.ApplySetting(&next, key, value); err != nil {
 			return nil, nil, &Error{Status: 400, Code: "invalid_setting",
 				Message: key + ": " + err.Error()}
 		}
+		values[key] = value
 	}
 
 	// The whole resulting configuration must stay valid: cross-key rules
@@ -259,11 +433,14 @@ func (m *Manager) Set(changes map[string]string) (*Snapshot, []string, error) {
 	for _, key := range keys {
 		oldValue, _ := config.ReadSetting(cur.Config(), key)
 		newValue, _ := config.ReadSetting(next, key)
-		if newValue == oldValue {
+		entry, _ := cur.Get(key)
+		if newValue == oldValue && !entry.Ignored {
 			continue
 		}
 		changed = append(changed, key)
-		rows[key] = changes[key]
+		// The canonical value is stored (not the raw submission: " 30 ",
+		// "+30", "030" normalize to "30").
+		rows[key] = newValue
 	}
 	if len(rows) > 0 {
 		if err := m.st.SetSettings(rows); err != nil {
@@ -272,25 +449,58 @@ func (m *Manager) Set(changes map[string]string) (*Snapshot, []string, error) {
 		}
 	}
 
-	// The changed keys come from the database from now on.
+	// The changed keys come from the database from now on; a stale row
+	// that was overwritten is no longer ignored.
 	sources := map[string]Source{}
 	for _, entry := range cur.List() {
 		sources[entry.Key] = entry.Source
 	}
+	ignored := map[string]bool{}
+	for key := range cur.ignored {
+		ignored[key] = true
+	}
 	for _, key := range changed {
 		sources[key] = SourceDatabase
+		delete(ignored, key)
 	}
-	snap := newSnapshot(next, sources)
+	snap := newSnapshot(next, sources, ignored)
 	m.snap.Store(snap)
 	for _, key := range changed {
 		// The audit carries the key names only; the journal carries the
-		// values so an operator can follow a change — except the webhook
-		// URL: such URLs usually embed a secret token.
+		// values so an operator can follow a change — with the values
+		// that can embed credentials redacted.
 		value, _ := config.ReadSetting(next, key)
-		if key == "monitor_webhook_url" {
-			value = "<changed>"
-		}
-		log.Printf("settings changed: %s=%s", key, value)
+		log.Printf("settings changed: %s=%s", key, Redact(key, value))
 	}
 	return snap, changed, nil
+}
+
+// keepStoredValue reports whether a submitted value still contains the
+// redaction placeholder (the whole webhook value, or the password of a
+// URL) and returns the stored value to keep instead.
+func keepStoredValue(cfg config.Config, key, value string) (string, bool) {
+	raw, _ := config.ReadSetting(cfg, key)
+	switch key {
+	case "monitor_webhook_url":
+		if value == redactionPlaceholder {
+			return raw, true
+		}
+	case "backup_repo", "github_api_url":
+		if hasPasswordPlaceholder(value) {
+			return raw, true
+		}
+	}
+	return value, false
+}
+
+// hasPasswordPlaceholder reports whether a URL value carries the redaction
+// placeholder as its password (same rest: handling as redactURLPassword).
+func hasPasswordPlaceholder(value string) bool {
+	rest := strings.TrimPrefix(value, "rest:")
+	u, err := url.Parse(rest)
+	if err != nil || u.User == nil {
+		return false
+	}
+	pw, ok := u.User.Password()
+	return ok && pw == redactionPlaceholder
 }

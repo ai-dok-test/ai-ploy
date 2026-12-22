@@ -38,6 +38,21 @@ const (
 // the setup page in this state.
 var ErrDashboardToken = errors.New("dashboard token missing or revoked")
 
+// ErrDashboardSetupCode is returned when a setup code cannot be consumed:
+// unknown, already used or expired.
+var ErrDashboardSetupCode = errors.New("setup code unknown, used or expired")
+
+// dashboardOperatorID is the id of the single dashboard account row.
+const dashboardOperatorID = 1
+
+// encryptSecret encrypts a secret for the credentials table (AES-GCM with
+// the master key). It is a variable so that a test can inject a failure:
+// the reset of the account must change nothing when the rotation of the
+// dashboard token fails.
+var encryptSecret = func(s *Store, plain string) ([]byte, error) {
+	return s.encrypt(plain)
+}
+
 // DashboardOperatorRow is the single dashboard account (id = 1).
 type DashboardOperatorRow struct {
 	Username     string
@@ -200,8 +215,39 @@ func (s *Store) InsertDashboardSetupCode(id, hash, createdAt, expiresAt string) 
 // same code (and any race) changes zero rows and returns false. Exactly one
 // row must change.
 func (s *Store) ConsumeDashboardSetupCode(id, hash, at string) (bool, error) {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return false, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		}
+	}()
+	ok, err := consumeSetupCodeTx(ctx, conn, id, hash, at)
+	if err != nil {
+		return false, err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return false, err
+	}
+	committed = true
+	return ok, nil
+}
+
+// consumeSetupCodeTx consumes a setup code inside the caller's
+// transaction: the hash is compared in constant time and the UPDATE
+// matches only the row with that hash that is unused and unexpired. It
+// returns true only when exactly one row changed.
+func consumeSetupCodeTx(ctx context.Context, conn *sql.Conn, id, hash, at string) (bool, error) {
 	var stored string
-	err := s.db.QueryRow(`SELECT hash FROM dashboard_setup_codes WHERE id=?`, id).Scan(&stored)
+	err := conn.QueryRowContext(ctx, `SELECT hash FROM dashboard_setup_codes WHERE id=?`, id).Scan(&stored)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -211,7 +257,7 @@ func (s *Store) ConsumeDashboardSetupCode(id, hash, at string) (bool, error) {
 	if subtle.ConstantTimeCompare([]byte(stored), []byte(hash)) != 1 {
 		return false, nil
 	}
-	res, err := s.db.Exec(`UPDATE dashboard_setup_codes SET used_at=? WHERE id=? AND hash=? AND used_at='' AND expires_at>?`,
+	res, err := conn.ExecContext(ctx, `UPDATE dashboard_setup_codes SET used_at=? WHERE id=? AND hash=? AND used_at='' AND expires_at>?`,
 		at, id, hash, at)
 	if err != nil {
 		return false, err
@@ -272,6 +318,22 @@ func (s *Store) RotateDashboardToken() (string, error) {
 			_, _ = conn.ExecContext(ctx, "ROLLBACK")
 		}
 	}()
+	full, err := rotateDashboardTokenTx(ctx, conn, s)
+	if err != nil {
+		return "", err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return "", err
+	}
+	committed = true
+	return full, nil
+}
+
+// rotateDashboardTokenTx revokes every active token named "dashboard",
+// creates a fresh operator token with that name and stores its secret
+// encrypted. It runs inside the caller's transaction and returns the
+// plaintext of the new token.
+func rotateDashboardTokenTx(ctx context.Context, conn *sql.Conn, s *Store) (string, error) {
 	// At most one active token may carry the name (design review).
 	if _, err := conn.ExecContext(ctx, `UPDATE tokens SET revoked_at=? WHERE name=? AND revoked_at=''`, now(), DashboardTokenName); err != nil {
 		return "", err
@@ -292,18 +354,134 @@ func (s *Store) RotateDashboardToken() (string, error) {
 		id, DashboardTokenName, HashToken(full), "operator", "", now()); err != nil {
 		return "", err
 	}
-	enc, err := s.encrypt(full)
+	enc, err := encryptSecret(s, full)
 	if err != nil {
 		return "", err
 	}
 	if _, err := conn.ExecContext(ctx, `INSERT INTO credentials(scope,kind,name,value_enc,updated_at) VALUES(?,?,?,?,?)
-		ON CONFLICT(scope,kind,name) DO UPDATE SET value_enc=excluded.value_enc, updated_at=excluded.updated_at`,
+		ON CONFLICT(scope, kind, name) DO UPDATE SET value_enc=excluded.value_enc, updated_at=excluded.updated_at`,
 		CredentialScopePlatform, CredentialKindDashboardToken, dashboardTokenCredentialName, enc, now()); err != nil {
 		return "", err
 	}
+	return full, nil
+}
+
+// ResetOperator creates or resets the account in ONE transaction: the
+// account row is written, every session is revoked and the dashboard token
+// is revoked and replaced.
+//
+// The three steps belong together: a leaked dashboard token must not
+// survive a password reset, and a failure in the middle (encryption error,
+// SQLITE_BUSY, a crash) must not leave a new password with the old token
+// live. Either all of it happens or none of it does.
+func (s *Store) ResetOperator(username, passwordHash string) error {
+	return s.resetOperator("", "", "", username, passwordHash)
+}
+
+// ResetOperatorWithSetupCode consumes a setup code and resets the account
+// in one transaction — the code is consumed before the account is touched
+// (exactly one row) and a failure of the reset rolls the consumption back:
+// the code stays usable and the operator can try again.
+func (s *Store) ResetOperatorWithSetupCode(codeID, codeHash, at, username, passwordHash string) error {
+	return s.resetOperator(codeID, codeHash, at, username, passwordHash)
+}
+
+// resetOperator runs the reset in one transaction. With an empty codeID no
+// setup code is consumed.
+func (s *Store) resetOperator(codeID, codeHash, at, username, passwordHash string) error {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		}
+	}()
+	if codeID != "" {
+		ok, err := consumeSetupCodeTx(ctx, conn, codeID, codeHash, at)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrDashboardSetupCode
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO dashboard_operator(id,username,password_hash,created_at,updated_at) VALUES(1,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET username=excluded.username, password_hash=excluded.password_hash, updated_at=excluded.updated_at`,
+		username, passwordHash, now(), now()); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE dashboard_sessions SET revoked_at=? WHERE operator_id=? AND revoked_at=''`,
+		now(), dashboardOperatorID); err != nil {
+		return err
+	}
+	if _, err := rotateDashboardTokenTx(ctx, conn, s); err != nil {
+		return err
+	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		return "", err
+		return err
 	}
 	committed = true
-	return full, nil
+	return nil
+}
+
+// ChangeOperatorPassword sets a new password hash and ends every session
+// except the one with idHashKeep — in one transaction, so a failure leaves
+// the old password and the old sessions untouched. The username of the
+// account does not change.
+func (s *Store) ChangeOperatorPassword(idHashKeep, passwordHash string) error {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		}
+	}()
+	// The username stays: it is read inside the transaction, the upsert
+	// writes only the hash.
+	var username string
+	if err := conn.QueryRowContext(ctx, `SELECT username FROM dashboard_operator WHERE id=1`).Scan(&username); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("no dashboard account")
+		}
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO dashboard_operator(id,username,password_hash,created_at,updated_at) VALUES(1,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET password_hash=excluded.password_hash, updated_at=excluded.updated_at`,
+		username, passwordHash, now(), now()); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `UPDATE dashboard_sessions SET revoked_at=? WHERE operator_id=? AND revoked_at='' AND id_hash != ?`,
+		now(), dashboardOperatorID, idHashKeep); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+// CountDashboardSessions counts the session rows (the HTTP layer shows the
+// number of live sessions; the tests use it to prove that a refused login
+// created none).
+func (s *Store) CountDashboardSessions() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM dashboard_sessions`).Scan(&n)
+	return n, err
 }

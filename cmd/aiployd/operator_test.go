@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -148,5 +149,50 @@ func TestOperatorSetRefusesLooseFileMode(t *testing.T) {
 	}
 	if !passwordFilePermOK(info.Mode().Perm()) {
 		t.Fatal("0600 refused")
+	}
+}
+
+// TestParseOperatorArgsNeverEchoesValues: an argument value can be a
+// secret (a mistyped "--password-file=<secret>"), and the messages of the
+// CLI end up in the installer log. The error names the position, never the
+// value.
+func TestParseOperatorArgsNeverEchoesValues(t *testing.T) {
+	secret := "sup3r-s3cret-passphrase"
+	cases := [][]string{
+		{"--password-file=" + secret},
+		{secret},
+		{"--ttl=" + secret},
+		{"--user", secret, "--frobnicate"},
+	}
+	for _, args := range cases {
+		_, err := parseOperatorArgs(args, operatorFlags{ttl: true, user: true, passwordFile: true})
+		if err == nil {
+			t.Fatalf("%v accepted", args)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, secret) {
+			t.Fatalf("the error echoes the argument value: %q", msg)
+		}
+		if !strings.Contains(msg, "position") && !strings.Contains(msg, "flag") && !strings.Contains(msg, "value") {
+			t.Fatalf("the error does not say what is wrong: %q", msg)
+		}
+	}
+	// The position is named instead.
+	_, err := parseOperatorArgs([]string{"--ttl", "1h", "stray"}, operatorFlags{ttl: true})
+	if err == nil || !strings.Contains(err.Error(), "position 3") {
+		t.Fatalf("the position is not named: %v", err)
+	}
+}
+
+// TestParseOperatorTTLNeverEchoesTheValue: the TTL is an argument value
+// like any other.
+func TestParseOperatorTTLNeverEchoesTheValue(t *testing.T) {
+	secret := "sup3r-s3cret-passphrase"
+	_, err := parseOperatorTTL(secret)
+	if err == nil {
+		t.Fatal("the value accepted")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("the error echoes the value: %q", err.Error())
 	}
 }

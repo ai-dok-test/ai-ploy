@@ -344,3 +344,74 @@ func TestHealthDashboardStatus(t *testing.T) {
 		t.Fatalf("dashboard status with an account: %+v", body["dashboard"])
 	}
 }
+
+// TestDispatchRejectsDuplicateRealIP: the address of the operator comes
+// from the X-Real-IP that Caddy stamped. A second value (or a smuggled
+// second address in one value) would let the browser choose the address in
+// the audit log — the request is refused like every other invalid dispatch.
+func TestDispatchRejectsDuplicateRealIP(t *testing.T) {
+	reached := 0
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached++
+		writeJSON(w, 200, map[string]any{"ok": true})
+	})
+	s := dispatchTestServer(t, h)
+
+	refuse := func(name string, values ...string) {
+		t.Helper()
+		outer := httptest.NewRequest(http.MethodGet, "/v1/ping", nil)
+		for _, v := range values {
+			outer.Header.Add("X-Real-IP", v)
+		}
+		rec := httptest.NewRecorder()
+		s.Dispatch(rec, outer, "tok")
+		if rec.Code != 400 {
+			t.Fatalf("%s: status %d, want 400", name, rec.Code)
+		}
+		var m map[string]any
+		if err := json.NewDecoder(rec.Body).Decode(&m); err != nil {
+			t.Fatalf("%s: body is not JSON: %v", name, err)
+		}
+		e, _ := m["error"].(map[string]any)
+		if code, _ := e["code"].(string); code != "invalid_request" {
+			t.Fatalf("%s: error code %v, want invalid_request", name, e["code"])
+		}
+		if reached != 0 {
+			t.Fatalf("%s: the request reached a handler", name)
+		}
+	}
+	refuse("two X-Real-IP headers", "203.0.113.9", "198.51.100.7")
+	refuse("two addresses in one header", "203.0.113.9, 198.51.100.7")
+
+	// One stamped address passes.
+	outer := httptest.NewRequest(http.MethodGet, "/v1/ping", nil)
+	outer.Header.Set("X-Real-IP", "203.0.113.9")
+	rec := httptest.NewRecorder()
+	s.Dispatch(rec, outer, "tok")
+	if rec.Code != 200 || reached != 1 {
+		t.Fatalf("one X-Real-IP: status %d reached %d", rec.Code, reached)
+	}
+}
+
+// TestInnerRequestUsesTheGivenSnapshot: the dispatch reads the
+// configuration once and passes the snapshot to the inner request — a
+// switch of the mTLS mode in between must not change the request.
+func TestInnerRequestUsesTheGivenSnapshot(t *testing.T) {
+	s := &Server{cfg: config.Config{Domain: "test-03.lan"}} // mTLS off
+	outer := httptest.NewRequest(http.MethodGet, "/v1/ping", nil)
+
+	// The snapshot of the caller decides: with mTLS enabled the request
+	// carries the "<nil>" serial (no certificate presented).
+	inner := s.innerRequestCfg(outer, "tok", config.Config{Domain: "test-03.lan", MTLSMode: config.MTLSRequired})
+	if got := inner.Header.Get("X-Aiploy-Client-Serial"); got != "<nil>" {
+		t.Fatalf("X-Aiploy-Client-Serial with mTLS enabled: %q", got)
+	}
+	if inner.Host != "api.test-03.lan" {
+		t.Fatalf("inner Host: %q", inner.Host)
+	}
+	// The server's own snapshot (mTLS off) does not add the stamp.
+	inner2 := s.innerRequest(outer, "tok")
+	if got := inner2.Header.Get("X-Aiploy-Client-Serial"); got != "" {
+		t.Fatalf("X-Aiploy-Client-Serial without mTLS: %q", got)
+	}
+}

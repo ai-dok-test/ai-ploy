@@ -83,8 +83,12 @@ func (m *Manager) CleanupOnce() {
 			ttl = 7 * 24 * time.Hour
 		case "preview":
 			ttl = 14 * 24 * time.Hour
+		case "beta", "production":
+			// Never destroyed automatically: beta has no TTL and
+			// production is never cleaned up at all (spec 07 §4.3).
+			continue
 		default:
-			continue // beta is never destroyed automatically
+			continue
 		}
 		last, err := parseTime(e.LastActivityAt)
 		if err != nil {
@@ -254,14 +258,14 @@ func (m *Manager) runCleanupLoop() {
 	}
 }
 
-// runBackupLoop runs the daily beta backups. The backup settings
-// (backup_repo and friends) are read per CreateBackup call from the
-// snapshot.
+// runBackupLoop runs the daily beta and production backups. The backup
+// settings (backup_repo and friends) are read per CreateBackupKind call
+// from the snapshot.
 func (m *Manager) runBackupLoop() {
 	for {
-		// Daily beta backups — first run only after 24 h (no spam on every restart).
+		// Daily backups — first run only after 24 h (no spam on every restart).
 		<-m.after(24 * time.Hour)
-		m.BackupAllBeta()
+		m.BackupAll()
 	}
 }
 
@@ -319,17 +323,19 @@ func (m *Manager) runQuotaLoop() {
 	}
 }
 
-func (m *Manager) BackupAllBeta() {
+// BackupAll backs up the named volumes of every beta and production
+// environment (phase D: production joined the daily loop, spec 07 §4.3).
+func (m *Manager) BackupAll() {
 	envs, err := m.st.ListEnvironments()
 	if err != nil {
 		return
 	}
 	for _, e := range envs {
-		if e.Kind != "beta" {
+		if e.Kind != "beta" && e.Kind != "production" {
 			continue
 		}
-		if _, err := m.CreateBackup(e.Project); err != nil {
-			log.Printf("backup %s/beta: %v", e.Project, err)
+		if _, err := m.CreateBackupKind(e.Project, e.Kind); err != nil {
+			log.Printf("backup %s/%s: %v", e.Project, e.Kind, err)
 		}
 	}
 }

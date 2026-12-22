@@ -205,7 +205,11 @@ func (m *Manager) abortDeployment(cfg config.Config, dep *store.Deployment, orig
 		// stay fresh and the rules follow the running stack.
 		m.egressReconcileEnvWith(cfg, &origEnv)
 	}
-	if reason == stateCanceled && stackTouched {
+	if reason == stateCanceled && stackTouched && dep.Env != "production" {
+		// production is excluded (spec 07 §4.3): a canceled deployment
+		// there only restores the columns — the operator decides about the
+		// next promote or rollback, and the environment is never pinned to
+		// a SHA that never ran.
 		m.queueRollbackAfterCancel(dep)
 	}
 }
@@ -255,6 +259,13 @@ func (m *Manager) queueRollbackAfterCancel(dep *store.Deployment) {
 // conditions of its own path (the kind of the environment, the deployment
 // that failed, ...).
 func (m *Manager) startRollbackToLastGood(project, kind, branch, triggeredBy string) (string, bool) {
+	if kind == "production" {
+		// Production is never rolled back automatically (spec 07 §4.3):
+		// every caller (pipeline failure, monitor, cancel) checks the kind
+		// itself; this keeps the invariant if a future caller forgets it.
+		// The operator rolls production back over the API.
+		return "", false
+	}
 	good, ok := m.st.LastGoodDeployment(project, kind, branch)
 	if !ok {
 		return "", false

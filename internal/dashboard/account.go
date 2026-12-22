@@ -237,85 +237,67 @@ func verifyPasswordGated(hash, password string) (bool, error) {
 }
 
 // dummyHash is a fixed argon2id PHC string with the standard parameters.
-// A login for an unknown username verifies against it (the result is
-// discarded), so the answer takes the same path — and roughly the same
-// time — as a wrong password: no timing oracle for the account name.
+// A login for an unknown username verifies against it — the result of that
+// verification is discarded and must never authenticate, the submitted
+// name decides whether the account is addressed at all. The verification
+// only gives the answer the same shape (and roughly the same time) as a
+// wrong password: no timing oracle for the account name.
 const dummyHash = "$argon2id$v=19$m=65536,t=2,p=1$v64rWBqZthEiQ4RFiV/M1g$dGeYaELojYpT3g9y66PGVLVfQ4MPFsh5hUq7iIBUFYs"
 
-// Lockout (spec 07 §2.2): 5 failed logins for a username within 15 minutes
-// lock that username for 15 minutes. In memory — it resets with the
-// daemon, like the rate limits of the API.
+// Lockout (spec 07 §2.2): 5 failed logins within 15 minutes lock the
+// account for 15 minutes. There is exactly one account, so the lockout
+// belongs to the account and not to a spelling of its name: every failed
+// login counts, whatever name and whatever source address was submitted —
+// otherwise "admin", "Admin" and "admin " would each get their own set of
+// attempts. In memory: it resets with the daemon, like the rate limits of
+// the API.
 const (
 	LockoutFailures = 5
 	LockoutWindow   = 15 * time.Minute
 	LockoutDuration = 15 * time.Minute
-	// MaxTrackedUsernames bounds the counter map: beyond it the oldest
-	// username is evicted (a memory-exhaustion guard against garbage
-	// usernames; the map only grows through failed logins).
-	MaxTrackedUsernames = 1024
 )
 
-// lockouts is the in-memory lockout state, per Accounts instance.
-type lockouts struct {
+// lockout is the in-memory lockout state of the account.
+type lockout struct {
 	mu    sync.Mutex
-	fails map[string][]time.Time
-	until map[string]time.Time
-	order []string // usernames in first-seen order, for the bounded eviction
+	fails []time.Time
+	until time.Time
 }
 
-func newLockouts() *lockouts {
-	return &lockouts{fails: map[string][]time.Time{}, until: map[string]time.Time{}}
-}
+func newLockout() *lockout { return &lockout{} }
 
-// locked reports whether the username is locked at now. No hash is
-// computed while locked (checked before any verification).
-func (l *lockouts) locked(name string, now time.Time) bool {
+// locked reports whether the account is locked at now. No hash is computed
+// while locked (checked before any verification).
+func (l *lockout) locked(now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.until[name].After(now)
+	return l.until.After(now)
 }
 
-// recordFailure counts one failed login for the username. Failures outside
-// the window do not count.
-func (l *lockouts) recordFailure(name string, now time.Time) {
+// recordFailure counts one failed login. Failures outside the window do not
+// count.
+func (l *lockout) recordFailure(now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.track(name)
 	cut := now.Add(-LockoutWindow)
-	kept := l.fails[name][:0]
-	for _, t := range l.fails[name] {
+	kept := l.fails[:0]
+	for _, t := range l.fails {
 		if t.After(cut) {
 			kept = append(kept, t)
 		}
 	}
-	kept = append(kept, now)
-	l.fails[name] = kept
-	if len(kept) >= LockoutFailures {
-		l.until[name] = now.Add(LockoutDuration)
+	l.fails = append(kept, now)
+	if len(l.fails) >= LockoutFailures {
+		l.until = now.Add(LockoutDuration)
 	}
 }
 
-// reset clears the counters of a username (after a successful login).
-func (l *lockouts) reset(name string) {
+// reset clears the counters (after a successful login).
+func (l *lockout) reset() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.fails, name)
-	delete(l.until, name)
-}
-
-// track registers a username in the bounded map, evicting the oldest.
-func (l *lockouts) track(name string) {
-	if _, ok := l.fails[name]; ok {
-		return
-	}
-	l.fails[name] = nil
-	l.order = append(l.order, name)
-	if len(l.order) > MaxTrackedUsernames {
-		oldest := l.order[0]
-		l.order = l.order[1:]
-		delete(l.fails, oldest)
-		delete(l.until, oldest)
-	}
+	l.fails = nil
+	l.until = time.Time{}
 }
 
 // Accounts is the dashboard account service: the store, the clock (tests
@@ -323,14 +305,14 @@ func (l *lockouts) track(name string) {
 type Accounts struct {
 	st    *store.Store
 	clock func() time.Time
-	locks *lockouts
+	lock  *lockout
 }
 
 // New builds an Accounts on a store. One instance per process (the daemon
 // and each CLI command create their own; the lockout counters are not
 // shared between processes).
 func New(st *store.Store) *Accounts {
-	return &Accounts{st: st, clock: time.Now, locks: newLockouts()}
+	return &Accounts{st: st, clock: time.Now, lock: newLockout()}
 }
 
 // SetClock replaces the clock (tests).
@@ -393,8 +375,10 @@ func isHex(s string) bool {
 // Setup consumes a one-time code and creates or resets the account
 // (POST /setup of Pass 4). The code is consumed atomically before the
 // account is touched — exactly one row, so a second setup with the same
-// code fails. A reset revokes every session and rotates the dashboard
-// token, and always returns a fresh session.
+// code fails — and the whole reset (account, sessions, dashboard token)
+// runs in ONE transaction: a failure changes nothing, not even the
+// consumption of the code. A reset revokes every session and rotates the
+// dashboard token, and always returns a fresh session.
 func (a *Accounts) Setup(code, username, password, ip string) (Session, error) {
 	now := a.clock()
 	if !validUsername(username) {
@@ -415,27 +399,21 @@ func (a *Accounts) Setup(code, username, password, ip string) (Session, error) {
 	if exists && row.Username != username {
 		return Session{}, ErrUsernamePolicy
 	}
-	// The consume happens first and must change exactly one row: the
-	// single-use guarantee holds even under concurrent setups.
-	consumed, err := a.st.ConsumeDashboardSetupCode(id, store.HashToken(code), rfc3339(now))
-	if err != nil {
-		return Session{}, err
-	}
-	if !consumed {
-		return Session{}, ErrSetupCodeInvalid
-	}
+	// The hash is computed BEFORE the code is consumed: a busy gate (the
+	// argon2id concurrency limit) must not burn the one-time code — the
+	// operator can simply try again.
 	hash, err := hashPasswordGated(password)
 	if err != nil {
 		return Session{}, err
 	}
-	if err := a.st.SetDashboardOperator(username, hash); err != nil {
-		return Session{}, err
-	}
-	// Reset semantics: no session and no dashboard token survives.
-	if _, err := a.st.RevokeDashboardSessions(operatorRowID, ""); err != nil {
-		return Session{}, err
-	}
-	if _, err := a.st.RotateDashboardToken(); err != nil {
+	// One transaction: the code is consumed, the account is written, every
+	// session is revoked and the dashboard token is rotated. A failure
+	// rolls all of it back — the code stays usable and the old token
+	// stays valid.
+	if err := a.st.ResetOperatorWithSetupCode(id, store.HashToken(code), rfc3339(now), username, hash); err != nil {
+		if errors.Is(err, store.ErrDashboardSetupCode) {
+			return Session{}, ErrSetupCodeInvalid
+		}
 		return Session{}, err
 	}
 	row, exists, err = a.st.DashboardOperator()
@@ -451,7 +429,7 @@ func (a *Accounts) Setup(code, username, password, ip string) (Session, error) {
 // Set creates or updates the account without a code (root on the host:
 // `aiployd operator set`, installer flags). Unlike Setup it may change the
 // username; like Setup it revokes every session and rotates the dashboard
-// token.
+// token — in one transaction, so a failure changes nothing.
 func (a *Accounts) Set(username, password string) error {
 	if !validUsername(username) {
 		return ErrUsernamePolicy
@@ -463,23 +441,17 @@ func (a *Accounts) Set(username, password string) error {
 	if err != nil {
 		return err
 	}
-	if err := a.st.SetDashboardOperator(username, hash); err != nil {
-		return err
-	}
-	if _, err := a.st.RevokeDashboardSessions(operatorRowID, ""); err != nil {
-		return err
-	}
-	_, err = a.st.RotateDashboardToken()
-	return err
+	return a.st.ResetOperator(username, hash)
 }
 
 // Login verifies the credentials and always creates a new session (an id
-// is never reused). Failures are counted per username regardless of the
-// address; the ip is stored for information only.
+// is never reused). Failures are counted for the ACCOUNT, whatever name
+// and whatever source address was submitted; the ip is stored for
+// information only.
 func (a *Accounts) Login(username, password, ip string) (Session, error) {
 	now := a.clock()
 	// The lockout check comes first: no hash is computed while locked.
-	if a.locks.locked(username, now) {
+	if a.lock.locked(now) {
 		return Session{}, ErrAccountLocked
 	}
 	row, exists, err := a.st.DashboardOperator()
@@ -490,26 +462,46 @@ func (a *Accounts) Login(username, password, ip string) (Session, error) {
 		return Session{}, ErrNoAccount
 	}
 	// The verification runs under the gate; an unknown username runs the
-	// same-shaped verification against the fixed dummy hash.
+	// same-shaped verification against the fixed dummy hash, so that the
+	// answer takes the same path as a wrong password.
+	//
+	// The result of the dummy verification must never authenticate: the
+	// session belongs to the account row, and the submitted name decides
+	// whether the account is addressed at all. (The first implementation
+	// only compared the password and created a session for whoever knew
+	// the dummy password — found by the oracle gate of Pass 1.) The name
+	// comparison is constant time; a different length answers 0 at once,
+	// which reveals nothing but the length of the account name.
+	match := subtle.ConstantTimeCompare([]byte(row.Username), []byte(username)) == 1
 	hash := dummyHash
-	if row.Username == username {
+	if match {
 		hash = row.PasswordHash
 	}
 	ok, err := verifyPasswordGated(hash, password)
 	if err != nil {
 		return Session{}, err // ErrBusy
 	}
-	if !ok {
-		a.locks.recordFailure(username, now)
+	if !ok || !match {
+		a.lock.recordFailure(now)
 		return Session{}, ErrInvalidCredentials
 	}
-	a.locks.reset(username)
+	a.lock.reset()
 	return a.createSession(row, ip, now)
 }
 
 // ChangePassword verifies the old password, sets the new one and ends
 // every other session (the current one stays, spec 07 §2.2).
+//
+// The lockout applies here as well: a stolen session must not be able to
+// brute-force the old password without limit. A wrong old password counts
+// as a failed login, a successful change resets the counters.
 func (a *Accounts) ChangePassword(s Session, oldPassword, newPassword string) error {
+	now := a.clock()
+	// The lockout comes first: no hash is computed while the account is
+	// locked.
+	if a.lock.locked(now) {
+		return ErrAccountLocked
+	}
 	// The session must still be valid: an expired or revoked session
 	// cannot change the password (Lookup fails closed).
 	cur, err := a.Lookup(s.ID)
@@ -531,17 +523,19 @@ func (a *Accounts) ChangePassword(s Session, oldPassword, newPassword string) er
 		return err
 	}
 	if !ok {
+		a.lock.recordFailure(now)
 		return ErrWrongPassword
 	}
 	hash, err := hashPasswordGated(newPassword)
 	if err != nil {
 		return err
 	}
-	if err := a.st.SetDashboardOperator(cur.Username, hash); err != nil {
+	// One transaction: the new hash and the end of the other sessions.
+	if err := a.st.ChangeOperatorPassword(store.HashToken(cur.ID), hash); err != nil {
 		return err
 	}
-	_, err = a.st.RevokeDashboardSessions(operatorRowID, store.HashToken(cur.ID))
-	return err
+	a.lock.reset()
+	return nil
 }
 
 // Logout ends one session.

@@ -1,8 +1,8 @@
 package dashboard
 
 import (
+	"database/sql"
 	"errors"
-	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -20,8 +20,17 @@ const testPassword = "correct horse battery staple" // 28 characters, valid
 // returned pointer is the clock — advance it to travel in time.
 func newAccounts(t *testing.T) (*Accounts, *store.Store, *time.Time) {
 	t.Helper()
+	a, st, clock, _ := newAccountsWithPath(t)
+	return a, st, clock
+}
+
+// newAccountsWithPath is newAccounts with the path of the database file
+// (a test that needs a second connection to it).
+func newAccountsWithPath(t *testing.T) (*Accounts, *store.Store, *time.Time, string) {
+	t.Helper()
 	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "db.sqlite"), filepath.Join(dir, "master.key"))
+	dbPath := filepath.Join(dir, "db.sqlite")
+	st, err := store.Open(dbPath, filepath.Join(dir, "master.key"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -29,7 +38,7 @@ func newAccounts(t *testing.T) (*Accounts, *store.Store, *time.Time) {
 	a := New(st)
 	now := time.Now().UTC().Truncate(time.Second)
 	a.SetClock(func() time.Time { return now })
-	return a, st, &now
+	return a, st, &now, dbPath
 }
 
 // testHash is the argon2id hash of testPassword, computed once for the
@@ -389,28 +398,15 @@ func TestUnknownUsername(t *testing.T) {
 	if !verifyPassword(dummyHash, "aiploy dashboard dummy verification password") {
 		t.Fatal("dummy hash does not verify")
 	}
-	// Failures for an unknown username are counted per username too: five
-	// of them lock that name (the login above was already the first
-	// failure).
+	// The failures are counted for the ACCOUNT: five of them lock it (the
+	// login above was already the first failure).
 	for i := 0; i < LockoutFailures-1; i++ {
 		if _, err := a.Login("nobody", testPassword, ""); !errors.Is(err, ErrInvalidCredentials) {
 			t.Fatalf("failure %d: %v", i, err)
 		}
 	}
 	if _, err := a.Login("nobody", testPassword, ""); !errors.Is(err, ErrAccountLocked) {
-		t.Fatalf("unknown username not locked: %v", err)
-	}
-	// The counters are bounded: more usernames than the cap evict the
-	// oldest entry.
-	lo := newLockouts()
-	for i := 0; i < MaxTrackedUsernames+1; i++ {
-		lo.recordFailure(fmt.Sprintf("user-%d", i), time.Now())
-	}
-	lo.mu.Lock()
-	n := len(lo.fails)
-	lo.mu.Unlock()
-	if n > MaxTrackedUsernames {
-		t.Fatalf("counter map holds %d usernames, cap is %d", n, MaxTrackedUsernames)
+		t.Fatalf("the account was not locked: %v", err)
 	}
 }
 
@@ -536,5 +532,169 @@ func TestDashboardTokenFailsClosed(t *testing.T) {
 	}
 	if _, err := a.DashboardToken(); !errors.Is(err, store.ErrDashboardToken) {
 		t.Fatalf("after revocation: %v", err)
+	}
+}
+
+// TestLoginNeverAuthenticatesOnTheDummyHash: the dummy hash (the fixed
+// hash of a password that is in the repository) must never authenticate:
+// the verification against it exists only to give the same-shaped answer
+// for an unknown name. Neither the dummy password with a wrong name nor
+// the correct password with a wrong name may create a session.
+func TestLoginNeverAuthenticatesOnTheDummyHash(t *testing.T) {
+	a, st, _ := newAccounts(t)
+	seedAccount(t, st)
+	before, err := st.CountDashboardSessions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Login("intruder", "aiploy dashboard dummy verification password", ""); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("login with the dummy password: %v", err)
+	}
+	if _, err := a.Login("Operator", testPassword, ""); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("login with a wrong name and the correct password: %v", err)
+	}
+	after, err := st.CountDashboardSessions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("a refused login created %d session(s)", after-before)
+	}
+	// The real credentials still work.
+	s, err := a.Login("operator", testPassword, "")
+	if err != nil {
+		t.Fatalf("the real login failed: %v", err)
+	}
+	if s.ID == "" || s.Username != "operator" {
+		t.Fatalf("session: %+v", s)
+	}
+}
+
+// TestLockoutCountsEveryName: the lockout belongs to the account, not to
+// a spelling of its name: failures with different names count together.
+func TestLockoutCountsEveryName(t *testing.T) {
+	a, st, clock := newAccounts(t)
+	seedAccount(t, st)
+	for _, name := range []string{"admin", "Admin", "admin ", "ADMIN"} {
+		if _, err := a.Login(name, "wrong password indeed", ""); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("login with the name %q: %v", name, err)
+		}
+	}
+	// The fifth failure (with the correct name this time) locks the
+	// account — even the correct password is refused afterwards.
+	if _, err := a.Login("operator", "wrong password indeed", ""); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("the fifth failure: %v", err)
+	}
+	if _, err := a.Login("operator", testPassword, ""); !errors.Is(err, ErrAccountLocked) {
+		t.Fatalf("the correct password while locked: %v", err)
+	}
+	// The lock lifts after 15 minutes.
+	*clock = clock.Add(LockoutDuration)
+	if _, err := a.Login("operator", testPassword, ""); err != nil {
+		t.Fatalf("after the lock window: %v", err)
+	}
+}
+
+// TestChangePasswordRespectsLockout: a stolen session must not be able to
+// brute-force the old password without limit.
+func TestChangePasswordRespectsLockout(t *testing.T) {
+	a, st, clock := newAccounts(t)
+	seedAccount(t, st)
+	s, err := a.Login("operator", testPassword, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPassword := "a new valid passphrase of the operator"
+	for i := 0; i < LockoutFailures; i++ {
+		if err := a.ChangePassword(s, "wrong old password", newPassword); !errors.Is(err, ErrWrongPassword) {
+			t.Fatalf("wrong old password %d: %v", i, err)
+		}
+	}
+	// The account is locked now: even the correct old password is refused.
+	if err := a.ChangePassword(s, testPassword, newPassword); !errors.Is(err, ErrAccountLocked) {
+		t.Fatalf("the correct old password while locked: %v", err)
+	}
+	// The lock lifts after 15 minutes.
+	*clock = clock.Add(LockoutDuration)
+	if err := a.ChangePassword(s, testPassword, newPassword); err != nil {
+		t.Fatalf("after the lock window: %v", err)
+	}
+}
+
+// TestSetupDoesNotBurnTheCodeWhenTheGateIsBusy: the argon2id gate is
+// saturated — the setup fails with ErrBusy and the one-time code stays
+// unused, so the operator can simply try again.
+func TestSetupDoesNotBurnTheCodeWhenTheGateIsBusy(t *testing.T) {
+	a, _, _ := newAccounts(t)
+	code, _, err := a.MintSetupCode(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := gateTimeout
+	gateTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { gateTimeout = old })
+	r1, ok := hashGate.acquire(time.Second)
+	if !ok {
+		t.Fatal("acquire 1 failed")
+	}
+	r2, ok := hashGate.acquire(time.Second)
+	if !ok {
+		r1()
+		t.Fatal("acquire 2 failed")
+	}
+	_, err = a.Setup(code, "operator", testPassword, "")
+	r1()
+	r2()
+	if !errors.Is(err, ErrBusy) {
+		t.Fatalf("setup with a saturated gate: %v", err)
+	}
+	// The code is still usable.
+	if _, err := a.Setup(code, "operator", testPassword, ""); err != nil {
+		t.Fatalf("the setup code was burnt by the busy gate: %v", err)
+	}
+}
+
+// TestSetupWithFailingResetDoesNotBurnTheCode: the rotation of the
+// dashboard token fails — the transaction of the reset rolls back, the
+// setup code stays unused and the account is not written.
+func TestSetupWithFailingResetDoesNotBurnTheCode(t *testing.T) {
+	a, _, _, dbPath := newAccountsWithPath(t)
+	code, _, err := a.MintSetupCode(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A second connection breaks the rotation: without the credentials
+	// table the transaction of the reset fails.
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`DROP TABLE credentials`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = a.Setup(code, "operator", testPassword, "")
+	if err == nil {
+		t.Fatal("the setup succeeded although the rotation must fail")
+	}
+	if errors.Is(err, ErrSetupCodeInvalid) {
+		t.Fatalf("the code was reported as invalid: %v", err)
+	}
+	// The code is still unused.
+	parts := strings.SplitN(code, "_", 3)
+	var usedAt string
+	if err := db.QueryRow(`SELECT used_at FROM dashboard_setup_codes WHERE id=?`, parts[0]+"_"+parts[1]).Scan(&usedAt); err != nil {
+		t.Fatal(err)
+	}
+	if usedAt != "" {
+		t.Fatalf("the setup code was burnt by the failed reset: %q", usedAt)
+	}
+	// The account was not written.
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM dashboard_operator`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("the account was written by the failed reset: %d row(s)", n)
 	}
 }

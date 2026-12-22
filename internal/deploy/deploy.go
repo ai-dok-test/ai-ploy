@@ -40,13 +40,12 @@ type Manager struct {
 	// after returns the wake-up channel of a loop. The default is
 	// time.After; the tests replace it to drive the next pass
 	// deterministically (a fake clock).
-	after      func(time.Duration) <-chan time.Time
-	st         *store.Store
-	locks      map[string]*sync.Mutex
-	mu         sync.Mutex
-	reloadHook func()
-	attempts   map[string]int
-	cancels    *cancelRegistry
+	after    func(time.Duration) <-chan time.Time
+	st       *store.Store
+	locks    map[string]*sync.Mutex
+	mu       sync.Mutex
+	attempts map[string]int
+	cancels  *cancelRegistry
 	// monCounters holds the failure counters of the runtime monitor.
 	monCounters *monitorState
 	// gitLocks serializes the git commands per checkout directory (see git).

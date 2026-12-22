@@ -95,6 +95,29 @@ func (m *Manager) DesiredFor(project, kind string) (string, string, error) {
 	return "", "", fmt.Errorf("no target state for %s", kind)
 }
 
+// ReleasesFor lists the stable tags of a project (spec 07 §4.2): the
+// production checkout is fetched and the tags are resolved exactly like the
+// beta reconciler resolves its tags — `git for-each-ref` over the fetched
+// refs, annotated tags peeled to the commit, newest tag creation date
+// first. The stable filter and the ordering live in the store package
+// (store.ParseReleases) so they stay testable without git.
+func (m *Manager) ReleasesFor(project string) ([]store.Release, error) {
+	proj, ok := m.st.ProjectByName(project)
+	if !ok {
+		return nil, fmt.Errorf("project not found")
+	}
+	if err := m.ensureCheckout(project, "production", "", proj.RepoURL); err != nil {
+		return nil, err
+	}
+	dir := m.checkoutDir(project, "production", "")
+	out, err := m.git(context.Background(), m.gitEnv(project), dir, "for-each-ref",
+		"--format="+store.TagRefFormat(), "refs/tags/")
+	if err != nil {
+		return nil, fmt.Errorf("git for-each-ref: %v\n%s", err, out)
+	}
+	return store.ParseReleases(out), nil
+}
+
 func (m *Manager) attemptsKey(envID, sha string) string { return envID + ":" + sha }
 
 func (m *Manager) bumpAttempt(envID, sha string) int {
@@ -125,6 +148,11 @@ func (m *Manager) ReconcileEnv(project, kind string) (string, bool, error) {
 	}
 	if kind == "dev" {
 		return "", false, fmt.Errorf("dev is not reconciled")
+	}
+	if kind == "production" {
+		// Production is never reconciled (spec 07 §4.3): nothing is
+		// deployed there without a promote or a rollback of the operator.
+		return "", false, fmt.Errorf("production is never reconciled (use promote)")
 	}
 	desiredRef, desiredSHA, err := m.DesiredFor(project, kind)
 	if err != nil {
@@ -195,7 +223,10 @@ func (m *Manager) ReconcileAll() {
 		return
 	}
 	for _, e := range envs {
-		if e.Kind == "dev" {
+		if e.Kind == "dev" || e.Kind == "production" {
+			// dev deploys explicitly; production is never automatic
+			// (spec 07 §4.3): only a promote or a rollback of the
+			// operator deploys there.
 			continue
 		}
 		if _, _, err := m.ReconcileEnv(e.Project, e.Kind); err != nil {

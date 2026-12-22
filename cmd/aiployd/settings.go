@@ -3,9 +3,14 @@ package main
 // `aiployd settings show` (phase D, spec 07 §9): every setting with its
 // current value and its layer (default, file, database, environment). The
 // installer prints this after a re-run so the operator sees which settings
-// the database overrides. The command opens the store like the daemon
-// (migrations included, short transactions under WAL — it runs while the
-// daemon is up) but starts no loops.
+// the database overrides.
+//
+// The command is strictly read-only: the store is opened WITHOUT
+// migrating (store.OpenNoMigrate) — a newer binary's `show` must never
+// migrate the schema under a running older daemon (the incident of
+// 2026-12-22: a `show` migrated test-03 to a newer schema and the running
+// daemon could not restart). A missing database is an error, nothing is
+// created. The command starts no loops.
 
 import (
 	"encoding/json"
@@ -18,24 +23,29 @@ import (
 )
 
 func runSettings(args []string) {
+	if err := runSettingsE(args); err != nil {
+		fmt.Fprintf(os.Stderr, "settings: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// runSettingsE is runSettings with an error instead of os.Exit (the tests
+// call this form).
+func runSettingsE(args []string) error {
 	configPath := "/etc/aiploy/config.yaml"
 	asJSON := false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
-		case "show":
-			// `aiployd settings show` (spec 07 §9); the word is optional.
 		case "--json":
 			asJSON = true
 		case "--config":
 			if i+1 >= len(args) {
-				fmt.Fprintln(os.Stderr, "Usage: aiployd settings show [--json] [--config path]")
-				os.Exit(2)
+				return fmt.Errorf("usage: aiployd settings show [--json] [--config path]")
 			}
 			i++
 			configPath = args[i]
 		default:
-			fmt.Fprintf(os.Stderr, "unknown argument %q\nUsage: aiployd settings show [--json] [--config path]\n", args[i])
-			os.Exit(2)
+			return fmt.Errorf("unknown argument %q (usage: aiployd settings show [--json] [--config path])", args[i])
 		}
 	}
 
@@ -47,36 +57,45 @@ func runSettings(args []string) {
 		if _, statErr := os.Stat(configPath); statErr != nil {
 			file = config.File{Config: config.Defaults()}
 		} else {
-			fmt.Fprintf(os.Stderr, "settings: %v\n", err)
-			os.Exit(1)
+			return fmt.Errorf("config: %v", err)
 		}
 	}
-	config.ApplyEnv(&file.Config, os.Getenv)
-	config.Normalize(&file.Config)
+	// The paths for the store: the environment overrides applied on a
+	// copy — settings.New applies the environment itself and decides the
+	// layer (a pre-applied value would look like the file layer).
+	pathCfg := file.Config
+	config.ApplyEnv(&pathCfg, os.Getenv)
+	config.Normalize(&pathCfg)
 
-	st, err := store.Open(file.Config.DBPath(), file.Config.MasterKeyPath())
+	// Strictly read-only: no migration, no schema backup, no key
+	// material, no database file. A database of a newer binary is
+	// refused, an older one is answered as far as it goes (the settings
+	// table may not exist yet).
+	dbPath := pathCfg.DBPath()
+	if _, err := os.Stat(dbPath); err != nil {
+		return fmt.Errorf("database %s does not exist (settings show does not create one)", dbPath)
+	}
+	st, err := store.OpenNoMigrate(dbPath, pathCfg.MasterKeyPath())
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "settings: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 	defer st.Close()
 
 	mgr, err := settings.New(file, st, os.Getenv)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "settings: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 	list := mgr.Get().List()
 	if asJSON {
 		data, err := json.MarshalIndent(list, "", "  ")
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "settings: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 		fmt.Println(string(data))
-		return
+		return nil
 	}
 	for _, s := range list {
 		fmt.Printf("%s  %s  %s\n", s.Key, s.Value, s.Source)
 	}
+	return nil
 }

@@ -214,5 +214,198 @@ func TestDashboardTokenRotation(t *testing.T) {
 	}
 }
 
+// TestResetOperatorRotatesTokenAndRevokesSessions: the reset writes the
+// account, ends every session and rotates the dashboard token — the old
+// token does not survive it.
+func TestResetOperatorRotatesTokenAndRevokesSessions(t *testing.T) {
+	st := testStore(t)
+	t0 := time.Now().UTC().Truncate(time.Second)
+	if err := st.SetDashboardOperator("operator", "hash1"); err != nil {
+		t.Fatal(err)
+	}
+	tok1, err := st.RotateDashboardToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateDashboardSession("h1", "c", 1, "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ResetOperator("operator", "hash2"); err != nil {
+		t.Fatal(err)
+	}
+	row, ok, err := st.DashboardOperator()
+	if err != nil || !ok || row.PasswordHash != "hash2" {
+		t.Fatalf("account: %+v ok=%v err=%v", row, ok, err)
+	}
+	srow, _, _ := st.DashboardSessionByIDHash("h1")
+	if srow.RevokedAt == "" {
+		t.Fatal("the session survived the reset")
+	}
+	if _, ok := st.TokenByFull(tok1); ok {
+		t.Fatal("the old dashboard token survived the reset")
+	}
+	tok2, err := st.DashboardToken()
+	if err != nil {
+		t.Fatalf("no dashboard token after the reset: %v", err)
+	}
+	if tok2 == tok1 {
+		t.Fatal("the dashboard token was not rotated")
+	}
+}
+
+// TestResetOperatorIsAtomic: a failing rotation (an injected encryption
+// failure) changes nothing — not the account, not the sessions and not the
+// token. The old token must not be revoked when the reset fails.
+func TestResetOperatorIsAtomic(t *testing.T) {
+	st := testStore(t)
+	t0 := time.Now().UTC().Truncate(time.Second)
+	if err := st.SetDashboardOperator("operator", "hash1"); err != nil {
+		t.Fatal(err)
+	}
+	tok1, err := st.RotateDashboardToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateDashboardSession("h1", "c", 1, "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	restore := injectEncryptionFailure()
+	defer restore()
+
+	if err := st.ResetOperator("operator", "hash2"); err == nil {
+		t.Fatal("the reset succeeded although the rotation must fail")
+	}
+	row, _, _ := st.DashboardOperator()
+	if row.PasswordHash != "hash1" {
+		t.Fatalf("the account was changed by the failed reset: %+v", row)
+	}
+	srow, _, _ := st.DashboardSessionByIDHash("h1")
+	if srow.RevokedAt != "" {
+		t.Fatal("a session was revoked by the failed reset")
+	}
+	got, err := st.DashboardToken()
+	if err != nil || got != tok1 {
+		t.Fatalf("the dashboard token changed in the failed reset: %q err=%v", got, err)
+	}
+	for _, tk := range mustListTokens(t, st) {
+		if tk.Name == DashboardTokenName && tk.RevokedAt != "" {
+			t.Fatal("the dashboard token was revoked by the failed reset")
+		}
+	}
+}
+
+// TestResetOperatorWithSetupCodeDoesNotBurnTheCode: a failed reset rolls
+// the consumption of the setup code back — the operator can try again with
+// the same code.
+func TestResetOperatorWithSetupCodeDoesNotBurnTheCode(t *testing.T) {
+	st := testStore(t)
+	t0 := time.Now().UTC().Truncate(time.Second)
+	if err := st.InsertDashboardSetupCode("dsc_111111111111", "codehash", rfc(t0), rfc(t0.Add(time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	restore := injectEncryptionFailure()
+	defer restore()
+
+	err := st.ResetOperatorWithSetupCode("dsc_111111111111", "codehash", rfc(t0), "operator", "hash2")
+	if err == nil {
+		t.Fatal("the reset succeeded although the rotation must fail")
+	}
+	if errors.Is(err, ErrDashboardSetupCode) {
+		t.Fatalf("the code was reported as invalid: %v", err)
+	}
+	// The code is still unused.
+	ok, err := st.ConsumeDashboardSetupCode("dsc_111111111111", "codehash", rfc(t0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatal("the setup code was burnt by the failed reset")
+	}
+	// The account was not written.
+	if _, ok, _ := st.DashboardOperator(); ok {
+		t.Fatal("the account was written by the failed reset")
+	}
+}
+
+// TestResetOperatorWithSetupCodeConsumesTheCode: the happy path consumes
+// the code exactly once.
+func TestResetOperatorWithSetupCodeConsumesTheCode(t *testing.T) {
+	st := testStore(t)
+	t0 := time.Now().UTC().Truncate(time.Second)
+	if err := st.InsertDashboardSetupCode("dsc_111111111111", "codehash", rfc(t0), rfc(t0.Add(time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ResetOperatorWithSetupCode("dsc_111111111111", "codehash", rfc(t0), "operator", "hash2"); err != nil {
+		t.Fatal(err)
+	}
+	row, ok, _ := st.DashboardOperator()
+	if !ok || row.PasswordHash != "hash2" {
+		t.Fatalf("account: %+v ok=%v", row, ok)
+	}
+	// A second reset with the same code fails: the code is used.
+	if err := st.ResetOperatorWithSetupCode("dsc_111111111111", "codehash", rfc(t0), "operator", "hash3"); !errors.Is(err, ErrDashboardSetupCode) {
+		t.Fatalf("the used code was accepted again: %v", err)
+	}
+}
+
+// TestChangeOperatorPassword: the new hash is written and every other
+// session ends — the current one stays.
+func TestChangeOperatorPassword(t *testing.T) {
+	st := testStore(t)
+	t0 := time.Now().UTC().Truncate(time.Second)
+	if err := st.SetDashboardOperator("operator", "hash1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateDashboardSession("keep", "c", 1, "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateDashboardSession("other", "c", 1, "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ChangeOperatorPassword("keep", "hash2"); err != nil {
+		t.Fatal(err)
+	}
+	row, _, _ := st.DashboardOperator()
+	if row.PasswordHash != "hash2" {
+		t.Fatalf("password hash: %+v", row)
+	}
+	if row.Username != "operator" {
+		t.Fatalf("the username changed: %+v", row)
+	}
+	if s, _, _ := st.DashboardSessionByIDHash("keep"); s.RevokedAt != "" {
+		t.Fatal("the kept session was revoked")
+	}
+	if s, _, _ := st.DashboardSessionByIDHash("other"); s.RevokedAt == "" {
+		t.Fatal("the other session survived")
+	}
+	// Without an account the change fails.
+	if err := st.DeleteDashboardOperator(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ChangeOperatorPassword("keep", "hash3"); err == nil {
+		t.Fatal("the password was changed without an account")
+	}
+}
+
+// injectEncryptionFailure makes the encryption of the credentials table
+// fail and returns the function that restores it.
+func injectEncryptionFailure() func() {
+	old := encryptSecret
+	encryptSecret = func(*Store, string) ([]byte, error) {
+		return nil, errors.New("injected encryption failure")
+	}
+	return func() { encryptSecret = old }
+}
+
+// mustListTokens returns the token rows.
+func mustListTokens(t *testing.T, st *Store) []Token {
+	t.Helper()
+	list, err := st.ListTokens()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return list
+}
+
 // rfc formats a time like the store's now().
 func rfc(t time.Time) string { return t.UTC().Format(time.RFC3339) }

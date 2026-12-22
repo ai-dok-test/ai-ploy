@@ -187,6 +187,9 @@ func tokenFrom(r *http.Request) (store.Token, bool) {
 
 func (s *Server) auth(next http.HandlerFunc, write bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// One snapshot per request: the mTLS binding must judge the request
+		// with the same configuration the dispatcher used for it.
+		cfg := s.Cfg()
 		h := r.Header.Get("Authorization")
 		if !strings.HasPrefix(h, "Bearer ") {
 			writeErr(w, 401, "unauthorized", "Token is missing", " Authorization: Bearer <token>", nil)
@@ -209,7 +212,7 @@ func (s *Server) auth(next http.HandlerFunc, write bool) http.HandlerFunc {
 			writeErr(w, 429, "rate_limited", "Rate limit reached", "wait briefly", nil)
 			return
 		}
-		if !s.mtlsBindingOK(w, r, tok) {
+		if !s.mtlsBindingOK(w, r, tok, cfg) {
 			return
 		}
 		r = r.WithContext(reqWithToken(r, tok))
@@ -238,11 +241,10 @@ func (s *Server) auth(next http.HandlerFunc, write bool) http.HandlerFunc {
 // after enabling mtls_mode: required is therefore a request without a
 // certificate from another machine, which Caddy's require_and_verify already
 // fails at the TLS layer.
-func (s *Server) mtlsBindingOK(w http.ResponseWriter, r *http.Request, tok store.Token) bool {
-	// mtls_mode is a guarded setting (phase D): the snapshot decides — a
-	// guarded switch that changed the mode is effective for the next
-	// request without a restart.
-	cfg := s.Cfg()
+func (s *Server) mtlsBindingOK(w http.ResponseWriter, r *http.Request, tok store.Token, cfg config.Config) bool {
+	// mtls_mode is a guarded setting (phase D): the snapshot of the request
+	// decides — a confirmed switch is effective for the next request
+	// without a restart.
 	if !cfg.MTLSEnabled() {
 		return true
 	}
@@ -352,7 +354,9 @@ type envName struct {
 // parseEnvName parses the {env} path segment.
 func parseEnvName(name string) (envName, bool) {
 	switch name {
-	case "dev", "preview", "beta":
+	// production is the fourth kind (spec 07 §4.3); its write routes are
+	// registered separately in production.go.
+	case "dev", "preview", "beta", "production":
 		return envName{kind: name}, true
 	}
 	if rest, ok := strings.CutPrefix(name, "dev-"); ok && rest != "" {
@@ -419,6 +423,24 @@ func (s *Server) projectJSON(p store.Project) map[string]any {
 		if e.Project == p.Name {
 			list = append(list, s.envJSON(e))
 		}
+	}
+	m["environments"] = list
+	return m
+}
+
+// projectJSONFor is projectJSON with the visibility rules of the token:
+// agents do not see production environments at all (spec 07 §4.3). The
+// unfiltered projectJSON stays for internal callers that already checked
+// the role.
+func (s *Server) projectJSONFor(p store.Project, tok store.Token) map[string]any {
+	m := s.projectJSON(p)
+	envs, _ := s.st.ListEnvironments()
+	list := []map[string]any{}
+	for _, e := range envs {
+		if e.Project != p.Name || productionHidden(tok, e.Kind) {
+			continue
+		}
+		list = append(list, s.envJSON(e))
 	}
 	m["environments"] = list
 	return m
@@ -703,7 +725,7 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 		if tok.Role == "agent" && tok.ScopeProject != "" && tok.ScopeProject != p.Name {
 			continue
 		}
-		out = append(out, s.projectJSON(p))
+		out = append(out, s.projectJSONFor(p, tok))
 	}
 	if out == nil {
 		out = []map[string]any{}
@@ -721,7 +743,8 @@ func (s *Server) getProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "Project not found", "", nil)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"project": s.projectJSON(p)})
+	tok, _ := tokenFrom(r)
+	writeJSON(w, 200, map[string]any{"project": s.projectJSONFor(p, tok)})
 }
 
 func (s *Server) verifyProject(w http.ResponseWriter, r *http.Request) {
@@ -772,11 +795,11 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	if !scopeOK(w, r, name) {
 		return
 	}
-	// beta protects against deletion by agents
+	// beta and production protect against deletion by agents (spec 07 §4.3)
 	envs, _ := s.st.ListEnvironments()
 	for _, e := range envs {
-		if e.Project == name && e.Kind == "beta" && e.DestroyedAt == "" && tok.Role != "operator" {
-			writeErr(w, 403, "forbidden", "Only the operator may delete a project that has a beta environment", "", nil)
+		if e.Project == name && kindOperatorOnly(e.Kind) && e.DestroyedAt == "" && tok.Role != "operator" {
+			writeErr(w, 403, "forbidden", "Only the operator may delete a project that has a beta or production environment", "", nil)
 			return
 		}
 	}
@@ -905,6 +928,11 @@ func (s *Server) getEnv(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return
 	}
+	// Agents have no access to production (spec 07 §4.3).
+	if tok, _ := tokenFrom(r); productionHidden(tok, env.Kind) {
+		writeErr(w, 403, "forbidden", "Agents have no access to production", "", nil)
+		return
+	}
 	writeJSON(w, 200, map[string]any{"environment": s.envJSON(env)})
 }
 
@@ -920,8 +948,8 @@ func (s *Server) deleteEnv(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return
 	}
-	if env.Kind == "beta" && tok.Role != "operator" {
-		writeErr(w, 403, "forbidden", "Only the operator may destroy beta", "", nil)
+	if kindOperatorOnly(env.Kind) && tok.Role != "operator" {
+		writeErr(w, 403, "forbidden", "Only the operator may destroy "+env.Kind, "", nil)
 		return
 	}
 	if err := s.mgr.DestroyEnvironment(projName, env.Kind, env.Branch); err != nil {
@@ -963,6 +991,13 @@ func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 	env, ok := s.resolveEnv(projName, envKindFromPath(r))
 	if !ok {
 		writeErr(w, 404, "not_found", "Environment not found", "", nil)
+		return
+	}
+	if env.Kind == "production" {
+		// Production is rolled out only by promote (spec 07 §4.3): a ref
+		// deployment is refused for everyone, the operator included.
+		writeErr(w, 409, "ref_not_allowed", "Production is not deployed by ref",
+			"use POST /v1/projects/{p}/environments/production/promote", nil)
 		return
 	}
 	if !s.quotaOK(w, projName) {
@@ -1045,6 +1080,13 @@ func (s *Server) reconcile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "ref_not_allowed", "dev is not reconciled (the agent deploys explicitly)", "", nil)
 		return
 	}
+	if env.Kind == "production" {
+		// Production is never reconciled (spec 07 §4.3): only a promote or
+		// a rollback of the operator deploys there.
+		writeErr(w, 409, "ref_not_allowed", "Production is not reconciled",
+			"use POST /v1/projects/{p}/environments/production/promote", nil)
+		return
+	}
 	depID, created, err := s.mgr.ReconcileEnv(projName, env.Kind)
 	if err != nil {
 		writeErr(w, 424, "repo_unreadable", "Target state could not be determined", err.Error(), nil)
@@ -1071,6 +1113,11 @@ func (s *Server) listDeployments(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return
 	}
+	// Agents have no access to production deployments (spec 07 §4.3).
+	if tok, _ := tokenFrom(r); productionHidden(tok, env.Kind) {
+		writeErr(w, 403, "forbidden", "Agents have no access to production", "", nil)
+		return
+	}
 	deps, _ := s.st.ListDeployments(projName, env.Kind, env.Branch, 20)
 	var out []map[string]any
 	for _, d := range deps {
@@ -1094,6 +1141,12 @@ func (s *Server) getDeployment(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "Deployment not found", "", nil)
 		return
 	}
+	// A production deployment is invisible for agents (spec 07 §4.3), a
+	// project-scoped one included.
+	if productionHidden(tok, d.Env) {
+		writeErr(w, 403, "forbidden", "Agents have no access to production", "", nil)
+		return
+	}
 	writeJSON(w, 200, map[string]any{"deployment": s.depJSON(d)})
 }
 
@@ -1111,6 +1164,12 @@ func (s *Server) cancelDeployment(w http.ResponseWriter, r *http.Request) {
 	}
 	if tok.Role == "agent" && tok.ScopeProject != "" && tok.ScopeProject != d.Project {
 		writeErr(w, 404, "not_found", "Deployment not found", "", nil)
+		return
+	}
+	// A production deployment is canceled by the operator only (spec 07 §4.3);
+	// agents must not even learn that it exists.
+	if productionHidden(tok, d.Env) {
+		writeErr(w, 403, "forbidden", "Agents have no access to production", "", nil)
 		return
 	}
 	updated, err := s.mgr.CancelDeployment(id)
@@ -1237,8 +1296,8 @@ func (s *Server) putSecrets(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "Environment not found", "", nil)
 		return
 	}
-	if env.Kind == "beta" && tok.Role != "operator" {
-		writeErr(w, 403, "forbidden", "Only the operator may set beta secrets", "", nil)
+	if kindOperatorOnly(env.Kind) && tok.Role != "operator" {
+		writeErr(w, 403, "forbidden", "Only the operator may set "+env.Kind+" secrets", "", nil)
 		return
 	}
 	var body struct {
@@ -1284,6 +1343,11 @@ func (s *Server) listSecrets(w http.ResponseWriter, r *http.Request) {
 	names, _ := s.st.SecretNames(env.ID)
 	if names == nil {
 		names = []string{}
+	}
+	// Agents have no access to production secrets (spec 07 §4.3).
+	if tok, _ := tokenFrom(r); productionHidden(tok, env.Kind) {
+		writeErr(w, 403, "forbidden", "Agents have no access to production", "", nil)
+		return
 	}
 	writeJSON(w, 200, map[string]any{"keys": names})
 }
@@ -1353,36 +1417,47 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	}
 	projects, _ := s.st.ListProjects()
 	var out []map[string]any
+	tok, _ := tokenFrom(r)
 	for _, p := range projects {
-		out = append(out, s.projectJSON(p))
+		out = append(out, s.projectJSONFor(p, tok))
 	}
 	writeJSON(w, 200, map[string]any{"projects": out})
 }
 
-func (s *Server) backupProject(w http.ResponseWriter, r *http.Request) (string, bool) {
+// backupProject resolves the project and the environment kind of a backup
+// route: backups exist for beta (readable by agents as today) and for
+// production (operator only, spec 07 §4.3).
+func (s *Server) backupProject(w http.ResponseWriter, r *http.Request) (string, string, bool) {
 	projName := r.PathValue("p")
 	name := envKindFromPath(r)
 	if !scopeOK(w, r, projName) {
-		return "", false
+		return "", "", false
 	}
 	en, ok := parseEnvName(name)
-	if !ok || en.kind != "beta" {
-		writeErr(w, 404, "not_found", "Backups exist only for beta", "", nil)
-		return "", false
+	if !ok || (en.kind != "beta" && en.kind != "production") {
+		writeErr(w, 404, "not_found", "Backups exist only for beta and production", "", nil)
+		return "", "", false
 	}
-	if _, ok := s.st.EnvironmentByKind(projName, "beta"); !ok {
+	if _, ok := s.st.EnvironmentByKind(projName, en.kind); !ok {
 		writeErr(w, 404, "not_found", "Environment not found", "", nil)
-		return "", false
+		return "", "", false
 	}
-	return projName, true
+	return projName, en.kind, true
 }
 
 func (s *Server) listBackups(w http.ResponseWriter, r *http.Request) {
-	projName, ok := s.backupProject(w, r)
+	// Agents have no access to production backups (spec 07 §4.3): the check
+	// runs before the existence check, so the answer does not reveal
+	// whether the environment exists.
+	if tok, _ := tokenFrom(r); productionHidden(tok, envKindFromPath(r)) {
+		writeErr(w, 403, "forbidden", "Agents have no access to production", "", nil)
+		return
+	}
+	projName, kind, ok := s.backupProject(w, r)
 	if !ok {
 		return
 	}
-	backups, err := s.mgr.ListBackups(projName)
+	backups, err := s.mgr.ListBackupsKind(projName, kind)
 	if err != nil {
 		writeErr(w, 500, "internal", "Listing backups failed", err.Error(), nil)
 		return
@@ -1395,16 +1470,16 @@ func (s *Server) createBackup(w http.ResponseWriter, r *http.Request) {
 	if !requireOperator(w, r) {
 		return
 	}
-	projName, ok := s.backupProject(w, r)
+	projName, kind, ok := s.backupProject(w, r)
 	if !ok {
 		return
 	}
-	backups, err := s.mgr.CreateBackup(projName)
+	backups, err := s.mgr.CreateBackupKind(projName, kind)
 	if err != nil {
 		writeErr(w, 500, "backup_failed", "Backup failed", err.Error(), nil)
 		return
 	}
-	s.audit(r, tok, "backup.create", projName+"/beta", 201)
+	s.audit(r, tok, "backup.create", projName+"/"+kind, 201)
 	writeJSON(w, 201, map[string]any{"backups": backups})
 }
 
@@ -1413,14 +1488,14 @@ func (s *Server) restoreBackup(w http.ResponseWriter, r *http.Request) {
 	if !requireOperator(w, r) {
 		return
 	}
-	projName, ok := s.backupProject(w, r)
+	projName, kind, ok := s.backupProject(w, r)
 	if !ok {
 		return
 	}
-	if err := s.mgr.RestoreBackup(projName, r.PathValue("id")); err != nil {
+	if err := s.mgr.RestoreBackupKind(projName, kind, r.PathValue("id")); err != nil {
 		writeErr(w, 500, "restore_failed", "Restore failed", err.Error(), nil)
 		return
 	}
-	s.audit(r, tok, "backup.restore", projName+"/beta", 202)
+	s.audit(r, tok, "backup.restore", projName+"/"+kind, 202)
 	writeJSON(w, 202, map[string]any{"ok": true})
 }

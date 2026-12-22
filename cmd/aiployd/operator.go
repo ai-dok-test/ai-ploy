@@ -39,6 +39,7 @@ func runOperator(args []string) {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "aiployd operator "+sub+": "+err.Error())
+		operatorUsage()
 		os.Exit(2)
 	}
 	if sub == "set" && (opts.user == "" || opts.passwordFile == "") {
@@ -190,21 +191,25 @@ func parseOperatorArgs(args []string, allowed operatorFlags) (operatorOpts, erro
 			}
 			opts.passwordFile = v
 		default:
-			return operatorOpts{}, fmt.Errorf("unknown argument %q", args[i])
+			// The argument itself is never echoed: a mistyped
+			// "--password-file=<secret>" would end up in the installer
+			// log. Only its position is reported.
+			return operatorOpts{}, fmt.Errorf("unknown argument at position %d", i+1)
 		}
 	}
 	return opts, nil
 }
 
 // parseOperatorTTL parses the --ttl value (a Go duration such as 24h); it
-// must be positive.
+// must be positive. The value is never echoed: an argument value can be a
+// secret, and the messages of the CLI end up in the installer log.
 func parseOperatorTTL(v string) (time.Duration, error) {
 	d, err := time.ParseDuration(v)
 	if err != nil {
-		return 0, fmt.Errorf("invalid --ttl %q: %w", v, err)
+		return 0, errors.New("invalid --ttl value (a duration such as 24h)")
 	}
 	if d <= 0 {
-		return 0, fmt.Errorf("invalid --ttl %q: must be positive", v)
+		return 0, errors.New("invalid --ttl value (must be positive)")
 	}
 	return d, nil
 }

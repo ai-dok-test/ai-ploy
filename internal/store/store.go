@@ -281,7 +281,11 @@ func (s *Store) TokenByFull(full string) (Token, bool) {
 	if t.ExpiresAt != "" && t.ExpiresAt < now() {
 		return Token{}, false
 	}
-	_, _ = s.db.Exec(`UPDATE tokens SET last_used_at=? WHERE id=?`, now(), id)
+	// last_used_at is informational (the API does not return it). Writing
+	// it at most once a minute keeps a polling client — the dashboard
+	// polls every few seconds — from turning every read into a write.
+	cutoff := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
+	_, _ = s.db.Exec(`UPDATE tokens SET last_used_at=? WHERE id=? AND (last_used_at='' OR last_used_at < ?)`, now(), id, cutoff)
 	return t, true
 }
 

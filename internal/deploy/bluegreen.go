@@ -486,6 +486,13 @@ func caCertPool(caDir string) (*x509.CertPool, error) {
 // It returns the duration of the reload and the duration of the whole
 // switch. An error means that the route was switched back.
 func (m *Manager) switchRoute(project, kind, branch string, portNum int, slot string, host, path string) (time.Duration, time.Duration, error) {
+	// The verification branches on the guarded tls_mode (phase D): the
+	// snapshot is read once at the start of the switch — after a
+	// confirmed switch to ACME a blue-green switch must verify against
+	// the ACME configuration, not against the start-up copy (which would
+	// probe the internal CA and fail). From Pass 3 the loader mutex
+	// decides which snapshot a render (ReloadProxy) uses.
+	cfg := m.Cfg()
 	start := time.Now()
 	env, ok := m.st.EnvironmentByBranch(project, kind, branch)
 	if !ok {
@@ -500,7 +507,7 @@ func (m *Manager) switchRoute(project, kind, branch string, portNum int, slot st
 	if reloadErr != nil {
 		return reloadDur, time.Since(start), reloadErr
 	}
-	if err := verifyRouteWithRetry(m.cfg, host, path); err != nil {
+	if err := verifyRouteWithRetry(cfg, host, path); err != nil {
 		return reloadDur, time.Since(start), err
 	}
 	return reloadDur, time.Since(start), nil

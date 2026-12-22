@@ -131,8 +131,13 @@ func (m *Manager) ensureResticRepoCfg(cfg config.Config) error {
 	return fmt.Errorf("restic snapshots: %v %s", err, text)
 }
 
-func (m *Manager) betaVolumes(project string) ([]string, error) {
-	projName := "aiploy-" + project + "-beta"
+// EnvVolumes lists the named volumes of an environment: the volumes carry
+// the compose project label of the environment (base stack, no branch —
+// backups and the pre-promote backup check exist only for beta and
+// production). Exported for the API, which must know whether a promote
+// needs a backup (spec 07 §4.3).
+func (m *Manager) EnvVolumes(project, kind string) ([]string, error) {
+	projName := BaseProjectName(project, kind, "")
 	cmd := exec.Command("docker", "volume", "ls", "-q", "--filter", "label=com.docker.compose.project="+projName)
 	out, err := cmd.Output()
 	if err != nil {
@@ -183,16 +188,28 @@ func (m *Manager) listSnapshotsCfg(cfg config.Config, project string) ([]resticS
 }
 
 func (m *Manager) ListBackups(project string) ([]BackupInfo, error) {
-	return m.listBackupsCfg(m.Cfg(), project)
+	return m.ListBackupsKind(project, "beta")
 }
 
-func (m *Manager) listBackupsCfg(cfg config.Config, project string) ([]BackupInfo, error) {
+// ListBackupsKind lists the backups of one environment kind. The snapshots
+// carry the kind tag (aiploy-kind:<kind>) since phase D; snapshots from
+// before that have no kind tag and belong to beta, the only kind that
+// backed up then. Volumes are named per compose project, so the kind tag is
+// what separates the backups of beta and production of the same project.
+func (m *Manager) ListBackupsKind(project, kind string) ([]BackupInfo, error) {
+	return m.listBackupsKindCfg(m.Cfg(), project, kind)
+}
+
+func (m *Manager) listBackupsKindCfg(cfg config.Config, project, kind string) ([]BackupInfo, error) {
 	snaps, err := m.listSnapshotsCfg(cfg, project)
 	if err != nil {
 		return nil, err
 	}
 	var out []BackupInfo
 	for _, s := range snaps {
+		if !snapshotOfKind(s, kind) {
+			continue
+		}
 		vol := ""
 		for _, p := range s.Paths {
 			vol = strings.TrimSuffix(strings.TrimPrefix(p, "/"), ".tar.gz")
@@ -205,26 +222,48 @@ func (m *Manager) listBackupsCfg(cfg config.Config, project string) ([]BackupInf
 	return out, nil
 }
 
+// snapshotOfKind reports whether a snapshot belongs to the environment kind.
+func snapshotOfKind(s resticSnapshot, kind string) bool {
+	hasOther := false
+	for _, tag := range s.Tags {
+		if tag == "aiploy-kind:"+kind {
+			return true
+		}
+		if strings.HasPrefix(tag, "aiploy-kind:") {
+			hasOther = true
+		}
+	}
+	// No kind tag: a snapshot from before phase D, therefore beta.
+	return kind == "beta" && !hasOther
+}
+
 // CreateBackup backs up all named volumes of the beta environment. One
 // backup is one pass (phase D): the backup settings are read from the
 // snapshot once at its start.
 func (m *Manager) CreateBackup(project string) ([]BackupInfo, error) {
-	return m.createBackupCfg(m.Cfg(), project)
+	return m.CreateBackupKind(project, "beta")
 }
 
-func (m *Manager) createBackupCfg(cfg config.Config, project string) ([]BackupInfo, error) {
-	if _, ok := m.st.EnvironmentByKind(project, "beta"); !ok {
-		return nil, fmt.Errorf("beta environment not found")
+// CreateBackupKind backs up all named volumes of an environment kind
+// (beta and production, spec 07 §4.3). One backup is one pass: the backup
+// settings are read from the snapshot once at its start.
+func (m *Manager) CreateBackupKind(project, kind string) ([]BackupInfo, error) {
+	return m.createBackupKindCfg(m.Cfg(), project, kind)
+}
+
+func (m *Manager) createBackupKindCfg(cfg config.Config, project, kind string) ([]BackupInfo, error) {
+	if _, ok := m.st.EnvironmentByKind(project, kind); !ok {
+		return nil, fmt.Errorf("%s environment not found", kind)
 	}
 	if err := m.ensureResticRepoCfg(cfg); err != nil {
 		return nil, err
 	}
-	vols, err := m.betaVolumes(project)
+	vols, err := m.EnvVolumes(project, kind)
 	if err != nil {
 		return nil, err
 	}
 	if len(vols) == 0 {
-		return nil, fmt.Errorf("no named volumes in beta")
+		return nil, fmt.Errorf("no named volumes in %s", kind)
 	}
 	for _, vol := range vols {
 		tarCmd := exec.Command("docker", "run", "--rm", "-v", vol+":/data:ro", "alpine:3", "tar", "-czf", "-", "-C", "/data", ".")
@@ -238,7 +277,10 @@ func (m *Manager) createBackupCfg(cfg config.Config, project string) ([]BackupIn
 		if err != nil {
 			return nil, err
 		}
-		resticCmd := exec.Command("restic", "backup", "--stdin", "--stdin-filename", vol+".tar.gz", "--tag", "aiploy:"+project)
+		// The project tag keeps the scheme of the beta backups; the kind
+		// tag separates the environments of the same project.
+		resticCmd := exec.Command("restic", "backup", "--stdin", "--stdin-filename", vol+".tar.gz",
+			"--tag", "aiploy:"+project, "--tag", "aiploy-kind:"+kind)
 		resticCmd.Env = resticEnv
 		resticCmd.Stdin = pipe
 		var rout bytes.Buffer
@@ -253,23 +295,29 @@ func (m *Manager) createBackupCfg(cfg config.Config, project string) ([]BackupIn
 			return nil, fmt.Errorf("restic backup %s: %v %s", vol, rerr, rout.String())
 		}
 	}
-	return m.listBackupsCfg(cfg, project)
+	return m.listBackupsKindCfg(cfg, project, kind)
 }
 
 // RestoreBackup restores a volume from a snapshot and restarts
 // danach die beta-Environment auf dem target state neu.
 func (m *Manager) RestoreBackup(project, snapshotID string) error {
-	return m.restoreBackupCfg(m.Cfg(), project, snapshotID)
+	return m.RestoreBackupKind(project, "beta", snapshotID)
 }
 
-func (m *Manager) restoreBackupCfg(cfg config.Config, project, snapshotID string) error {
+// RestoreBackupKind restores a volume of a beta or production environment
+// from a snapshot and redeploys the environment on its target state.
+func (m *Manager) RestoreBackupKind(project, kind, snapshotID string) error {
+	return m.restoreBackupKindCfg(m.Cfg(), project, kind, snapshotID)
+}
+
+func (m *Manager) restoreBackupKindCfg(cfg config.Config, project, kind, snapshotID string) error {
 	snaps, err := m.listSnapshotsCfg(cfg, project)
 	if err != nil {
 		return err
 	}
 	var snap *resticSnapshot
 	for i := range snaps {
-		if strings.HasPrefix(snaps[i].ID, snapshotID) {
+		if strings.HasPrefix(snaps[i].ID, snapshotID) && snapshotOfKind(snaps[i], kind) {
 			snap = &snaps[i]
 		}
 	}
@@ -283,17 +331,17 @@ func (m *Manager) restoreBackupCfg(cfg config.Config, project, snapshotID string
 	if vol == "" {
 		return fmt.Errorf("volume cannot be determined from the snapshot")
 	}
-	env, _ := m.st.EnvironmentByKind(project, "beta")
+	env, _ := m.st.EnvironmentByKind(project, kind)
 	proj, _ := m.st.ProjectByName(project)
 	// The containers of the blue-green slots go away: the volume belongs to
 	// the base stack and the slots are replaced by the redeployment.
 	for _, slot := range []string{slotA, slotB} {
-		m.removeSlotContainers(project, "beta", "", slot)
+		m.removeSlotContainers(project, kind, "", slot)
 	}
 	// Stack anhalten
-	overridePath := baseOverridePath(m.cfg, project, "beta", "")
-	repoDir := m.checkoutDir(project, "beta", "")
-	args := []string{"compose", "-p", BaseProjectName(project, "beta", ""), "--project-directory", repoDir, "-f", filepath.Join(repoDir, proj.ComposePath)}
+	overridePath := baseOverridePath(m.cfg, project, kind, "")
+	repoDir := m.checkoutDir(project, kind, "")
+	args := []string{"compose", "-p", BaseProjectName(project, kind, ""), "--project-directory", repoDir, "-f", filepath.Join(repoDir, proj.ComposePath)}
 	if _, err := os.Stat(overridePath); err == nil {
 		args = append(args, "-f", overridePath)
 	}
@@ -324,7 +372,7 @@ func (m *Manager) restoreBackupCfg(cfg config.Config, project, snapshotID string
 	_ = dump.Wait()
 
 	// Redeploy the environment (target state), source rollback with stored images.
-	good, hasGood := m.st.LastGoodDeployment(project, "beta", "")
+	good, hasGood := m.st.LastGoodDeployment(project, kind, "")
 	depRef := env.DesiredRef
 	depSHA := env.DesiredSHA
 	imageRefs := ""
@@ -338,7 +386,7 @@ func (m *Manager) restoreBackupCfg(cfg config.Config, project, snapshotID string
 		imageRefs = good.ImageRefs
 	}
 	newDep := store.Deployment{
-		ID: store.RandID("dep_"), Project: project, Env: "beta", Ref: depRef, SHA: depSHA,
+		ID: store.RandID("dep_"), Project: project, Env: kind, Ref: depRef, SHA: depSHA,
 		Source: "rollback", State: "queued", Phase: "queued", ImageRefs: imageRefs, TriggeredBy: "restore",
 	}
 	if depRef == "" {
@@ -348,7 +396,7 @@ func (m *Manager) restoreBackupCfg(cfg config.Config, project, snapshotID string
 		return err
 	}
 	// The redeployment replaces the deployments that are still active.
-	if err := m.SupersedeOlder(project, "beta", "", newDep.ID); err != nil {
+	if err := m.SupersedeOlder(project, kind, "", newDep.ID); err != nil {
 		return err
 	}
 	go m.RunDeployment(newDep.ID)

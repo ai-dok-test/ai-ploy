@@ -1,8 +1,10 @@
 package settings
 
 import (
+	"log"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"aiploy/internal/config"
@@ -47,15 +49,17 @@ func newManagerWithStore(t *testing.T, fileCfg config.Config, present []string, 
 	return m, st
 }
 
-// sourceOf returns the value and the source of one setting in the
-// snapshot.
+// sourceOf returns the effective value (raw, from the snapshot's
+// configuration) and the source of one setting. The entry values of the
+// list are redacted; the layer tests need the raw value.
 func sourceOf(t *testing.T, snap *Snapshot, key string) (string, Source) {
 	t.Helper()
 	entry, ok := snap.Get(key)
 	if !ok {
 		t.Fatalf("%s is not registered", key)
 	}
-	return entry.Value, entry.Source
+	value, _ := config.ReadSetting(snap.Config(), key)
+	return value, entry.Source
 }
 
 // TestPrecedenceMatrix: for a representative key of every kind and value
@@ -74,9 +78,10 @@ func TestPrecedenceMatrix(t *testing.T) {
 	}{
 		// int (runtime)
 		{"monitor_interval_sec", "45", "60", "90", "AIPLOY_MONITOR_INTERVAL_SEC", "45", false},
-		// bool (runtime): file false, database false, environment true —
-		// the source shows which layer wins even when the values repeat
-		{"monitor_auto_rollback", "false", "false", "true", "AIPLOY_MONITOR_AUTO_ROLLBACK", "false", false},
+		// bool (runtime): file true (= the default), database and
+		// environment false — the source shows which layer wins even when
+		// the values repeat
+		{"monitor_auto_rollback", "true", "false", "false", "AIPLOY_MONITOR_AUTO_ROLLBACK", "true", false},
 		// string (runtime)
 		{"monitor_webhook_url", "http://127.0.0.1:9000/a", "http://127.0.0.1:9000/b", "http://127.0.0.1:9000/c", "AIPLOY_MONITOR_WEBHOOK_URL", "http://127.0.0.1:9000/a", false},
 		// enum (guarded — the database layer is seeded directly, the value
@@ -349,5 +354,288 @@ func TestSnapshotImmutable(t *testing.T) {
 	}
 	if v, _ := sourceOf(t, m.Get(), "monitor_interval_sec"); v == "999" {
 		t.Error("the snapshot was mutated through List()")
+	}
+}
+
+// captureLog captures the package log for the duration of fn.
+func captureLog(t *testing.T, fn func()) string {
+	t.Helper()
+	var buf syncBuffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	fn()
+	return buf.String()
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	sb strings.Builder
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sb.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sb.String()
+}
+
+// The confirmed reachability switch is one database layer: all five rows
+// are only valid together and must survive a restart as a whole (row-by-row
+// validation would drop exposure and tls_mode against the file's
+// lan/internal and the daemon would start on the old reachability).
+func TestNewAppliesDatabaseCombination(t *testing.T) {
+	rows := map[string]string{
+		"exposure":          "public",
+		"tls_mode":          "acme",
+		"acme_email":        "ops@example.com",
+		"mtls_mode":         "required",
+		"mtls_enroll_cidrs": "10.0.0.0/24",
+	}
+	m := seededManager(t, config.Defaults(), nil, func(string) string { return "" }, rows)
+	cfg := m.Get().Config()
+	if cfg.Exposure != "public" || cfg.TLSMode != "acme" || cfg.ACMEEmail != "ops@example.com" ||
+		cfg.MTLSMode != "required" || cfg.MTLSEnrollCIDRs != "10.0.0.0/24" {
+		t.Fatalf("effective configuration does not carry the switch: public=%q tls=%q email=%q mtls=%q cidrs=%q",
+			cfg.Exposure, cfg.TLSMode, cfg.ACMEEmail, cfg.MTLSMode, cfg.MTLSEnrollCIDRs)
+	}
+	for _, key := range []string{"exposure", "tls_mode", "acme_email", "mtls_mode", "mtls_enroll_cidrs"} {
+		entry, ok := m.Get().Get(key)
+		if !ok || entry.Source != SourceDatabase || entry.Ignored {
+			t.Errorf("%s: entry = %+v, want source database and not ignored", key, entry)
+		}
+	}
+}
+
+// A database layer that is invalid as a whole drops the offending key with
+// one warning line; the lower layer stays effective.
+func TestNewDropsInvalidDatabaseRow(t *testing.T) {
+	logs := captureLog(t, func() {
+		m := seededManager(t, config.Defaults(), nil, func(string) string { return "" },
+			map[string]string{"exposure": "public"})
+		_ = m
+		entry, _ := m.Get().Get("exposure")
+		if !entry.Ignored {
+			t.Errorf("exposure entry is not marked ignored: %+v", entry)
+		}
+		if v, _ := sourceOf(t, m.Get(), "exposure"); v != "lan" {
+			t.Errorf("exposure = %q, want the default lan (lower layer)", v)
+		}
+		// The other rows of the layer stay effective: only the offending
+		// key is dropped.
+		m3 := seededManager(t, config.Defaults(), nil, func(string) string { return "" },
+			map[string]string{"exposure": "public", "monitor_interval_sec": "45"})
+		entry, _ = m3.Get().Get("monitor_interval_sec")
+		if entry.Ignored || entry.Source != SourceDatabase {
+			t.Errorf("monitor_interval_sec entry = %+v, want database and not ignored", entry)
+		}
+		entry, _ = m3.Get().Get("exposure")
+		if !entry.Ignored {
+			t.Errorf("exposure entry is not marked ignored: %+v", entry)
+		}
+		// A row that does not even parse is dropped as well.
+		m2 := seededManager(t, config.Defaults(), nil, func(string) string { return "" },
+			map[string]string{"monitor_interval_sec": "garbage"})
+		entry, _ = m2.Get().Get("monitor_interval_sec")
+		if !entry.Ignored {
+			t.Errorf("monitor_interval_sec entry is not marked ignored: %+v", entry)
+		}
+	})
+	if !strings.Contains(logs, "ignoring database row(s)") || !strings.Contains(logs, "exposure") {
+		t.Errorf("the warning does not name the dropped key: %s", logs)
+	}
+	if !strings.Contains(logs, "monitor_interval_sec") {
+		t.Errorf("the warning does not name the unparsable row: %s", logs)
+	}
+}
+
+// A hand-written row for a start-up key is skipped: the daemon keeps its
+// start-up copy and the entry is not shown as database.
+func TestNewSkipsStartupDatabaseRows(t *testing.T) {
+	logs := captureLog(t, func() {
+		m := seededManager(t, config.Defaults(), nil, func(string) string { return "" },
+			map[string]string{"state_dir": "/tmp/elsewhere", "pki_dir": "/tmp/otherpki"})
+		if cfg := m.Get().Config(); cfg.StateDir == "/tmp/elsewhere" || cfg.PKIDir == "/tmp/otherpki" {
+			t.Errorf("a start-up row changed the snapshot: state=%q pki=%q", cfg.StateDir, cfg.PKIDir)
+		}
+		for _, key := range []string{"state_dir", "pki_dir"} {
+			entry, _ := m.Get().Get(key)
+			if entry.Source == SourceDatabase {
+				t.Errorf("%s is shown as database although the row is ignored: %+v", key, entry)
+			}
+			if !entry.Ignored {
+				t.Errorf("%s is not marked ignored: %+v", key, entry)
+			}
+		}
+	})
+	if !strings.Contains(logs, "start-up key state_dir") || !strings.Contains(logs, "start-up key pki_dir") {
+		t.Errorf("the start-up rows are not warned about: %s", logs)
+	}
+}
+
+// A Set for a key with an ignored (rejected) database row counts as
+// changed even when the effective value stays the same: the stale row is
+// overwritten and the ignored flag disappears.
+func TestSetOverwritesIgnoredRow(t *testing.T) {
+	_, st := newManagerWithStore(t, config.Defaults(), nil, func(string) string { return "" })
+	// Seed a stale row behind the manager's back and rebuild.
+	if err := st.SetSettings(map[string]string{"monitor_interval_sec": "1"}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	m2, err := New(config.File{Config: config.Defaults(), Present: map[string]bool{}}, st, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	entry, _ := m2.Get().Get("monitor_interval_sec")
+	if !entry.Ignored {
+		t.Fatalf("the stale row is not ignored: %+v", entry)
+	}
+	// The same value as the effective one: still counts as changed, the
+	// row is repaired.
+	snap, changed, err := m2.Set(map[string]string{"monitor_interval_sec": "30"})
+	if err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if len(changed) != 1 || changed[0] != "monitor_interval_sec" {
+		t.Fatalf("changed = %v, want the ignored key", changed)
+	}
+	rows, _ := st.SettingsAll()
+	if rows["monitor_interval_sec"] != "30" {
+		t.Errorf("stored row = %q, want 30", rows["monitor_interval_sec"])
+	}
+	entry, _ = snap.Get("monitor_interval_sec")
+	if entry.Ignored || entry.Source != SourceDatabase {
+		t.Errorf("entry after the repair = %+v, want database and not ignored", entry)
+	}
+}
+
+// The canonical value is stored, not the raw submission ("030" is stored
+// as "30" and read back as "30").
+func TestSetStoresCanonicalValue(t *testing.T) {
+	fileCfg := config.Defaults()
+	fileCfg.MonitorIntervalSec = 45
+	m, st := newManagerWithStore(t, fileCfg, []string{"monitor_interval_sec"}, func(string) string { return "" })
+	if _, _, err := m.Set(map[string]string{"monitor_interval_sec": "030"}); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	rows, _ := st.SettingsAll()
+	if rows["monitor_interval_sec"] != "30" {
+		t.Errorf("stored row = %q, want the canonical 30", rows["monitor_interval_sec"])
+	}
+	if v, _ := sourceOf(t, m.Get(), "monitor_interval_sec"); v != "30" {
+		t.Errorf("effective value = %q, want 30", v)
+	}
+}
+
+// Redact masks the values that can embed credentials.
+func TestRedact(t *testing.T) {
+	cases := []struct{ key, in, want string }{
+		{"monitor_webhook_url", "", ""},
+		{"monitor_webhook_url", "https://hook.example/x?token=secret", "***"},
+		{"backup_repo", "rest:https://user:pass@host/repo", "rest:https://user:***@host/repo"},
+		{"backup_repo", "https://user:pass@host/repo", "https://user:***@host/repo"},
+		{"backup_repo", "/var/lib/aiploy/backups/restic", "/var/lib/aiploy/backups/restic"},
+		{"backup_repo", "s3:s3.amazonaws.com/bucket", "s3:s3.amazonaws.com/bucket"},
+		{"backup_repo", "rest:https://user@host/repo", "rest:https://user@host/repo"},
+		{"github_api_url", "https://user:pass@github.example/api", "https://user:***@github.example/api"},
+		{"github_api_url", "https://api.github.com", "https://api.github.com"},
+		{"monitor_interval_sec", "30", "30"},
+		{"allow_local_repos", "true", "true"},
+	}
+	for _, tc := range cases {
+		if got := Redact(tc.key, tc.in); got != tc.want {
+			t.Errorf("Redact(%s, %q) = %q, want %q", tc.key, tc.in, got, tc.want)
+		}
+	}
+}
+
+// The journal line of a change carries the redacted value.
+func TestSetRedactsJournal(t *testing.T) {
+	m, _ := newManagerWithStore(t, config.Defaults(), nil, func(string) string { return "" })
+	var logs string
+	logs = captureLog(t, func() {
+		if _, _, err := m.Set(map[string]string{
+			"monitor_webhook_url": "https://hook.example/x?token=secret",
+			"backup_repo":         "rest:https://user:pass@host/repo",
+		}); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+	})
+	if strings.Contains(logs, "secret") || strings.Contains(logs, "pass@host") {
+		t.Errorf("the journal leaks a credential: %s", logs)
+	}
+	if !strings.Contains(logs, "monitor_webhook_url=***") ||
+		!strings.Contains(logs, "backup_repo=rest:https://user:***@host/repo") {
+		t.Errorf("the journal does not show the redacted values: %s", logs)
+	}
+}
+
+// A submitted redaction placeholder means "keep what is stored": the form
+// round trip of GET/PUT must not overwrite a secret with "***".
+func TestSetPlaceholderKeepsStored(t *testing.T) {
+	m, st := newManagerWithStore(t, config.Defaults(), nil, func(string) string { return "" })
+	if _, _, err := m.Set(map[string]string{"monitor_webhook_url": "https://hook.example/x?token=secret"}); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	_, changed, err := m.Set(map[string]string{"monitor_webhook_url": "***"})
+	if err != nil {
+		t.Fatalf("Set (***): %v", err)
+	}
+	if len(changed) != 0 {
+		t.Fatalf("changed = %v, want none (the stored value is kept)", changed)
+	}
+	rows, _ := st.SettingsAll()
+	if rows["monitor_webhook_url"] != "https://hook.example/x?token=secret" {
+		t.Errorf("stored row = %q, want the real URL", rows["monitor_webhook_url"])
+	}
+	// The same for the password of a URL.
+	if _, _, err := m.Set(map[string]string{"backup_repo": "rest:https://user:pass@host/repo"}); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	_, changed, err = m.Set(map[string]string{"backup_repo": "rest:https://user:***@otherhost/repo"})
+	if err != nil || len(changed) != 0 {
+		t.Fatalf("Set (*** password): changed = %v err = %v, want none", changed, err)
+	}
+	rows, _ = st.SettingsAll()
+	if rows["backup_repo"] != "rest:https://user:pass@host/repo" {
+		t.Errorf("stored row = %q, want the real repository", rows["backup_repo"])
+	}
+	// An empty webhook URL clears it.
+	_, changed, err = m.Set(map[string]string{"monitor_webhook_url": ""})
+	if err != nil || len(changed) != 1 {
+		t.Fatalf("Set (clear): changed = %v err = %v, want the key", changed, err)
+	}
+}
+
+// An environment variable that changes nothing does not claim the layer:
+// the key stays writable.
+func TestNewEnvironmentWithoutEffectKeepsLayer(t *testing.T) {
+	env := map[string]string{
+		"AIPLOY_ALLOW_LOCAL_REPOS":    "yes", // lenient file parse: ignored
+		"AIPLOY_MONITOR_INTERVAL_SEC": "abc", // normalizes back to the default
+	}
+	m := seededManager(t, config.Defaults(), nil, func(k string) string { return env[k] }, nil)
+	for _, key := range []string{"allow_local_repos", "monitor_interval_sec"} {
+		entry, _ := m.Get().Get(key)
+		if entry.Source == SourceEnvironment {
+			t.Errorf("%s claims source environment although the variable has no effect: %+v", key, entry)
+		}
+		if !entry.Writable {
+			t.Errorf("%s is not writable although nothing is overridden", key)
+		}
+	}
+	// With an effect the key stays locked.
+	if _, _, err := m.Set(map[string]string{"allow_local_repos": "true"}); err != nil {
+		t.Fatalf("Set of the unaffected key failed: %v", err)
+	}
+	env2 := map[string]string{"AIPLOY_VOLUME_DEFAULT_QUOTA": "2G"}
+	m2 := seededManager(t, config.Defaults(), nil, func(k string) string { return env2[k] }, nil)
+	if _, _, err := m2.Set(map[string]string{"volume_default_quota": "3G"}); err == nil {
+		t.Error("a key with an effective environment variable was changeable")
 	}
 }

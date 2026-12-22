@@ -15,6 +15,7 @@ import (
 	"aiploy/internal/config"
 	"aiploy/internal/dashboard"
 	"aiploy/internal/deploy"
+	"aiploy/internal/metrics"
 	"aiploy/internal/pki"
 	"aiploy/internal/proxy"
 	"aiploy/internal/settings"
@@ -187,7 +188,7 @@ func main() {
 	reloadErr := mgr.ReloadProxy()
 	if reloadErr != nil {
 		if mgr.Cfg().MTLSEnabled() {
-			log.Fatalf("mTLS is enabled (%s) but the initial Caddy configuration could not be loaded: %v — the API would be reachable without client certificates. Fix Caddy/config and start again.", cfg.MTLSMode, reloadErr)
+			log.Fatalf("mTLS is enabled (%s) but the initial Caddy configuration could not be loaded: %v — the API would be reachable without client certificates. Fix Caddy/config and start again.", mgr.Cfg().MTLSMode, reloadErr)
 		}
 		log.Printf("warn: caddy reload on startup failed: %v", reloadErr)
 	} else if mgr.Cfg().MTLSEnabled() {
@@ -195,12 +196,12 @@ func main() {
 		// and the file was persisted. Verify the persisted file against the
 		// mTLS expectations anyway: a stale or hand-edited file must not
 		// pass.
-		data, rerr := os.ReadFile(cfg.CaddyConfigPath)
+		data, rerr := os.ReadFile(mgr.Cfg().CaddyConfigPath)
 		if rerr != nil {
 			log.Fatalf("mTLS is enabled but the persisted Caddyfile is not readable: %v", rerr)
 		}
 		if err := proxy.VerifyMTLSRendered(string(data), mgr.Cfg()); err != nil {
-			log.Fatalf("mTLS is enabled (%s) but the persisted Caddyfile does not enforce it: %v — refusing to start with an API that is reachable without client certificates.", cfg.MTLSMode, err)
+			log.Fatalf("mTLS is enabled (%s) but the persisted Caddyfile does not enforce it: %v — refusing to start with an API that is reachable without client certificates.", mgr.Cfg().MTLSMode, err)
 		}
 	}
 
@@ -224,14 +225,17 @@ func main() {
 			log.Printf("startup recovery: %d queued deployment(s) restarted", len(queuedIDs))
 		}
 	}
-	reconcileSecs := 120
-	if v := os.Getenv("AIPLOY_RECONCILE_INTERVAL_SEC"); v != "" {
-		if n, err := fmt.Sscanf(v, "%d", &reconcileSecs); err != nil || n != 1 || reconcileSecs < 5 {
-			reconcileSecs = 120
-		}
-	}
-	mgr.StartReconciler(time.Duration(reconcileSecs) * time.Second)
+	// The reconciler reads its interval (reconcile_interval_sec: environment
+	// > database > file > default, default 120 s) from the snapshot per
+	// iteration; the argument is only the fallback for a manager without
+	// live settings.
+	mgr.StartReconciler(120 * time.Second)
 	mgr.StartLoops()
+	// Metrics (phase D, spec 07 §4.6): one pass per metrics_interval_sec
+	// (read from the snapshot per iteration, like the other loops).
+	metrics.New(st, func() config.Config { return mgr.Cfg() }).Start(func() time.Duration {
+		return time.Duration(mgr.Cfg().MetricsIntervalSec) * time.Second
+	})
 	srv := api.NewServer(cfg, st, mgr)
 	srv.UseSettings(set)
 	srv.DashboardAccountStatus(accounts.Exists)

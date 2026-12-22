@@ -4,7 +4,10 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/json"
+	"log"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +27,16 @@ func (e testEnv) attachSettings(t *testing.T, getenv func(string) string) *setti
 	}
 	e.api.UseSettings(set)
 	return set
+}
+
+// lastSettingsList re-reads the settings list through the API.
+func (e testEnv) lastSettingsList(t *testing.T) ([]map[string]any, bool) {
+	t.Helper()
+	code, m := e.do(t, "GET", "/v1/settings", e.oper, nil)
+	if code != 200 {
+		t.Fatalf("GET /v1/settings code = %d", code)
+	}
+	return toMaps(m["settings"].([]any)), true
 }
 
 func settingEntry(t *testing.T, list []map[string]any, key string) map[string]any {
@@ -251,5 +264,92 @@ func TestSettingsCertTTLLive(t *testing.T) {
 	ttl := notAfter.Sub(issued)
 	if ttl < time.Hour*time.Duration(config.MinCertTTLHours) || ttl > 3*time.Hour {
 		t.Errorf("certificate ttl = %v, want about 2h (mtls_cert_ttl_hours from the snapshot)", ttl)
+	}
+}
+
+// captureLog captures the package log for the duration of fn.
+func captureLog(t *testing.T, fn func()) string {
+	t.Helper()
+	var mu sync.Mutex
+	var sb strings.Builder
+	old := log.Writer()
+	log.SetOutput(writerFunc(func(p []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return sb.Write(p)
+	}))
+	defer log.SetOutput(old)
+	fn()
+	mu.Lock()
+	defer mu.Unlock()
+	return sb.String()
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// Submitted secrets never appear in a response or in the journal: the
+// webhook URL and the credentials of the backup/GitHub URLs are redacted
+// everywhere (the settings show output uses the same list).
+func TestSettingsSecretsRedacted(t *testing.T) {
+	e := setup(t)
+	var logs string
+	logs = captureLog(t, func() {
+		e.attachSettings(t, func(string) string { return "" })
+		code, m := e.do(t, "PUT", "/v1/settings", e.oper, map[string]any{
+			"settings": map[string]any{
+				"monitor_webhook_url": "https://attacker.example/hook?token=SECRET1",
+				"backup_repo":         "rest:https://user:SECRET2@host/repo",
+				"github_api_url":      "https://user:SECRET3@github.example/api",
+			},
+		})
+		if code != 200 {
+			t.Fatalf("PUT code = %d m = %v", code, m)
+		}
+		body, _ := json.Marshal(m)
+		for _, secret := range []string{"SECRET1", "SECRET2", "SECRET3"} {
+			if strings.Contains(string(body), secret) {
+				t.Errorf("the PUT response leaks %s: %s", secret, body)
+			}
+		}
+		code, m = e.do(t, "GET", "/v1/settings", e.oper, nil)
+		if code != 200 {
+			t.Fatalf("GET code = %d", code)
+		}
+		body, _ = json.Marshal(m)
+		for _, secret := range []string{"SECRET1", "SECRET2", "SECRET3"} {
+			if strings.Contains(string(body), secret) {
+				t.Errorf("the GET response leaks %s: %s", secret, body)
+			}
+		}
+	})
+	// The journal line shows the redacted values only.
+	for _, secret := range []string{"SECRET1", "SECRET2", "SECRET3"} {
+		if strings.Contains(logs, secret) {
+			t.Errorf("the journal leaks %s: %s", secret, logs)
+		}
+	}
+	if !strings.Contains(logs, "monitor_webhook_url=***") {
+		t.Errorf("the journal does not show the redacted webhook: %s", logs)
+	}
+	// The list shows the redacted values; the default of the webhook URL
+	// stays empty (no placeholder leak into the default column).
+	list, _ := e.lastSettingsList(t)
+	byKey := map[string]map[string]any{}
+	for _, s := range list {
+		byKey[s["key"].(string)] = s
+	}
+	if byKey["monitor_webhook_url"]["value"] != "***" {
+		t.Errorf("webhook value = %v, want ***", byKey["monitor_webhook_url"]["value"])
+	}
+	if byKey["monitor_webhook_url"]["default"] != "" {
+		t.Errorf("webhook default = %v, want empty", byKey["monitor_webhook_url"]["default"])
+	}
+	if byKey["backup_repo"]["value"] != "rest:https://user:***@host/repo" {
+		t.Errorf("backup_repo value = %v", byKey["backup_repo"]["value"])
+	}
+	if byKey["github_api_url"]["value"] != "https://user:***@github.example/api" {
+		t.Errorf("github_api_url value = %v", byKey["github_api_url"]["value"])
 	}
 }
