@@ -11,8 +11,11 @@ machines. No release is published without the operator's go-ahead.
 
 **Status 2026-12-21: implemented and verified live** — every item below is done.
 The GitHub App live check ran the same day (app `ai-ploy-test`, installation on
-the private test repository `Nai-Rolf/ai-ploy-test`); only the signing key for
-the first signed release remains an operator step. Results per
+the private test repository `Nai-Rolf/ai-ploy-test`). The signed-release
+path was rehearsed end to end (build, sign, workflow verify steps, both
+installers `--verify-only` and a signed upgrade on test-03 against a local
+release server); what remains is setting the `MINISIGN_SECRET_KEY` secret
+and pushing the tag. Results per
 verification id are in `docs/plan/verifikation.md`; the live findings that
 changed the design are marked "live finding" in §2 and listed in §6.
 
