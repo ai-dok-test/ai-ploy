@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{template "page-title" .}} – ai-ploy</title>
+<link rel="stylesheet" href="/static/static.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <p class="brand">ai-ploy</p>
+  {{template "hostswitcher" .}}
+</header>
+<nav class="main">
+  {{range .Nav}}<a href="{{.Path}}">{{.Label}}</a>{{end}}
+  {{if .Auth}}
+  <form method="post" action="/logout" class="inline">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <button type="submit" class="linklike">Abmelden</button>
+  </form>
+  {{end}}
+</nav>
+{{template "pending-banner" .}}
+{{template "flash" .}}
+<main>
+{{template "content" .}}
+</main>
+<footer class="foot">
+  <p>Host: {{.HostID}}</p>
+</footer>
+</body>
+</html>
+{{define "page-title"}}Dashboard{{end}}

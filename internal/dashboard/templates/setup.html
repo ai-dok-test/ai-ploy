@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Einrichtung – ai-ploy</title>
+<link rel="stylesheet" href="/static/static.css">
+</head>
+<body class="narrow">
+<h1>ai-ploy</h1>
+{{template "flash" .}}
+{{if .Message}}<p class="flash error">{{.Message}}</p>{{end}}
+{{if .Reset}}
+<h2>Passwort zurücksetzen</h2>
+<p>Der Benutzername bleibt unverändert: <strong>{{.Username}}</strong></p>
+<form method="post" action="/setup">
+  <label>Setup-Code
+    <input name="code" autocomplete="off" spellcheck="false" required>
+  </label>
+  <label>Neues Passwort
+    <input type="password" name="password" autocomplete="new-password" minlength="12" required>
+  </label>
+  <input type="hidden" name="username" value="{{.Username}}">
+  <input type="hidden" name="_csrf" value="{{.CSRF}}">
+  <button type="submit">Passwort setzen</button>
+</form>
+{{else}}
+<h2>Ersteinrichtung</h2>
+<p>Der Setup-Code kommt vom Host-Installer oder von <code>aiployd operator setup-code</code>. Er ist einmal benutzbar.</p>
+<form method="post" action="/setup">
+  <label>Setup-Code
+    <input name="code" autocomplete="off" spellcheck="false" required>
+  </label>
+  <label>Benutzername
+    <input name="username" autocomplete="username" required>
+  </label>
+  <label>Passwort
+    <input type="password" name="password" autocomplete="new-password" minlength="12" required>
+  </label>
+  <input type="hidden" name="_csrf" value="{{.CSRF}}">
+  <button type="submit">Einrichten</button>
+</form>
+{{end}}
+</body>
+</html>

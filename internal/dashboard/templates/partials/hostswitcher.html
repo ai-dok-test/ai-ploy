@@ -1,0 +1,3 @@
+{{define "hostswitcher"}}{{if .Auth}}<nav class="hosts">
+{{range .Hosts}}<a href="/hosts/{{.ID}}">{{.Name}}</a>{{end}}
+</nav>{{end}}{{end}}

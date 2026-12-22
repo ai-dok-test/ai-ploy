@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anmeldung – ai-ploy</title>
+<link rel="stylesheet" href="/static/static.css">
+</head>
+<body class="narrow">
+<h1>ai-ploy</h1>
+{{template "flash" .}}
+{{if .Message}}<p class="flash error">{{.Message}}</p>{{end}}
+<form method="post" action="/login">
+  <label>Benutzername
+    <input name="username" autocomplete="username" required>
+  </label>
+  <label>Passwort
+    <input type="password" name="password" autocomplete="current-password" required>
+  </label>
+  <input type="hidden" name="_csrf" value="{{.CSRF}}">
+  <button type="submit">Anmelden</button>
+</form>
+</body>
+</html>

@@ -36,6 +36,8 @@ func runSettingsE(args []string) error {
 	asJSON := false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
+		case "show":
+			// `aiployd settings show` (spec 07 §9); the word is optional.
 		case "--json":
 			asJSON = true
 		case "--config":

@@ -260,6 +260,40 @@ func main() {
 	}
 	srv.UseHosts(hostMgr)
 	hostMgr.Start(nil)
+	// The dashboard (phase D, spec 07): server-rendered pages behind the
+	// session cookie, served by Caddy as ai-ploy.<domain>; it acts only
+	// through the API (in-process for this host, over HTTPS for attached
+	// hosts) with its own operator token `dashboard`. Empty
+	// dashboard_listen switches it off.
+	dashSrv, derr := dashboard.NewServer(dashboard.Config{
+		Domain:   cfg.Domain,
+		Accounts: accounts,
+		API:      srv,
+		Hosts:    hostMgr,
+		Pending:  func() map[string]any { return set.Pending().Redacted() },
+		Audit: func(action string, status int, ip string) {
+			id := ""
+			if full, terr := st.DashboardToken(); terr == nil {
+				if tok, ok := st.TokenByFull(full); ok {
+					id = tok.ID
+				}
+			}
+			st.Audit(id, action, "dashboard", status, ip)
+		},
+	})
+	if derr != nil {
+		log.Fatalf("dashboard: %v", derr)
+	}
+	if cfg.DashboardListen != "" {
+		dashHTTP := &http.Server{Addr: cfg.DashboardListen, Handler: dashSrv.Handler(),
+			ReadTimeout: 30 * time.Second, WriteTimeout: 120 * time.Second}
+		go func() {
+			log.Printf("dashboard listener on %s (domain %s)", cfg.DashboardListen, cfg.Domain)
+			if err := dashHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("warn: dashboard listener failed: %v", err)
+			}
+		}()
+	}
 
 	// Expired client certificates and used/expired enrollment tokens are
 	// pruned daily (phase C2) — also once at startup.

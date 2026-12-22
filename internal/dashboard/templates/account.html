@@ -1,0 +1,25 @@
+{{define "page-title"}}Konto{{end}}
+{{define "content"}}
+<h1>Konto</h1>
+<p>Angemeldet als <strong>{{.Username}}</strong>.</p>
+<section>
+  <h2>Passwort ändern</h2>
+  <form method="post" action="/account/password">
+    <label>Altes Passwort
+      <input type="password" name="old_password" autocomplete="current-password" required>
+    </label>
+    <label>Neues Passwort
+      <input type="password" name="new_password" autocomplete="new-password" minlength="12" required>
+    </label>
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <button type="submit">Passwort ändern</button>
+  </form>
+</section>
+<section>
+  <h2>Sitzungen</h2>
+  <form method="post" action="/account/logout-all">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <button type="submit">Überall abmelden</button>
+  </form>
+</section>
+{{end}}

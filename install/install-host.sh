@@ -65,11 +65,26 @@
 #                   local path); enables the aiploy-state-backup timer
 #   --offhost-ssh-key PATH
 #                   identity file for the off-host SSH transport
+#   --operator-user NAME
+#                   together with --operator-password-file only (usage error
+#                   otherwise): creates or updates the dashboard account
+#                   non-interactively once aiployd is running
+#                   (aiployd operator set); no setup code is printed.
+#   --operator-password-file FILE
+#                   password file for --operator-user; mode 0600 or stricter
+#                   (refused right after option parsing, before anything
+#                   happens); the password itself appears in no argument and
+#                   in no output.
+#   --dashboard-reset
+#                   revokes all dashboard sessions and mints a new one-time
+#                   setup code once aiployd is running (forgotten password);
+#                   the new code is printed regardless of an existing
+#                   account.
 #   --non-interactive no prompts (not needed in phase 1 anyway)
 #   --dry-run         print the plan only, change nothing (after prechecks)
 set -euo pipefail
 
-DOMAIN="" DNS_MODE="external" BINARY="${AIPLOY_BINARY:-}" RELEASE_URL="${AIPLOY_RELEASE_URL:-}" EXPOSURE="lan" DRY=0 TLS_MODE="internal" ACME_EMAIL="" ALLOW_PUBLIC_CA=0 UNINSTALL=0 PURGE=0 VERIFY_ONLY=0 ALLOW_UNSIGNED=0 RELEASE_VERSION="" CA_ROOT_CERT="" CA_INTER_CERT="" CA_INTER_KEY="" MTLS_MODE="" MTLS_ENROLL_CIDRS="" MTLS_CERT_TTL_HOURS="" DNS_ADDR_OPT=""
+DOMAIN="" DNS_MODE="external" BINARY="${AIPLOY_BINARY:-}" RELEASE_URL="${AIPLOY_RELEASE_URL:-}" EXPOSURE="lan" DRY=0 TLS_MODE="internal" ACME_EMAIL="" ALLOW_PUBLIC_CA=0 UNINSTALL=0 PURGE=0 VERIFY_ONLY=0 ALLOW_UNSIGNED=0 RELEASE_VERSION="" CA_ROOT_CERT="" CA_INTER_CERT="" CA_INTER_KEY="" MTLS_MODE="" MTLS_ENROLL_CIDRS="" MTLS_CERT_TTL_HOURS="" DNS_ADDR_OPT="" OPERATOR_USER="" OPERATOR_PASSWORD_FILE="" DASHBOARD_RESET=0
 RESTIC_REPO="/var/lib/aiploy/backups/restic" RESTIC_ENV_FILE="" OFFHOST_TARGET="" OFFHOST_SSH_KEY=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -94,6 +109,9 @@ while [ $# -gt 0 ]; do
     --restic-env-file) RESTIC_ENV_FILE="$2"; shift 2 ;;
     --offhost-target) OFFHOST_TARGET="$2"; shift 2 ;;
     --offhost-ssh-key) OFFHOST_SSH_KEY="$2"; shift 2 ;;
+    --operator-user) OPERATOR_USER="$2"; shift 2 ;;
+    --operator-password-file) OPERATOR_PASSWORD_FILE="$2"; shift 2 ;;
+    --dashboard-reset) DASHBOARD_RESET=1; shift ;;
     --allow-public-internal-ca) ALLOW_PUBLIC_CA=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --purge) PURGE=1; shift ;;
@@ -120,6 +138,26 @@ if { [ -n "$CA_ROOT_CERT" ] || [ -n "$CA_INTER_CERT" ] || [ -n "$CA_INTER_KEY" ]
    && { [ -z "$CA_ROOT_CERT" ] || [ -z "$CA_INTER_CERT" ] || [ -z "$CA_INTER_KEY" ]; }; then
   echo "--ca-root-cert, --ca-intermediate-cert and --ca-intermediate-key belong together (all three or none)" >&2
   exit 2
+fi
+# Dashboard account (phase D, spec 07 §8): both flags or none, and the
+# password file must already be 0600 or stricter HERE — before anything is
+# installed or restarted. The password itself is never read into a variable,
+# never an argument and never printed; the file is only inspected.
+if { [ -n "$OPERATOR_USER" ] || [ -n "$OPERATOR_PASSWORD_FILE" ]; } \
+   && { [ -z "$OPERATOR_USER" ] || [ -z "$OPERATOR_PASSWORD_FILE" ]; }; then
+  echo "--operator-user and --operator-password-file belong together (both or none)" >&2
+  exit 2
+fi
+if [ -n "$OPERATOR_PASSWORD_FILE" ]; then
+  # Same rules as `aiployd operator set` (cmd/aiployd/operator.go): a regular
+  # file, readable, mode 0600 or stricter (group and others: no permission).
+  [ -f "$OPERATOR_PASSWORD_FILE" ] || { echo "--operator-password-file must be a regular file: $OPERATOR_PASSWORD_FILE" >&2; exit 2; }
+  [ -r "$OPERATOR_PASSWORD_FILE" ] || { echo "--operator-password-file: file is not readable: $OPERATOR_PASSWORD_FILE" >&2; exit 2; }
+  PW_MODE=$(stat -c '%a' "$OPERATOR_PASSWORD_FILE")
+  if [ $(( 8#$PW_MODE & 8#077 )) -ne 0 ]; then
+    echo "--operator-password-file must have mode 0600 or stricter (got: $PW_MODE) — chmod 600 $OPERATOR_PASSWORD_FILE first; nothing was changed" >&2
+    exit 2
+  fi
 fi
 case "$MTLS_MODE" in
   ""|off|optional|required) ;;
@@ -164,6 +202,10 @@ fi
 # (no database) defaults to required; an existing installation keeps its
 # configured value. A present-but-unusable value is an abort, never an
 # implicit fallback (aiployd would read it while the installer guessed).
+# Re-run detection (read-only, phase D): the summary prints the settings
+# the database overrides (aiployd settings show) only after a re-run.
+AIPLOY_EXISTING=0
+if [ -f /var/lib/aiploy/aiploy.db ]; then AIPLOY_EXISTING=1; fi
 RESOLVED_MTLS_MODE="$MTLS_MODE"
 if [ -z "$RESOLVED_MTLS_MODE" ]; then
   if [ ! -f /var/lib/aiploy/aiploy.db ]; then
@@ -248,9 +290,11 @@ if [ "$UNINSTALL" = 1 ]; then
            /var/lib/caddy/.local/share/caddy/pki \
            /var/lib/caddy/.local/share/caddy/certificates/local
     echo "Purge: state, configuration and CA data removed. Docker containers/volumes are untouched."
+    echo "Dashboard: the operator account (password, sessions) was removed with the state."
     echo "Note: the offline root CA is NOT affected (its key never was on this host); the intermediate is re-issuable from the root at any time. Every agent must enroll again for mTLS."
   else
     echo "State (/var/lib/aiploy), CA and Docker data are kept. Use --purge to remove them completely."
+    echo "Dashboard: the operator account stays with the state and is usable again after a re-install."
   fi
   echo "Uninstall complete."
   exit 0
@@ -857,6 +901,25 @@ acme_email: ${ACME_EMAIL}
 backup_repo: ${RESTIC_REPO}
 backup_passphrase_file: /etc/aiploy/restic-passphrase
 EOF
+  # Dashboard listener (phase D, spec 07 §8): 127.0.0.1:8082 on a fresh
+  # installation; an existing value (including "" — dashboard switched off)
+  # survives a re-run like the other carried keys. Settings in the database
+  # are never touched by the installer.
+  if [ -f "$OLD_CFG_FILE" ] && grep -q '^[[:space:]]*dashboard_listen:' "$OLD_CFG_FILE"; then
+    DASH_LISTEN_CFG=$(aiploy_cfg_get dashboard_listen "$OLD_CFG_FILE")
+    if [ -n "$DASH_LISTEN_CFG" ]; then
+      echo "preserved from the existing configuration: dashboard_listen = $DASH_LISTEN_CFG"
+    else
+      echo "preserved from the existing configuration: dashboard_listen = (empty, dashboard switched off)"
+    fi
+  else
+    DASH_LISTEN_CFG="127.0.0.1:8082"
+  fi
+  if [ -n "$DASH_LISTEN_CFG" ]; then
+    printf 'dashboard_listen: %s\n' "$DASH_LISTEN_CFG" >> /etc/aiploy/config.yaml
+  else
+    printf 'dashboard_listen: ""\n' >> /etc/aiploy/config.yaml
+  fi
   # mTLS keys only when a mode is known: an existing installation without a
   # configured mode keeps its previous (token-only) behavior unchanged.
   if [ -n "$RESOLVED_MTLS_MODE" ]; then
@@ -1299,10 +1362,45 @@ fi
 # it when the admin address of the loaded configuration differs from the
 # one it was started with (see the bootstrap Caddyfile above). Without the
 # socket every later route change fails to load.
-if [ "$UNINSTALL" = 0 ] && [ "$VERIFY_ONLY" = 0 ]; then
+if [ "$UNINSTALL" = 0 ] && [ "$VERIFY_ONLY" = 0 ] && [ "$DRY" = 0 ]; then
   for _ in $(seq 1 50); do [ -S /run/caddy/admin.sock ] && break; sleep 0.2; done
   if [ ! -S /run/caddy/admin.sock ]; then
     die "the Caddy admin socket /run/caddy/admin.sock does not exist after aiployd's first reload — later proxy reloads would fail. Restart Caddy (systemctl restart caddy) and re-run the installer; see journalctl -u caddy -u aiployd."
+  fi
+fi
+
+# --- Dashboard account (phase D, spec 07 §8/§9) ---
+# The operator commands open the store like the daemon (short transactions
+# under WAL), so they run while aiployd is up. The password was checked
+# right after option parsing; it is never an argument value here (only the
+# file path is) and appears in no output.
+DASH_RESET_CODE="" DASH_RESET_EXPIRES=""
+if [ -n "$OPERATOR_USER" ] || [ "$DASHBOARD_RESET" = 1 ]; then
+  log "Dashboard"
+  if [ -n "$OPERATOR_USER" ]; then
+    if plan "dashboard account: aiployd operator set"; then
+      if SET_OUT=$(/usr/local/bin/aiployd operator set --user "$OPERATOR_USER" --password-file "$OPERATOR_PASSWORD_FILE" 2>&1); then
+        info "dashboard account '$OPERATOR_USER' set (all sessions revoked)"
+      else
+        die "aiployd operator set failed: $SET_OUT"
+      fi
+    fi
+  fi
+  if [ "$DASHBOARD_RESET" = 1 ]; then
+    if plan "dashboard reset: revoke all sessions, mint a new setup code"; then
+      if RESET_RS_OUT=$(/usr/local/bin/aiployd operator revoke-sessions 2>&1); then
+        info "all dashboard sessions revoked"
+      else
+        die "aiployd operator revoke-sessions failed: $RESET_RS_OUT"
+      fi
+      if RESET_CODE_OUT=$(/usr/local/bin/aiployd operator setup-code 2>&1); then
+        DASH_RESET_CODE=$(printf '%s\n' "$RESET_CODE_OUT" | head -n 1)
+        DASH_RESET_EXPIRES=$(printf '%s\n' "$RESET_CODE_OUT" | sed -n '2s/^expires //p')
+        info "a new setup code was minted (printed below)"
+      else
+        die "aiployd operator setup-code failed: $RESET_CODE_OUT"
+      fi
+    fi
   fi
 fi
 
@@ -1334,4 +1432,92 @@ if [ -n "$RESOLVED_MTLS_MODE" ] && [ "$RESOLVED_MTLS_MODE" != off ]; then
   echo "  aiploy mtls enroll --enroll-token-file <file> --label \"\$(hostname)\""
   echo "  DNS record: enroll.${DOMAIN} A $(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
 fi
+
+# Settings the database overrides (phase D, spec 07 §9): printed read-only
+# after a re-run. A failure here is reported, never an abort of the
+# installation.
+if [ "$DRY" = 0 ] && [ "$AIPLOY_EXISTING" = 1 ]; then
+  echo
+  echo "Settings the database overrides (aiployd settings show, read-only):"
+  if SHOW_OUT=$(/usr/local/bin/aiployd settings show 2>&1); then
+    printf '%s\n' "$SHOW_OUT"
+  else
+    echo "settings show failed (the installation continues): $(printf '%s' "$SHOW_OUT" | head -n 2)"
+  fi
+fi
+
+# --- Dashboard and host line (phase D, spec 07 §8) --------------------------
+# Printed only on a real run: the setup code and the host line are secrets.
+if [ "$DRY" = 0 ]; then
+  # Does a dashboard account exist? Read from GET /v1/health (spec 07
+  # §4.9, field dashboard.account) with the operator bootstrap token. When
+  # the answer cannot be obtained it is said so — no code is minted blindly.
+  DASH_OPER_TOKEN=""
+  if [ -f "$BOOTSTRAP" ]; then
+    DASH_OPER_TOKEN=$(awk '/^operator:/{print $2; exit}' "$BOOTSTRAP" 2>/dev/null) || true
+  fi
+  DASH_LISTEN_NOW=$(aiploy_cfg_get listen /etc/aiploy/config.yaml 2>/dev/null) || true
+  DASH_LISTEN_NOW=${DASH_LISTEN_NOW:-127.0.0.1:8080}
+  DASH_ACCOUNT=""
+  if [ -n "$DASH_OPER_TOKEN" ]; then
+    DASH_HEALTH=$(curl -sS --max-time 10 -H "Authorization: Bearer $DASH_OPER_TOKEN" "http://${DASH_LISTEN_NOW}/v1/health" 2>/dev/null || true)
+    if [ -n "$DASH_HEALTH" ]; then
+      DASH_ACCOUNT=$(printf '%s' "$DASH_HEALTH" | jq -r '.dashboard.account | if . == null then "" else tostring end' 2>/dev/null || true)
+    fi
+  fi
+  echo
+  echo "Dashboard: https://ai-ploy.${DOMAIN}"
+  if [ -n "$DASH_RESET_CODE" ]; then
+    echo "Password reset: all dashboard sessions were revoked. New setup code (valid for 24 h, shown once, stored hashed only):"
+    echo "  $DASH_RESET_CODE"
+    if [ -n "$DASH_RESET_EXPIRES" ]; then echo "  expires: $DASH_RESET_EXPIRES (UTC)"; fi
+  elif [ "$DASH_ACCOUNT" = "true" ]; then
+    echo "A dashboard account exists — no setup code is printed (forgotten password: re-run with --dashboard-reset)."
+  elif [ "$DASH_ACCOUNT" = "false" ]; then
+    SETUP_CODE="" SETUP_EXPIRES="" SETUP_OUT=""
+    if SETUP_OUT=$(/usr/local/bin/aiployd operator setup-code 2>&1); then
+      SETUP_CODE=$(printf '%s\n' "$SETUP_OUT" | head -n 1)
+      SETUP_EXPIRES=$(printf '%s\n' "$SETUP_OUT" | sed -n '2s/^expires //p')
+    fi
+    if [ -n "$SETUP_CODE" ]; then
+      echo "No dashboard account exists yet — first login with this one-time setup code (valid for 24 h, shown once, stored hashed only):"
+      echo "  $SETUP_CODE"
+      if [ -n "$SETUP_EXPIRES" ]; then echo "  expires: $SETUP_EXPIRES (UTC)"; fi
+    else
+      echo "No dashboard account exists yet, but the setup code could not be minted: $(printf '%s' "$SETUP_OUT" | head -n 1)"
+    fi
+  else
+    echo "Whether a dashboard account exists could not be determined (the health endpoint did not answer or no bootstrap tokens exist)."
+    echo "When you need a login code, run on this host: aiployd operator setup-code"
+  fi
+  # Host line for attaching (spec 07 §8): contains the operator token of
+  # this host — printed after the summary, into the operator's terminal
+  # only. If the tokens were rotated (file gone) the line carries a
+  # placeholder and the operator fills in the current token by hand.
+  HOSTLINE_TOKEN="$DASH_OPER_TOKEN"
+  HOSTLINE_NOTE=""
+  if [ -z "$HOSTLINE_TOKEN" ]; then
+    HOSTLINE_TOKEN="<operator token of this host>"
+    HOSTLINE_NOTE="Note: $BOOTSTRAP does not exist (tokens were rotated) — replace the operator placeholder with this host's current operator token."
+  fi
+  HOSTLINE_ROOT=""
+  if [ "$CA_OFFLINE_EFF" = 1 ] && [ -f "$CA_DIR_CFG/root.crt" ]; then
+    HOSTLINE_ROOT="$CA_DIR_CFG/root.crt"
+  elif [ -f "$CA_DIR/root.crt" ]; then
+    HOSTLINE_ROOT="$CA_DIR/root.crt"
+  fi
+  HOSTLINE_FP=""
+  if [ -n "$HOSTLINE_ROOT" ]; then
+    HOSTLINE_FP=$(openssl x509 -in "$HOSTLINE_ROOT" -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//' | tr -d ':' | tr 'A-F' 'a-f') || true
+  fi
+  echo
+  if [ -n "$HOSTLINE_FP" ]; then
+    echo "Host line for attaching this host to a dashboard (SECRET — contains the operator token, goes only into the operator's terminal, view once):"
+    echo "aiploy-host: domain=${DOMAIN} api=https://api.${DOMAIN} fingerprint=sha256:${HOSTLINE_FP} operator=${HOSTLINE_TOKEN}"
+    if [ -n "$HOSTLINE_NOTE" ]; then echo "$HOSTLINE_NOTE"; fi
+  else
+    info "host line skipped: no root certificate was found to fingerprint (CA not created yet?)"
+  fi
+fi
+
 info "Done. Logs: journalctl -u aiployd -f"

@@ -1,0 +1,405 @@
+// The page/action/JSON registration API of the dashboard (phase D, spec 07
+// §1, §3): every page is a client of the REST API — in-process dispatch for
+// the local host (Config.API.Dispatch, marked in the request context, never
+// over HTTP), hosts.Do with the allowlist for attached hosts. The Context
+// is what the page lanes receive; the contract is frozen here.
+package dashboard
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+)
+
+// PageFunc renders an authenticated HTML page; view is a template name of
+// templates/ (the returned value lands in PageData.Data). Returning
+// ErrSkipRender means the handler wrote its own response (a download).
+type PageFunc func(w http.ResponseWriter, r *http.Request, cx *Context) (any, error)
+
+// ActionFunc is a state-changing form endpoint (POST only, CSRF + Origin
+// enforced by the pipeline). It returns the path to redirect to (303) or an
+// error — the message lands in the flash of the redirect target.
+type ActionFunc func(cx *Context) (string, error)
+
+// JSONFunc is an authenticated read endpoint for polling (GET only).
+type JSONFunc func(cx *Context) (any, error)
+
+// methodNotAllowed answers 405 with the allowed method (a GET must never
+// change state — and it must never fall through to the 404 of the catch-all
+// pattern either).
+func methodNotAllowed(allow string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", allow)
+		writeJSONBody(w, http.StatusMethodNotAllowed, map[string]any{
+			"error": map[string]any{"code": "method_not_allowed", "message": "Diese Route nimmt nur " + allow + " an.", "hint": ""},
+		})
+	}
+}
+
+// Page registers an authenticated HTML page.
+func (s *Server) Page(route, view string, fn PageFunc) {
+	s.mux.HandleFunc("GET "+route, s.wrapPage(route, view, fn))
+}
+
+// Action registers a state-changing form endpoint (POST only). GET answers
+// 405 — no GET changes state (spec 07 §2.2).
+func (s *Server) Action(route string, fn ActionFunc) {
+	s.mux.HandleFunc("POST "+route, s.wrapAction(route, fn))
+	s.mux.HandleFunc("GET "+route, methodNotAllowed(http.MethodPost))
+}
+
+// JSON registers an authenticated read endpoint for polling (GET only; no
+// state, so no CSRF token is needed).
+func (s *Server) JSON(route string, fn JSONFunc) {
+	s.mux.HandleFunc("GET "+route, s.wrapJSON(route, fn))
+	s.mux.HandleFunc("POST "+route, methodNotAllowed(http.MethodGet))
+}
+
+// Context is one request of a registered page, action or JSON endpoint.
+type Context struct {
+	W       http.ResponseWriter
+	R       *http.Request
+	Session Session
+	// Params holds the {name} placeholders of the route ({id}, {p}, {env}).
+	// Values are untrusted input; the API() paths are validated downstream.
+	Params map[string]string
+	flash  func(level, message string)
+	srv    *Server
+	// tokenRevoked marks the fail-closed state of API() (see errNoDashboardToken).
+	tokenRevoked bool
+}
+
+// HostID is "local" or the id of an attached host — the {id} parameter of
+// the host-scoped routes, "local" for hostless routes.
+func (cx *Context) HostID() string {
+	if id := cx.Params["id"]; id != "" {
+		return id
+	}
+	return "local"
+}
+
+// Flash queues a message that is shown once on the next rendered page
+// (levels ok, error, info).
+func (cx *Context) Flash(level, message string) { cx.flash(level, message) }
+
+// APIError is the error shape of the platform API
+// ({"error":{"code","message","hint"}}).
+type APIError struct {
+	Status              int
+	Code, Message, Hint string
+}
+
+func (e APIError) Error() string { return e.Code + ": " + e.Message }
+
+// Fail builds an error for Action/JSON handlers: a JSON endpoint answers it
+// as {"error":{…}} with the given status, an action flashes the message on
+// the redirect target.
+func (cx *Context) Fail(status int, code, message, hint string) error {
+	return &failError{status: status, code: code, message: message, hint: hint}
+}
+
+type failError struct {
+	status              int
+	code, message, hint string
+}
+
+func (e *failError) Error() string { return e.code + ": " + e.message }
+
+// parseAPIError decodes the API error shape; unknown shapes keep the status
+// and a generic message.
+func parseAPIError(status int, body []byte) APIError {
+	e := APIError{Status: status, Code: "api_error", Message: "Die API hat einen Fehler gemeldet."}
+	var wire struct {
+		Error struct {
+			Code, Message, Hint string
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &wire); err == nil && wire.Error.Code != "" {
+		e.Code, e.Message, e.Hint = wire.Error.Code, wire.Error.Message, wire.Error.Hint
+	}
+	return e
+}
+
+// API calls the platform API of the host of the request.
+//
+//   - local: in-process — Config.API.Dispatch into a recorder; a recover
+//     answers 500 when a handler panicked before writing. A 401 of the
+//     inner auth() means the dashboard token was revoked: the session ends
+//     and the setup instructions are shown (never "session expired").
+//   - attached host: hosts.Do — fixed target (the stored host, pinned
+//     root), path allowlist (refused → error), 30 s timeout, 8 MiB cap. No
+//     browser-supplied address is ever a target: the path is relative to
+//     /v1 and must pass hosts.Allowed.
+//
+// The dashboard token comes from Accounts.DashboardToken — a missing,
+// revoked or roleless token fails closed BEFORE any dispatch.
+// It returns status and body.
+func (cx *Context) API(method, path string, query url.Values, body []byte) (int, []byte, error) {
+	rel := strings.TrimPrefix(path, "/")
+	full := "/v1/" + rel
+	if cx.HostID() == "local" {
+		if cx.srv.cfg.API == nil {
+			return 0, nil, errors.New("no API configured for the dashboard")
+		}
+		token, err := cx.srv.accounts().DashboardToken()
+		if err != nil {
+			// Fail closed BEFORE any dispatch: the session ends and the
+			// setup instructions are shown.
+			_ = cx.srv.accounts().Logout(cx.Session.ID)
+			deleteCookie(cx.W, sessionCookie)
+			deleteCookie(cx.W, csrfCookie)
+			cx.tokenRevoked = true
+			return 0, nil, errNoDashboardToken
+		}
+		req, err := dispatchRequest(cx.R, method, full, query, body)
+		if err != nil {
+			return 0, nil, err
+		}
+		rec := &dispatchRecorder{header: http.Header{}}
+		func() {
+			// A panicking API handler must not take the whole daemon down:
+			// answer 500 when nothing was written yet.
+			defer func() {
+				if p := recover(); p != nil {
+					if rec.status == 0 {
+						rec.header.Set("Content-Type", "application/json")
+						rec.status = http.StatusInternalServerError
+						rec.wrote = true
+						rec.body.WriteString(`{"error":{"code":"internal","message":"the API handler panicked"}}`)
+					}
+				}
+			}()
+			cx.srv.cfg.API.Dispatch(rec, req, token)
+		}()
+		status := rec.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		out := make([]byte, rec.body.Len())
+		copy(out, rec.body.Bytes())
+		if status == http.StatusUnauthorized {
+			// A 401 of the inner auth() means the token was revoked
+			// mid-session: end the session, show the setup hint.
+			_ = cx.srv.accounts().Logout(cx.Session.ID)
+			deleteCookie(cx.W, sessionCookie)
+			deleteCookie(cx.W, csrfCookie)
+			cx.tokenRevoked = true
+			return status, out, errNoDashboardToken
+		}
+		return status, out, nil
+	}
+	if cx.srv.hosts == nil {
+		return 0, nil, errors.New("no hosts manager configured")
+	}
+	st, b, err := cx.srv.hosts.Do(cx.HostID(), method, full, query, body, remoteMaxResponse)
+	if err != nil {
+		return 0, nil, err
+	}
+	return st, b, nil
+}
+
+// APIJSON calls API and decodes a JSON answer into v; ok is false for a
+// non-2xx answer (the body stays available via API/parseAPIError).
+func (cx *Context) APIJSON(method, path string, query url.Values, body any, v any) (bool, error) {
+	var raw []byte
+	if body != nil {
+		enc, err := json.Marshal(body)
+		if err != nil {
+			return false, err
+		}
+		raw = enc
+	}
+	status, out, err := cx.API(method, path, query, raw)
+	if err != nil {
+		return false, err
+	}
+	if status < 200 || status > 299 {
+		return false, nil
+	}
+	if v != nil && len(out) > 0 {
+		if err := json.Unmarshal(out, v); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// dispatchRequest builds the inner request of one in-process dispatch: it
+// carries the browser's context (cancellation) and, when a body exists, a
+// JSON content type — nothing else of the browser request (Dispatch builds
+// the real inner request from scratch).
+func dispatchRequest(outer *http.Request, method, path string, query url.Values, body []byte) (*http.Request, error) {
+	u := &url.URL{Path: path, RawQuery: query.Encode()}
+	req := &http.Request{
+		Method:     method,
+		URL:        u,
+		Proto:      "HTTP/1.1",
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+		Header:     make(http.Header),
+	}
+	if len(body) > 0 {
+		req.Body = io.NopCloser(bytes.NewReader(body))
+		req.ContentLength = int64(len(body))
+		req.Header.Set("Content-Type", "application/json")
+	} else {
+		req.Body = http.NoBody
+	}
+	return req.WithContext(outer.Context()), nil
+}
+
+// dispatchRecorder collects one in-process dispatch answer.
+type dispatchRecorder struct {
+	header http.Header
+	body   bytes.Buffer
+	status int
+	wrote  bool
+}
+
+func (d *dispatchRecorder) Header() http.Header { return d.header }
+
+func (d *dispatchRecorder) Write(p []byte) (int, error) {
+	if d.status == 0 {
+		d.status = http.StatusOK
+	}
+	d.wrote = true
+	return d.body.Write(p)
+}
+
+func (d *dispatchRecorder) WriteHeader(code int) {
+	if d.status == 0 {
+		d.status = code
+	}
+	d.wrote = true
+}
+
+// contextOf builds the Context of a registered route; ok is false when the
+// answer is already written (no session — defensive, the pipeline redirects
+// first — or a rejected path parameter).
+func (s *Server) contextOf(w http.ResponseWriter, r *http.Request, route string) (*Context, bool) {
+	sess, ok := sessionFrom(r)
+	if !ok {
+		s.plainError(w, http.StatusForbidden, "Zugriff verweigert", "Keine Sitzung.")
+		return nil, false
+	}
+	params, ok := paramsOf(r, route)
+	if !ok {
+		s.plainError(w, http.StatusBadRequest, "Ungültige Anfrage", "Der Pfad enthält ungültige Zeichen.")
+		return nil, false
+	}
+	cx := &Context{W: w, R: r, Session: sess, Params: params, srv: s}
+	cx.flash = func(level, message string) { setFlash(w, level, message) }
+	return cx, true
+}
+
+func (s *Server) wrapPage(route, view string, fn PageFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		cx, ok := s.contextOf(w, r, route)
+		if !ok {
+			return
+		}
+		data, err := fn(w, r, cx)
+		if err != nil {
+			if errors.Is(err, ErrSkipRender) {
+				return // the handler wrote its own response
+			}
+			s.renderHandlerError(cx, err)
+			return
+		}
+		if cx.tokenRevoked {
+			s.renderSetupRequired(w)
+			return
+		}
+		s.renderPage(cx, view, data)
+	}
+}
+
+func (s *Server) wrapAction(route string, fn ActionFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		cx, ok := s.contextOf(w, r, route)
+		if !ok {
+			return
+		}
+		target, err := fn(cx)
+		if err != nil {
+			if cx.tokenRevoked {
+				// The token died during the action: show the setup hint
+				// instead of a redirect that would loop.
+				s.renderSetupRequired(w)
+				return
+			}
+			message := "Aktion fehlgeschlagen."
+			var fe *failError
+			if errors.As(err, &fe) && fe.message != "" {
+				message = fe.message
+			}
+			setFlash(w, "error", message)
+			if target == "" {
+				target = s.actionFallback(r, cx.HostID())
+			}
+			http.Redirect(w, r, target, http.StatusSeeOther)
+			return
+		}
+		if target == "" {
+			target = s.actionFallback(r, cx.HostID())
+		}
+		http.Redirect(w, r, target, http.StatusSeeOther)
+	}
+}
+
+func (s *Server) wrapJSON(route string, fn JSONFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		cx, ok := s.contextOf(w, r, route)
+		if !ok {
+			return
+		}
+		v, err := fn(cx)
+		if err == nil && cx.tokenRevoked {
+			err = errNoDashboardToken
+		}
+		if err != nil {
+			var fe *failError
+			switch {
+			case errors.As(err, &fe):
+				writeJSONBody(w, fe.status, map[string]any{
+					"error": map[string]any{"code": fe.code, "message": fe.message, "hint": fe.hint},
+				})
+			case errors.Is(err, errNoDashboardToken):
+				writeJSONBody(w, http.StatusUnauthorized, map[string]any{
+					"error": map[string]any{"code": "setup_required", "message": setupHintText, "hint": ""},
+				})
+			default:
+				writeJSONBody(w, http.StatusInternalServerError, map[string]any{
+					"error": map[string]any{"code": "internal", "message": "Interner Fehler.", "hint": ""},
+				})
+			}
+			return
+		}
+		writeJSONBody(w, http.StatusOK, v)
+	}
+}
+
+func writeJSONBody(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// renderHandlerError renders a failed page handler: Fail errors with their
+// status and message, everything else as a plain 500 (no internals leak).
+func (s *Server) renderHandlerError(cx *Context, err error) {
+	var fe *failError
+	if errors.As(err, &fe) {
+		s.plainError(cx.W, fe.status, "Fehler", fe.message)
+		return
+	}
+	if errors.Is(err, errNoDashboardToken) {
+		s.renderSetupRequired(cx.W)
+		return
+	}
+	s.plainError(cx.W, http.StatusInternalServerError, "Interner Fehler", "Bitte erneut versuchen.")
+}

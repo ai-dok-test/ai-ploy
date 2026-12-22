@@ -236,3 +236,24 @@ func TestRunSettingsShowMissingDatabase(t *testing.T) {
 		t.Error("settings show touched the master key")
 	}
 }
+
+// TestRunSettingsAcceptsTheWordShow: the documented form is
+// `aiployd settings show` (spec 07 §9); the word is optional.
+func TestRunSettingsAcceptsTheWordShow(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("AIPLOY_STATE_DIR", dir)
+	t.Setenv("AIPLOY_DOMAIN", "demo.test")
+	st, err := store.Open(filepath.Join(dir, "aiploy.db"), filepath.Join(dir, "master.key"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSettingsE([]string{"show", "--json"}); err != nil {
+		t.Fatalf("settings show --json: %v", err)
+	}
+	if err := runSettingsE([]string{"show"}); err != nil {
+		t.Fatalf("settings show: %v", err)
+	}
+}
