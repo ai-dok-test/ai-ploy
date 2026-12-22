@@ -1171,9 +1171,16 @@ if plan "systemd: caddy + aiployd"; then
     aiploy_check_readable "$CA_DIR_CFG/intermediate.key"
   fi
   if [ ! -f /var/lib/aiploy/caddy/Caddyfile ]; then
+    # The admin address must be byte-identical to the one aiployd renders
+    # ("admin unix//" + /run/caddy/admin.sock, three slashes). Caddy
+    # compares the address strings: a different spelling makes it start a
+    # "new" admin endpoint on the same socket file and then stop the
+    # "previous" one, which unlinks that file — the admin socket is gone
+    # until Caddy is restarted (found on the fresh test-04 installation,
+    # phase D: managed CA, no CA handover restart).
     cat > /var/lib/aiploy/caddy/Caddyfile <<EOF
 {
-	admin unix//run/caddy/admin.sock
+	admin unix///run/caddy/admin.sock
 	skip_install_trust
 	local_certs
 	pki {
@@ -1285,6 +1292,17 @@ EOF
     else
       info "mTLS self-test skipped: root certificate not found at $MTLS_ROOT"
     fi
+  fi
+fi
+
+# The admin socket must exist after aiployd's first reload: Caddy unlinks
+# it when the admin address of the loaded configuration differs from the
+# one it was started with (see the bootstrap Caddyfile above). Without the
+# socket every later route change fails to load.
+if [ "$UNINSTALL" = 0 ] && [ "$VERIFY_ONLY" = 0 ]; then
+  for _ in $(seq 1 50); do [ -S /run/caddy/admin.sock ] && break; sleep 0.2; done
+  if [ ! -S /run/caddy/admin.sock ]; then
+    die "the Caddy admin socket /run/caddy/admin.sock does not exist after aiployd's first reload — later proxy reloads would fail. Restart Caddy (systemctl restart caddy) and re-run the installer; see journalctl -u caddy -u aiployd."
   fi
 fi
 

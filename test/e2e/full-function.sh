@@ -242,6 +242,11 @@ api GET /audit "$OPER"; expect "$CODE" 200 "read audit"
 printf '%s' "$BODY_OUT" | grep -q "project.create\|env.create\|secret.set" && ok "audit entries present" || bad "audit empty/unexpected"
 
 echo "== Rate-Limit (dedizierter Token, Schreiblimit 20/min)"
+# The limiter counts per calendar minute: a burst that straddles the
+# boundary splits over two minutes and never reaches the limit (seen live
+# on 2026-12-22 when the host was busy). The burst starts two seconds into
+# a fresh minute.
+sleep $(( (60 - $(date +%S) % 60) + 2 ))
 api POST /tokens "$OPER" '{"name":"ratelimit-test","role":"agent"}'
 RLTOK=$(printf '%s' "$BODY_OUT" | python3 -c "import json,sys; print(json.load(sys.stdin).get('token',''))")
 RLHIT=0
