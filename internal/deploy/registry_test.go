@@ -173,7 +173,7 @@ func (r *credRecorder) indexOf(pred func(cmdRecord) bool) int {
 // environment.
 func (f *pipelineFixture) workPaths(t *testing.T, project, kind string) (dockerConfig, secretDir string) {
 	t.Helper()
-	work := envWorkDir(f.mgr.cfg, project, kind, "")
+	work := EnvWorkDir(f.mgr.cfg, project, kind, "")
 	return filepath.Join(work, "docker-config"), filepath.Join(work, "build-secrets")
 }
 
@@ -505,7 +505,7 @@ func TestPipelineBuildSecretFiles(t *testing.T) {
 			// files, the DOCKER_CONFIG directory and the stub.
 			dockerConfigDir, _ := f.workPaths(t, "shop", "dev")
 			assertGone(t, f, dockerConfigDir, secretDir,
-				filepath.Join(envWorkDir(f.mgr.cfg, "shop", "dev", ""), "secrets.external.generated.yaml"))
+				filepath.Join(EnvWorkDir(f.mgr.cfg, "shop", "dev", ""), "secrets.external.generated.yaml"))
 			if _, err := os.Stat(secretPath); !errors.Is(err, fs.ErrNotExist) {
 				t.Errorf("the secret file still exists: %v", err)
 			}

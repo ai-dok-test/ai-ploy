@@ -141,7 +141,7 @@ func (m *Manager) prepareCredentials(project *store.Project, env *store.Environm
 		secretPaths: map[string]string{},
 		auths:       auths,
 	}
-	workDir := envWorkDir(m.cfg, project.Name, env.Kind, env.Branch)
+	workDir := EnvWorkDir(m.cfg, project.Name, env.Kind, env.Branch)
 	c.dockerConfigDir = filepath.Join(workDir, "docker-config")
 	c.secretDir = filepath.Join(workDir, "build-secrets")
 	if err := os.MkdirAll(c.dockerConfigDir, 0o700); err != nil {
@@ -307,7 +307,7 @@ func composeBuildSecretReferences(path string) ([]string, error) {
 // referenced build secret names declared as external — no paths, no values.
 // It is removed right after the config step ran (defer in the pipeline).
 func (m *Manager) writeExternalSecretsStub(project *store.Project, env *store.Environment, refs []string) (string, error) {
-	dir := envWorkDir(m.cfg, project.Name, env.Kind, env.Branch)
+	dir := EnvWorkDir(m.cfg, project.Name, env.Kind, env.Branch)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return "", err
 	}

@@ -187,7 +187,7 @@ func (m *Manager) containerID(project, kind, branch, service, slot string) (stri
 		}
 	} else {
 		args = append(args,
-			"--filter", "label=com.docker.compose.project="+baseProjectName(project, kind, branch),
+			"--filter", "label=com.docker.compose.project="+BaseProjectName(project, kind, branch),
 			"--filter", "label=com.docker.compose.service="+service)
 	}
 	out, err := runCmd(nil, "", "docker", args...)

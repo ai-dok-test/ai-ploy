@@ -438,7 +438,7 @@ func TestEgressReconcileSampleCommandLines(t *testing.T) {
 	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	env := f.seedEgress("shop", "beta", sha)
 	st := newEgressState(egressManifestAllow)
-	st.sampleNetworks(baseProjectName("shop", "beta", ""))
+	st.sampleNetworks(BaseProjectName("shop", "beta", ""))
 	st.hosts["github.com"] = []string{"140.82.112.3", "2606:50de:0:1::1"}
 	setupEgress(t, f, st)
 
@@ -530,7 +530,7 @@ func TestEgressReconcileChangedAllowlist(t *testing.T) {
 	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	env := f.seedEgress("shop", "dev", sha)
 	st := newEgressState(egressManifestAllow)
-	st.sampleNetworks(baseProjectName("shop", "dev", ""))
+	st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 	setupEgress(t, f, st)
 
 	if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
@@ -576,7 +576,7 @@ func TestEgressReconcileRemovesEnvironment(t *testing.T) {
 	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	env := f.seedEgress("shop", "dev", sha)
 	st := newEgressState(egressManifestAllow)
-	st.sampleNetworks(baseProjectName("shop", "dev", ""))
+	st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 	setupEgress(t, f, st)
 
 	if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
@@ -625,7 +625,7 @@ func TestEgressEnvWithoutAllowlistNeverGetsChain(t *testing.T) {
 	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	env := f.seedEgress("shop", "dev", sha)
 	st := newEgressState(fakeManifest) // no egress key
-	st.sampleNetworks(baseProjectName("shop", "dev", ""))
+	st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 	setupEgress(t, f, st)
 
 	changed, err := f.mgr.egressReconcileEnvCount(&env, "")
@@ -651,7 +651,7 @@ func TestEgressUnknownManifestKeepsChains(t *testing.T) {
 	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	env := f.seedEgress("shop", "dev", sha)
 	st := newEgressState(egressManifestAllow)
-	st.sampleNetworks(baseProjectName("shop", "dev", ""))
+	st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 	setupEgress(t, f, st)
 
 	if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
@@ -700,7 +700,7 @@ func TestEgressRulesUnknownCauses(t *testing.T) {
 		f := setupPipeline(t)
 		env := f.seedEgress("shop", "dev", sha)
 		st := newEgressState(egressManifestAllow)
-		st.sampleNetworks(baseProjectName("shop", "dev", ""))
+		st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 		setupEgress(t, f, st)
 		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
 			t.Fatalf("reconcile: %v", err)
@@ -722,7 +722,7 @@ func TestEgressRulesUnknownCauses(t *testing.T) {
 		f := setupPipeline(t)
 		env := f.seedEgress("shop", "dev", sha)
 		st := newEgressState(egressManifestAllow)
-		st.sampleNetworks(baseProjectName("shop", "dev", ""))
+		st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 		setupEgress(t, f, st)
 		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
 			t.Fatalf("reconcile: %v", err)
@@ -744,7 +744,7 @@ func TestEgressRulesUnknownCauses(t *testing.T) {
 		f := setupPipeline(t)
 		env := f.seedEgress("shop", "dev", sha)
 		st := newEgressState(egressManifestAllow)
-		st.sampleNetworks(baseProjectName("shop", "dev", ""))
+		st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 		setupEgress(t, f, st)
 		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
 			t.Fatalf("reconcile: %v", err)
@@ -766,7 +766,7 @@ func TestEgressRulesUnknownCauses(t *testing.T) {
 		f := setupPipeline(t)
 		env := f.seedEgress("shop", "dev", sha)
 		st := newEgressState(egressManifestAllow)
-		st.sampleNetworks(baseProjectName("shop", "dev", ""))
+		st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 		setupEgress(t, f, st)
 		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
 			t.Fatalf("reconcile: %v", err)
@@ -790,7 +790,7 @@ func TestEgressRulesUnknownCauses(t *testing.T) {
 		f := setupPipeline(t)
 		env := f.seedEgress("shop", "dev", sha)
 		st := newEgressState(egressManifestAllow)
-		st.sampleNetworks(baseProjectName("shop", "dev", ""))
+		st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 		setupEgress(t, f, st)
 		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
 			t.Fatalf("reconcile: %v", err)
@@ -818,7 +818,7 @@ func TestEgressKillSwitchRemovesRules(t *testing.T) {
 	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	env := f.seedEgress("shop", "dev", sha)
 	st := newEgressState(egressManifestAllow)
-	st.sampleNetworks(baseProjectName("shop", "dev", ""))
+	st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 	setupEgress(t, f, st)
 
 	// Phase 1: enforcement on, the rules exist.
@@ -938,9 +938,9 @@ func TestEgressReconcileAllCountsAndSkips(t *testing.T) {
 
 	st := newEgressState("") // every project starts without an allowlist
 	st.manifestByDir[f.mgr.checkoutDir("alpha", "dev", "")] = egressManifestAllow
-	st.sampleNetworks(baseProjectName("alpha", "dev", ""))
-	st.sampleNetworks(baseProjectName("bravo", "dev", ""))
-	st.sampleNetworks(baseProjectName("gamma", "dev", ""))
+	st.sampleNetworks(BaseProjectName("alpha", "dev", ""))
+	st.sampleNetworks(BaseProjectName("bravo", "dev", ""))
+	st.sampleNetworks(BaseProjectName("gamma", "dev", ""))
 	setupEgress(t, f, st)
 
 	n, err := f.mgr.EgressReconcileAll()
@@ -1032,7 +1032,7 @@ func TestPipelineEgressReconcilesAfterSuccess(t *testing.T) {
 	// The reconciliation after the deployment reads the manifest at the new
 	// SHA out of git: the state machine answers it.
 	st.manifest = egressManifestAllow
-	st.sampleNetworks(baseProjectName("shop", "dev", ""))
+	st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 	st.hosts["github.com"] = []string{"140.82.112.3"}
 	setupEgress(t, f, st)
 
@@ -1181,7 +1181,7 @@ func TestEgressResolveHostsUsesDNSAddr(t *testing.T) {
 	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	env := f.seedEgress("shop", "dev", sha)
 	st := newEgressState(egressManifestHosts) // 203.0.113.0/24 + github.com
-	st.sampleNetworks(baseProjectName("shop", "dev", ""))
+	st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 	// The state machine answers the runner (but not resolution); the
 	// resolver stays the production one — it queries the fake DNS server.
 	f.runner.setHook(st.hook)
@@ -1244,7 +1244,7 @@ func TestEgressProtectedHostnameResolution(t *testing.T) {
 		sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 		env := f.seedEgress("shop", "dev", sha)
 		st := newEgressState(egressManifestPrivate)
-		st.sampleNetworks(baseProjectName("shop", "dev", ""))
+		st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 		st.hosts["metadata.internal.example"] = []string{"169.254.169.254", "203.0.113.9"}
 		setupEgress(t, f, st)
 
@@ -1277,7 +1277,7 @@ func TestEgressProtectedHostnameResolution(t *testing.T) {
 		sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 		env := f.seedEgress("shop", "dev", sha)
 		st := newEgressState(egressManifestPrivate)
-		st.sampleNetworks(baseProjectName("shop", "dev", ""))
+		st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 		st.hosts["metadata.internal.example"] = []string{"169.254.169.254"}
 		setupEgress(t, f, st)
 
@@ -1334,7 +1334,7 @@ func TestEgressProtectedHostnameResolution(t *testing.T) {
 		sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 		env := f.seedEgress("shop", "dev", sha)
 		st := newEgressState("version: 1\nservice: web\nport: 8080\negress:\n  allow:\n    - \"192.168.50.0/24\"\n")
-		st.sampleNetworks(baseProjectName("shop", "dev", ""))
+		st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 		setupEgress(t, f, st)
 		if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
 			t.Fatalf("reconcile: %v", err)
@@ -1410,7 +1410,7 @@ func TestPipelineEgressReconcilesBeforeHealthCheck(t *testing.T) {
 	st := newEgressState("")
 	// The reconciliation reads the manifest at the incoming SHA out of git.
 	st.manifest = egressManifestAllow
-	st.sampleNetworks(baseProjectName("shop", "dev", ""))
+	st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 	st.hosts["github.com"] = []string{"140.82.112.3"}
 	setupEgress(t, f, st)
 	// The health probe marks the log, so the order is provable.
@@ -1521,7 +1521,7 @@ func TestEgressUnknownRefreshesSetMembers(t *testing.T) {
 	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	env := f.seedEgress("shop", "dev", sha)
 	st := newEgressState(egressManifestAllow)
-	st.sampleNetworks(baseProjectName("shop", "dev", ""))
+	st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 	st.hosts["github.com"] = []string{"140.82.112.3"}
 	setupEgress(t, f, st)
 
@@ -1593,7 +1593,7 @@ func TestEgressProtectedManifestRemovesRules(t *testing.T) {
 	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	env := f.seedEgress("shop", "dev", sha)
 	st := newEgressState("version: 1\nservice: web\nport: 8080\negress:\n  allow:\n    - \"192.168.50.0/24\"\n")
-	st.sampleNetworks(baseProjectName("shop", "dev", ""))
+	st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 	setupEgress(t, f, st)
 
 	if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
@@ -1642,7 +1642,7 @@ func TestEgressRulesUnknownAuditThrottle(t *testing.T) {
 	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	env := f.seedEgress("shop", "dev", sha)
 	st := newEgressState(egressManifestAllow)
-	st.sampleNetworks(baseProjectName("shop", "dev", ""))
+	st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 	setupEgress(t, f, st)
 	if _, err := f.mgr.egressReconcileEnvCount(&env, ""); err != nil {
 		t.Fatalf("reconcile: %v", err)
@@ -1677,7 +1677,7 @@ func TestEgressLoopReconcilesRunningSHA(t *testing.T) {
 	st := newEgressState("")
 	st.manifestBySHA[shaA] = "version: 1\nservice: web\nport: 8080\negress:\n  allow:\n    - \"203.0.113.0/24\"\n"
 	st.manifestBySHA[shaB] = "version: 1\nservice: web\nport: 8080\negress:\n  allow:\n    - \"198.51.100.0/24:8443\"\n"
-	st.sampleNetworks(baseProjectName("shop", "dev", ""))
+	st.sampleNetworks(BaseProjectName("shop", "dev", ""))
 	setupEgress(t, f, st)
 	egressResetTestState()
 
@@ -1749,7 +1749,7 @@ func TestPipelineEgressBlueGreenFailureRestoresRules(t *testing.T) {
 	newManifest := "version: 1\nservice: web\nport: 8080\nhealth:\n  path: /healthz\n  interval: 10ms\n  timeout: 1s\n  retries: 3\n  start_period: 10ms\negress:\n  allow:\n    - \"198.51.100.0/24\"\n"
 	st := newEgressState(oldManifest)
 	st.manifestBySHA[shaB] = newManifest
-	base := baseProjectName("shop", "dev", "")
+	base := BaseProjectName("shop", "dev", "")
 	st.networks[base] = []string{"net-base"}
 	st.subnetOf["net-base"] = "172.18.0.0/16"
 	st.networks[base+"-a"] = []string{"net-slot-a"}

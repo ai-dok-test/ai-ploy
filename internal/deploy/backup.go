@@ -293,7 +293,7 @@ func (m *Manager) restoreBackupCfg(cfg config.Config, project, snapshotID string
 	// Stack anhalten
 	overridePath := baseOverridePath(m.cfg, project, "beta", "")
 	repoDir := m.checkoutDir(project, "beta", "")
-	args := []string{"compose", "-p", baseProjectName(project, "beta", ""), "--project-directory", repoDir, "-f", filepath.Join(repoDir, proj.ComposePath)}
+	args := []string{"compose", "-p", BaseProjectName(project, "beta", ""), "--project-directory", repoDir, "-f", filepath.Join(repoDir, proj.ComposePath)}
 	if _, err := os.Stat(overridePath); err == nil {
 		args = append(args, "-f", overridePath)
 	}

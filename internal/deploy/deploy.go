@@ -239,7 +239,7 @@ func projectRepoURL(m *Manager, name string) string {
 }
 
 func (m *Manager) checkoutDir(project, kind, branch string) string {
-	return filepath.Join(envWorkDir(m.cfg, project, kind, branch), "repo")
+	return filepath.Join(EnvWorkDir(m.cfg, project, kind, branch), "repo")
 }
 
 func (m *Manager) ensureCheckout(project, kind, branch, repoURL string) error {
@@ -408,7 +408,7 @@ type resolvedService struct {
 // composeArgs builds the compose arguments of the base stack of an
 // environment.
 func (m *Manager) composeArgs(project *store.Project, env *store.Environment, repoDir, overridePath, envFile string, withOverride bool) []string {
-	return composeArgsNamed(baseProjectName(project.Name, env.Kind, env.Branch), project.ComposePath, repoDir, overridePath, envFile, withOverride)
+	return composeArgsNamed(BaseProjectName(project.Name, env.Kind, env.Branch), project.ComposePath, repoDir, overridePath, envFile, withOverride)
 }
 
 // composeArgsNamed builds the compose arguments of a project with a given
@@ -427,11 +427,11 @@ func composeArgsNamed(projectName, composePath, repoDir, overridePath, envFile s
 
 // slotComposeArgs builds the compose arguments of a blue-green slot.
 func (m *Manager) slotComposeArgs(project *store.Project, env *store.Environment, slot, repoDir, overridePath, envFile string, withOverride bool) []string {
-	return composeArgsNamed(slotProjectName(project.Name, env.Kind, env.Branch, slot), project.ComposePath, repoDir, overridePath, envFile, withOverride)
+	return composeArgsNamed(SlotProjectName(project.Name, env.Kind, env.Branch, slot), project.ComposePath, repoDir, overridePath, envFile, withOverride)
 }
 
 func (m *Manager) writeEnvFile(project *store.Project, env *store.Environment) (string, error) {
-	dir := envWorkDir(m.cfg, project.Name, env.Kind, env.Branch)
+	dir := EnvWorkDir(m.cfg, project.Name, env.Kind, env.Branch)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return "", err
 	}
@@ -517,7 +517,7 @@ func writeServiceCommon(b *strings.Builder, svc map[string]any, dnsAddr string) 
 // SHA-tagged image and is therefore recreated with every deployment: that
 // is the accepted exception of the plan.
 func (m *Manager) renderBaseOverride(project *store.Project, env *store.Environment, mf Manifest, resolved map[string]map[string]any, sha string, imageRefs map[string]string, dnsAddr string, secretFiles map[string]string) string {
-	projName := baseProjectName(project.Name, env.Kind, env.Branch)
+	projName := BaseProjectName(project.Name, env.Kind, env.Branch)
 	short := shortSHA(sha)
 	var b strings.Builder
 	b.WriteString("name: " + projName + "\n")
@@ -824,7 +824,7 @@ func (m *Manager) RunDeployment(depID string) {
 	}
 	dep.Phase = "validating"
 	_, _ = m.st.UpdateDeploymentIf(dep, stateRunning)
-	resolvedPath := filepath.Join(envWorkDir(m.cfg, dep.Project, dep.Env, dep.Branch), "resolved-agent.json")
+	resolvedPath := filepath.Join(EnvWorkDir(m.cfg, dep.Project, dep.Env, dep.Branch), "resolved-agent.json")
 	agentArgs := m.composeArgs(&proj, &env, repoDir, "", envFile, false)
 	if len(refs) > 0 {
 		// A compose file that references build secrets cannot be loaded
@@ -882,7 +882,7 @@ func (m *Manager) RunDeployment(depID string) {
 
 	// The blue-green decision. It is taken from the resolved configuration,
 	// before the overrides are written: the overrides depend on it.
-	bg.enabled, bg.reason = blueGreenEligible(resolved, mf.Service, baseProjectName(proj.Name, env.Kind, env.Branch))
+	bg.enabled, bg.reason = blueGreenEligible(resolved, mf.Service, BaseProjectName(proj.Name, env.Kind, env.Branch))
 	if bg.enabled && !blueGreenEnabled() {
 		bg.enabled, bg.reason = false, "blue-green is disabled (AIPLOY_BLUE_GREEN)"
 	}
@@ -899,7 +899,7 @@ func (m *Manager) RunDeployment(depID string) {
 	imageRefs := map[string]string{}
 	for svcName, svc := range resolved.Services {
 		if _, hasBuild := svc["build"]; hasBuild && svc["build"] != nil {
-			imageRefs[svcName] = baseProjectName(proj.Name, env.Kind, env.Branch) + "-" + svcName + ":" + shortSHA(sha)
+			imageRefs[svcName] = BaseProjectName(proj.Name, env.Kind, env.Branch) + "-" + svcName + ":" + shortSHA(sha)
 		} else if img, _ := svc["image"].(string); img != "" {
 			imageRefs[svcName] = img
 		}

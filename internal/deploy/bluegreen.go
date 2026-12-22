@@ -263,8 +263,8 @@ func (m *Manager) renderSlotOverride(project *store.Project, env *store.Environm
 	if len(secretFiles) > 0 {
 		files = secretFiles[0]
 	}
-	base := baseProjectName(project.Name, env.Kind, env.Branch)
-	projName := slotProjectName(project.Name, env.Kind, env.Branch, slot)
+	base := BaseProjectName(project.Name, env.Kind, env.Branch)
+	projName := SlotProjectName(project.Name, env.Kind, env.Branch, slot)
 	short := shortSHA(sha)
 	var b strings.Builder
 	b.WriteString("name: " + projName + "\n")
@@ -348,14 +348,14 @@ func (m *Manager) removeSlotContainers(project, kind, branch, slot string) {
 // removeSlotNetwork removes the own network of a slot. It is best effort:
 // the network may still be in use.
 func (m *Manager) removeSlotNetwork(project, kind, branch, slot string) {
-	_, _ = runCmd(nil, "", "docker", "network", "rm", slotProjectName(project, kind, branch, slot)+"_default")
+	_, _ = runCmd(nil, "", "docker", "network", "rm", SlotProjectName(project, kind, branch, slot)+"_default")
 }
 
 // removeBaseWebContainer removes the web container of the base stack. It is
 // the container of the first blue-green deployment of an environment that
 // ran in place before.
 func (m *Manager) removeBaseWebContainer(project, kind, branch, service string) {
-	ids := m.containersByLabel("com.docker.compose.project="+baseProjectName(project, kind, branch),
+	ids := m.containersByLabel("com.docker.compose.project="+BaseProjectName(project, kind, branch),
 		"com.docker.compose.service="+service)
 	if len(ids) == 0 {
 		return

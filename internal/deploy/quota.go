@@ -108,8 +108,8 @@ type volumeUsage struct {
 // envVolumeProjects returns the compose projects whose named volumes belong
 // to an environment: the base stack and the two blue-green slots.
 func envVolumeProjects(project, kind, branch string) []string {
-	base := baseProjectName(project, kind, branch)
-	return []string{base, slotProjectName(project, kind, branch, slotA), slotProjectName(project, kind, branch, slotB)}
+	base := BaseProjectName(project, kind, branch)
+	return []string{base, SlotProjectName(project, kind, branch, slotA), SlotProjectName(project, kind, branch, slotB)}
 }
 
 // composeVolumeKey maps a docker volume name to the compose volume key of

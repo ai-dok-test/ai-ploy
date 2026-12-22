@@ -36,7 +36,7 @@ func (m *Manager) DestroyEnvironment(project, kind, branch string) error {
 	}
 	overridePath := baseOverridePath(m.cfg, project, kind, branch)
 	repoDir := m.checkoutDir(project, kind, branch)
-	args := []string{"compose", "-p", baseProjectName(project, kind, branch), "--project-directory", repoDir, "-f", filepath.Join(repoDir, proj.ComposePath)}
+	args := []string{"compose", "-p", BaseProjectName(project, kind, branch), "--project-directory", repoDir, "-f", filepath.Join(repoDir, proj.ComposePath)}
 	if _, err := os.Stat(overridePath); err == nil {
 		args = append(args, "-f", overridePath)
 	}
