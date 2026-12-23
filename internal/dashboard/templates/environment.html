@@ -1,179 +1,291 @@
 {{define "page-title"}}{{.Data.Project}} · {{.Data.Label}}{{end}}
 {{define "content"}}
+{{$tab := .Tab}}{{if not $tab}}{{$tab = "status"}}{{end}}
+{{if not (or (eq $tab "status") (eq $tab "logs") (eq $tab "secrets") (eq $tab "zugriff") (eq $tab "backups") (eq $tab "aktionen"))}}{{$tab = "status"}}{{end}}
+{{if and (eq $tab "backups") (not .Data.BackupsAvailable)}}{{$tab = "status"}}{{end}}
 <h1>{{.Data.Project}} · {{.Data.Label}}</h1>
 {{if .Data.Branch}}<p class="muted">Branch {{.Data.Branch}}</p>{{end}}
 <p class="muted">Host {{.HostID}} · <a href="{{.Data.Base}}/projects/{{.Data.Project}}">zum Projekt</a>{{if .Data.IsProduction}} · <a href="{{.Data.Base}}/projects/{{.Data.Project}}/production">Produktion</a>{{end}}</p>
 
-<section>
-  <h2>Status</h2>
-  <p>
-    Zustand: <span class="badge {{.Data.StateClass}}" data-poll="{{.Data.PollPath}}" data-poll-text="state" aria-live="polite">{{.Data.State}}</span>
-    Phase: <span data-poll="{{.Data.PollPath}}" data-poll-text="phase">{{.Data.CurrentPhase}}</span>
-    {{if .Data.Slot}}· Slot {{.Data.Slot}}{{end}}
-    {{if .Data.Pinned}}· <span class="badge warn">gepinnt</span>{{end}}
-    · Zugriff {{.Data.AccessMode}}
-  </p>
-  <p>URL: {{if .Data.URL}}<a href="{{.Data.URL}}">{{.Data.URL}}</a>{{else}}–{{end}}</p>
-  {{if .Data.LastErrorCode}}<p>Fehler: <code data-poll="{{.Data.PollPath}}" data-poll-text="error_code">{{.Data.LastErrorCode}}</code> <span data-poll="{{.Data.PollPath}}" data-poll-text="error_message">{{.Data.LastErrorMessage}}</span></p>{{end}}
-  <form class="inline" method="post" action="{{.Data.Path}}/deploy">
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    {{if .Data.IsDev}}<label>Ref <input type="text" name="ref" value="{{$.Val "ref" ""}}"></label>{{end}}
-    <button type="submit">Deployen</button>
-  </form>
-  <form class="inline" method="post" action="{{.Data.Path}}/rollback">
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit">Zurücksetzen</button>
-  </form>
-  {{if .Data.RunningDeployment}}
-  <form class="inline" method="post" action="{{.Data.Path}}/cancel">
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <input type="hidden" name="deployment" value="{{.Data.RunningDeployment}}">
-    <button type="submit">Abbrechen</button>
-  </form>
+<div class="tabs">
+  <div class="tablist" role="tablist" aria-label="Umgebung">
+    <a class="tab" role="tab" id="tab-status" href="{{.Data.Path}}?tab=status" aria-controls="panel-status" aria-selected="{{if eq $tab "status"}}true{{else}}false{{end}}">Status</a>
+    <a class="tab" role="tab" id="tab-logs" href="{{.Data.Path}}?tab=logs" aria-controls="panel-logs" aria-selected="{{if eq $tab "logs"}}true{{else}}false{{end}}">Logs</a>
+    <a class="tab" role="tab" id="tab-secrets" href="{{.Data.Path}}?tab=secrets" aria-controls="panel-secrets" aria-selected="{{if eq $tab "secrets"}}true{{else}}false{{end}}">Secrets</a>
+    <a class="tab" role="tab" id="tab-zugriff" href="{{.Data.Path}}?tab=zugriff" aria-controls="panel-zugriff" aria-selected="{{if eq $tab "zugriff"}}true{{else}}false{{end}}">Zugriff</a>
+    {{if .Data.BackupsAvailable}}<a class="tab" role="tab" id="tab-backups" href="{{.Data.Path}}?tab=backups" aria-controls="panel-backups" aria-selected="{{if eq $tab "backups"}}true{{else}}false{{end}}">Backups</a>{{end}}
+    <a class="tab" role="tab" id="tab-aktionen" href="{{.Data.Path}}?tab=aktionen" aria-controls="panel-aktionen" aria-selected="{{if eq $tab "aktionen"}}true{{else}}false{{end}}">Aktionen</a>
+  </div>
+
+  <div class="tabpanel" role="tabpanel" id="panel-status" aria-labelledby="tab-status" data-active="{{if eq $tab "status"}}true{{else}}false{{end}}">
+    <section class="card">
+      <header class="card-header">
+        <h2 class="card-title">Status</h2>
+        <details class="menu">
+          <summary class="menu-trigger" aria-label="Aktionen für {{.Data.Label}}">⋯</summary>
+          <div class="menu-items">
+            <form class="menu-item" method="post" action="{{.Data.Path}}/deploy">
+              <input type="hidden" name="_csrf" value="{{.CSRF}}">
+              {{if .Data.IsDev}}<label>Ref <input type="text" name="ref" value="{{$.Val "ref" ""}}"></label>{{end}}
+              <button type="submit">Deployen</button>
+            </form>
+            <form class="menu-item" method="post" action="{{.Data.Path}}/rollback">
+              <input type="hidden" name="_csrf" value="{{.CSRF}}">
+              <button type="submit">Zurücksetzen</button>
+            </form>
+            {{if .Data.RunningDeployment}}
+            <form class="menu-item" method="post" action="{{.Data.Path}}/cancel">
+              <input type="hidden" name="_csrf" value="{{.CSRF}}">
+              <input type="hidden" name="deployment" value="{{.Data.RunningDeployment}}">
+              <button type="submit">Abbrechen</button>
+            </form>
+            {{end}}
+            {{if .Data.DestroyConfirm}}
+            <button type="button" class="danger" data-dialog-open="destroy-{{.Data.Project}}-{{.Data.EnvPath}}">Zerstören</button>
+            {{else}}
+            <form class="menu-item" method="post" action="{{.Data.Path}}/destroy">
+              <input type="hidden" name="_csrf" value="{{.CSRF}}">
+              <button type="submit" class="danger">Zerstören</button>
+            </form>
+            {{end}}
+          </div>
+        </details>
+      </header>
+      <div class="card-body">
+        <p>
+          Zustand: <span class="badge {{.Data.StateClass}}" data-poll="{{.Data.PollPath}}" data-poll-text="state" aria-live="polite">{{.Data.State}}</span>
+          Phase: <span data-poll="{{.Data.PollPath}}" data-poll-text="phase">{{.Data.CurrentPhase}}</span>
+          {{if .Data.Slot}}· Slot {{.Data.Slot}}{{end}}
+          {{if .Data.Pinned}}· <span class="badge warn">gepinnt</span>{{end}}
+          · Zugriff {{.Data.AccessMode}}
+        </p>
+        <p>URL: {{if .Data.URL}}<a href="{{.Data.URL}}">{{.Data.URL}}</a>{{else}}–{{end}}</p>
+        {{if .Data.LastErrorCode}}<p>Fehler: <code data-poll="{{.Data.PollPath}}" data-poll-text="error_code">{{.Data.LastErrorCode}}</code> <span data-poll="{{.Data.PollPath}}" data-poll-text="error_message">{{.Data.LastErrorMessage}}</span></p>{{end}}
+      </div>
+    </section>
+    {{if .Data.DestroyConfirm}}
+    <dialog class="dialog" id="destroy-{{.Data.Project}}-{{.Data.EnvPath}}">
+      <form method="post" action="{{.Data.Path}}/destroy">
+        <input type="hidden" name="_csrf" value="{{.CSRF}}">
+        <div class="dialog-header">
+          <h3 class="dialog-title">Umgebung {{.Data.Label}} zerstören</h3>
+        </div>
+        <div class="dialog-body">
+          <p>Die Umgebung {{.Data.Label}} von {{.Data.Project}} wird zerstört. Diese Aktion ist nicht umkehrbar.</p>
+          <label>Namen bestätigen <input type="text" name="confirm"></label>
+        </div>
+        <div class="dialog-footer">
+          <button type="button" class="outline" data-dialog-close>Abbrechen</button>
+          <button type="submit" class="danger">Zerstören</button>
+        </div>
+      </form>
+    </dialog>
+    <noscript>
+      <form class="menu-item" method="post" action="{{.Data.Path}}/destroy">
+        <input type="hidden" name="_csrf" value="{{.CSRF}}">
+        <label>Namen bestätigen <input type="text" name="confirm"></label>
+        <button type="submit" class="danger">Zerstören</button>
+      </form>
+    </noscript>
+    {{end}}
+
+    <section class="card">
+      <header class="card-header">
+        <h2 class="card-title">Deployments</h2>
+      </header>
+      <div class="card-body">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Deployments der Umgebung">
+        <table>
+          <caption>Deployments der Umgebung</caption>
+          <thead>
+            <tr><th scope="col">ID</th><th scope="col">State</th><th scope="col">Phase</th><th scope="col">Ref</th><th scope="col">SHA</th><th scope="col">Gestartet</th><th scope="col">Fehler</th></tr>
+          </thead>
+          <tbody>
+            {{range .Data.Deployments}}
+            <tr>
+              <td><code>{{.ID}}</code></td>
+              <td><span class="badge {{.StateClass}}">{{.State}}</span></td>
+              <td>{{.Phase}}</td>
+              <td>{{.Ref}}</td>
+              <td><code>{{.SHA}}</code></td>
+              <td>{{.StartedAt}}</td>
+              <td>{{if .Error}}<code>{{.Error}}</code>{{end}}</td>
+            </tr>
+            {{else}}<tr><td colspan="7">Keine Deployments.</td></tr>{{end}}
+          </tbody>
+        </table>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div class="tabpanel" role="tabpanel" id="panel-logs" aria-labelledby="tab-logs" data-active="{{if eq $tab "logs"}}true{{else}}false{{end}}">
+    <section class="card">
+      <header class="card-header">
+        <h2 class="card-title">Logs</h2>
+      </header>
+      <div class="card-body">
+        <form class="inline" method="get" action="{{.Data.Path}}">
+          <input type="hidden" name="tab" value="logs">
+          <label>Dienst <input type="text" name="service" value="{{.Data.Logs.Service}}"></label>
+          <label>Zeilen (tail) <input type="text" name="tail" value="{{.Data.Logs.Tail}}"></label>
+          <button type="submit">Aktualisieren</button>
+        </form>
+        <p><a href="{{.Data.Logs.DownloadURL}}">Herunterladen</a></p>
+        {{if .Data.Logs.Note}}<p class="flash info">{{.Data.Logs.Note}}</p>{{end}}
+        <div class="log-scroll"><pre>{{.Data.Logs.Text}}</pre></div>
+      </div>
+    </section>
+  </div>
+
+  <div class="tabpanel" role="tabpanel" id="panel-secrets" aria-labelledby="tab-secrets" data-active="{{if eq $tab "secrets"}}true{{else}}false{{end}}">
+    <section class="card">
+      <header class="card-header">
+        <h2 class="card-title">Secrets</h2>
+      </header>
+      <div class="card-body">
+        <div class="table-scroll">
+        <table>
+          <caption>Secrets der Umgebung</caption>
+          <thead>
+            <tr><th scope="col">Name</th><th scope="col"></th></tr>
+          </thead>
+          <tbody>
+            {{range .Data.Secrets}}
+            <tr>
+              <td><code>{{.}}</code></td>
+              <td>
+                <details class="menu">
+                  <summary class="menu-trigger" aria-label="Aktionen für {{.}}">⋯</summary>
+                  <div class="menu-items">
+                    <form class="menu-item" method="post" action="{{$.Data.Path}}/secrets/delete">
+                      <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+                      <input type="hidden" name="key" value="{{.}}">
+                      <button type="submit" class="danger">Löschen</button>
+                    </form>
+                  </div>
+                </details>
+              </td>
+            </tr>
+            {{else}}<tr><td colspan="2">Keine Secrets.</td></tr>{{end}}
+          </tbody>
+        </table>
+        </div>
+        <form method="post" action="{{.Data.Path}}/secrets">
+          <input type="hidden" name="_csrf" value="{{.CSRF}}">
+          <div class="field">
+            <label class="field-label" for="env-secret-key">Schlüssel (GROSSER_NAME)</label>
+            <input id="env-secret-key" type="text" name="key" value="{{$.Val "key" ""}}">
+          </div>
+          <div class="field">
+            <label class="field-label" for="env-secret-value">Wert</label>
+            <input id="env-secret-value" type="password" name="value" autocomplete="new-password">
+          </div>
+          <button type="submit" class="primary">Speichern</button>
+        </form>
+        <p class="muted">Die Werte werden nach dem Speichern nie wieder angezeigt (nur die Namen stehen in der Tabelle).</p>
+      </div>
+    </section>
+  </div>
+
+  <div class="tabpanel" role="tabpanel" id="panel-zugriff" aria-labelledby="tab-zugriff" data-active="{{if eq $tab "zugriff"}}true{{else}}false{{end}}">
+    <section class="card">
+      <header class="card-header">
+        <h2 class="card-title">Zugriffsschutz</h2>
+      </header>
+      <div class="card-body">
+        <form method="post" action="{{.Data.Path}}/access">
+          <input type="hidden" name="_csrf" value="{{.CSRF}}">
+          <div class="field">
+            <label class="field-label" for="access-mode">Modus</label>
+            <select id="access-mode" name="access_mode">
+              <option value="lan">lan (nur LAN, kein Passwort)</option>
+              <option value="token">token (Passwort)</option>
+              {{if .Data.IsProduction}}<option value="public">public (ohne Schutz)</option>{{end}}
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="access-password">Passwort (leer: es wird erzeugt und einmal angezeigt)</label>
+            <input id="access-password" type="password" name="access_password" autocomplete="new-password">
+          </div>
+          <button type="submit" class="primary">Setzen</button>
+        </form>
+      </div>
+    </section>
+  </div>
+
+  {{if .Data.BackupsAvailable}}
+  <div class="tabpanel" role="tabpanel" id="panel-backups" aria-labelledby="tab-backups" data-active="{{if eq $tab "backups"}}true{{else}}false{{end}}">
+    <section class="card">
+      <header class="card-header">
+        <h2 class="card-title">Backups</h2>
+      </header>
+      <div class="card-body">
+        <div class="table-scroll">
+        <table class="cards">
+          <caption>Backups der Umgebung</caption>
+          <thead>
+            <tr><th scope="col">ID</th><th scope="col">Volume</th><th scope="col">Erstellt</th><th scope="col">Größe</th><th scope="col"></th></tr>
+          </thead>
+          <tbody>
+            {{range .Data.Backups}}
+            <tr>
+              <td data-label="ID"><code>{{.ID}}</code></td>
+              <td data-label="Volume">{{.Volume}}</td>
+              <td data-label="Erstellt">{{.CreatedAt}}</td>
+              <td data-label="Größe">{{.Size}}</td>
+              <td>
+                <details class="menu">
+                  <summary class="menu-trigger" aria-label="Aktionen für Backup {{.ID}}">⋯</summary>
+                  <div class="menu-items">
+                    <form class="menu-item" method="post" action="{{$.Data.Path}}/backup/restore">
+                      <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+                      <input type="hidden" name="id" value="{{.ID}}">
+                      <label>bestätigen <input type="checkbox" name="confirm"></label>
+                      <button type="submit" class="danger">Wiederherstellen</button>
+                    </form>
+                  </div>
+                </details>
+              </td>
+            </tr>
+            {{else}}<tr><td colspan="5">Keine Backups.</td></tr>{{end}}
+          </tbody>
+        </table>
+        </div>
+        <form method="post" action="{{.Data.Path}}/backup">
+          <input type="hidden" name="_csrf" value="{{.CSRF}}">
+          <button type="submit" class="primary">Backup erstellen</button>
+        </form>
+      </div>
+    </section>
+  </div>
   {{end}}
-  <form class="inline" method="post" action="{{.Data.Path}}/destroy">
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    {{if .Data.DestroyConfirm}}<label>Namen bestätigen <input type="text" name="confirm"></label>{{end}}
-    <button type="submit" class="danger">Zerstören</button>
-  </form>
-</section>
 
-<section>
-  <h2>Deployments</h2>
-  <div class="table-scroll" tabindex="0" role="region" aria-label="Deployments der Umgebung">
-  <table>
-    <caption>Deployments der Umgebung</caption>
-    <thead>
-      <tr><th scope="col">ID</th><th scope="col">State</th><th scope="col">Phase</th><th scope="col">Ref</th><th scope="col">SHA</th><th scope="col">Gestartet</th><th scope="col">Fehler</th></tr>
-    </thead>
-    <tbody>
-      {{range .Data.Deployments}}
-      <tr>
-        <td><code>{{.ID}}</code></td>
-        <td><span class="badge {{.StateClass}}">{{.State}}</span></td>
-        <td>{{.Phase}}</td>
-        <td>{{.Ref}}</td>
-        <td><code>{{.SHA}}</code></td>
-        <td>{{.StartedAt}}</td>
-        <td>{{if .Error}}<code>{{.Error}}</code>{{end}}</td>
-      </tr>
-      {{else}}<tr><td colspan="7">Keine Deployments.</td></tr>{{end}}
-    </tbody>
-  </table>
+  <div class="tabpanel" role="tabpanel" id="panel-aktionen" aria-labelledby="tab-aktionen" data-active="{{if eq $tab "aktionen"}}true{{else}}false{{end}}">
+    <section class="card">
+      <header class="card-header">
+        <h2 class="card-title">Weitere Umgebung anlegen</h2>
+      </header>
+      <div class="card-body">
+        <form method="post" action="{{.Data.Base}}/projects/{{.Data.Project}}/environments">
+          <input type="hidden" name="_csrf" value="{{.CSRF}}">
+          <div class="field">
+            <label class="field-label" for="env-kind">Art</label>
+            <select id="env-kind" name="kind">
+              <option value="dev">dev</option>
+              <option value="preview">preview</option>
+              <option value="beta">beta</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="env-branch">Branch (nur dev, optional)</label>
+            <input id="env-branch" type="text" name="branch">
+          </div>
+          <button type="submit" class="primary">Anlegen</button>
+        </form>
+        <p class="muted">Produktion wird über die <a href="{{.Data.Base}}/projects/{{.Data.Project}}/production">Produktionsseite</a> angelegt.</p>
+      </div>
+    </section>
   </div>
-</section>
-
-<section>
-  <h2>Logs</h2>
-  <form class="inline" method="get" action="{{.Data.Path}}">
-    <label>Dienst <input type="text" name="service" value="{{.Data.Logs.Service}}"></label>
-    <label>Zeilen (tail) <input type="text" name="tail" value="{{.Data.Logs.Tail}}"></label>
-    <button type="submit">Aktualisieren</button>
-  </form>
-  <p><a href="{{.Data.Logs.DownloadURL}}">Herunterladen</a></p>
-  {{if .Data.Logs.Note}}<p class="flash info">{{.Data.Logs.Note}}</p>{{end}}
-  <div class="log-scroll"><pre>{{.Data.Logs.Text}}</pre></div>
-</section>
-
-<section>
-  <h2>Secrets</h2>
-  <div class="table-scroll">
-  <table>
-    <caption>Secrets der Umgebung</caption>
-    <thead>
-      <tr><th scope="col">Name</th><th scope="col"></th></tr>
-    </thead>
-    <tbody>
-      {{range .Data.Secrets}}
-      <tr>
-        <td><code>{{.}}</code></td>
-        <td>
-          <form class="inline" method="post" action="{{$.Data.Path}}/secrets/delete">
-            <input type="hidden" name="_csrf" value="{{$.CSRF}}">
-            <input type="hidden" name="key" value="{{.}}">
-            <button type="submit" class="danger">Löschen</button>
-          </form>
-        </td>
-      </tr>
-      {{else}}<tr><td colspan="2">Keine Secrets.</td></tr>{{end}}
-    </tbody>
-  </table>
-  </div>
-  <form method="post" action="{{.Data.Path}}/secrets">
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <label>Schlüssel (GROSSER_NAME) <input type="text" name="key" value="{{$.Val "key" ""}}"></label>
-    <label>Wert <input type="password" name="value" autocomplete="new-password"></label>
-    <button type="submit" class="primary">Speichern</button>
-  </form>
-  <p class="muted">Die Werte werden nach dem Speichern nie wieder angezeigt (nur die Namen stehen in der Tabelle).</p>
-</section>
-
-<section>
-  <h2>Zugriffsschutz</h2>
-  <form method="post" action="{{.Data.Path}}/access">
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <label>Modus
-      <select name="access_mode">
-        <option value="lan">lan (nur LAN, kein Passwort)</option>
-        <option value="token">token (Passwort)</option>
-        {{if .Data.IsProduction}}<option value="public">public (ohne Schutz)</option>{{end}}
-      </select>
-    </label>
-    <label>Passwort (leer: es wird erzeugt und einmal angezeigt) <input type="password" name="access_password" autocomplete="new-password"></label>
-    <button type="submit" class="primary">Setzen</button>
-  </form>
-</section>
-
-{{if .Data.BackupsAvailable}}
-<section>
-  <h2>Backups</h2>
-  <div class="table-scroll">
-  <table class="cards">
-    <caption>Backups der Umgebung</caption>
-    <thead>
-      <tr><th scope="col">ID</th><th scope="col">Volume</th><th scope="col">Erstellt</th><th scope="col">Größe</th><th scope="col"></th></tr>
-    </thead>
-    <tbody>
-      {{range .Data.Backups}}
-      <tr>
-        <td data-label="ID"><code>{{.ID}}</code></td>
-        <td data-label="Volume">{{.Volume}}</td>
-        <td data-label="Erstellt">{{.CreatedAt}}</td>
-        <td data-label="Größe">{{.Size}}</td>
-        <td>
-          <form class="inline" method="post" action="{{$.Data.Path}}/backup/restore">
-            <input type="hidden" name="_csrf" value="{{$.CSRF}}">
-            <input type="hidden" name="id" value="{{.ID}}">
-            <label>bestätigen <input type="checkbox" name="confirm"></label>
-            <button type="submit" class="danger">Wiederherstellen</button>
-          </form>
-        </td>
-      </tr>
-      {{else}}<tr><td colspan="5">Keine Backups.</td></tr>{{end}}
-    </tbody>
-  </table>
-  </div>
-  <form method="post" action="{{.Data.Path}}/backup">
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit" class="primary">Backup erstellen</button>
-  </form>
-</section>
-{{end}}
-
-<section>
-  <h2>Weitere Umgebung anlegen</h2>
-  <form method="post" action="{{.Data.Base}}/projects/{{.Data.Project}}/environments">
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <label>Art
-      <select name="kind">
-        <option value="dev">dev</option>
-        <option value="preview">preview</option>
-        <option value="beta">beta</option>
-      </select>
-    </label>
-    <label>Branch (nur dev, optional) <input type="text" name="branch"></label>
-    <button type="submit" class="primary">Anlegen</button>
-  </form>
-  <p class="muted">Produktion wird über die <a href="{{.Data.Base}}/projects/{{.Data.Project}}/production">Produktionsseite</a> angelegt.</p>
-</section>
+</div>
 {{end}}
