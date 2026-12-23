@@ -117,7 +117,8 @@ for the local host only.
   as in the API.
 - Technology: server-rendered HTML from Go (`html/template`, assets embedded in the
   binary) and a small amount of vanilla JavaScript; no external assets, no CDN, no build
-  step (§7).
+  step, no framework, no `npm` in the repository, in CI or in the signed release (§7,
+  ADR 0003).
 - Colour scheme: the operator switches between light, dark and the system setting. The
   choice is the cookie `__Host-aiploy_theme` (`Secure`, `HttpOnly`, `SameSite=Lax`,
   `Path=/`, one year), set by `POST /theme` (CSRF token and Origin check like every
@@ -131,6 +132,51 @@ for the local host only.
 - Narrow viewports (below 48rem): the action tables stack as labelled cards, fields
   and buttons grow to finger-sized targets (44px) at 1rem font size, and long content
   wraps instead of scrolling the page; from tablet width up the header is sticky.
+
+### 3.1 Design system
+
+The surface is one design system in the shadcn language, hand-written in CSS
+(ADR 0003, `docs/plan/dashboard-redesign.md`). It is pinned by the token discipline of
+`internal/dashboard/theme_test.go` and by the structure tests of
+`internal/dashboard/layout_test.go`.
+
+- **Tokens.** Every colour is a token; a colour literal stands only in a token
+  declaration. The semantic tokens of the platform (`--bg`, `--surface`, `--surface-2`,
+  `--surface-3`, `--border`, `--border-strong`, `--text`, `--text-muted`, `--accent`,
+  `--accent-hover`, `--accent-fg`, `--focus-ring`, the status pairs, `--pre-bg/fg`, the
+  `--chart-*` series, `--qr-bg/fg`) are declared three times: the light block, the
+  explicit dark block and the dark block of the system setting. The two dark blocks are
+  identical and complete with respect to the light one. The sidebar tokens
+  (`--sidebar-bg`, `--sidebar-fg`, `--sidebar-muted`, `--sidebar-border`,
+  `--sidebar-active-bg`, `--sidebar-active-fg`), the radii (`--radius-sm`, `--radius-md`,
+  `--radius-lg`), the shadow tint (`--shadow-color`) and the focus ring (`--ring`) belong
+  to the same layer. The accent is indigo/violet. The contrast pairs reach WCAG AA:
+  4.5:1 for text, 3:1 for borders and chart lines — in the light block and in the dark
+  one.
+- **Shell.** The pages are a grid: a dark sidebar (in the light theme and in the dark
+  one) with the brand, the host switcher, the navigation, the theme switch and the
+  logout, and a content column with the breadcrumb, the menu button, the page and the
+  footer. From 64rem the sidebar is fixed; below it is a drawer opened by the menu button
+  (the same `aria-controls`, without JavaScript the navigation stays open and reachable).
+- **Components.** `components.css` carries the reusable parts: card (with header, body,
+  footer), button variants (primary, outline, ghost, danger), badge, stat, field, table,
+  section title, empty state, key/value list, grid, dropdown, dialog, tabs, toast,
+  terminal. The pages are built from them; the legacy page stylesheets of the old layout
+  are gone.
+- **Interactions.** Four patterns, each with a working path without JavaScript:
+
+  | Interaction | With JavaScript | Without JavaScript |
+  |---|---|---|
+  | Row actions | `<details>` menu with `aria-expanded`, Escape, click outside, arrow keys, focus return | the `<details>` opens natively |
+  | Confirmation | native `<dialog>` with `showModal()` (focus trap, Escape, focus return) | a `<noscript>` block renders the same form |
+  | Tabs | ARIA `tablist`/`tab`/`tabpanel` with roving tabindex and arrow keys; the active tab comes from `?tab=` (server side) | all panels are visible, the content is complete |
+  | Messages | the flash box is lifted into a toast layer (`role="status"`, `aria-live="polite"`, auto-dismiss, close button) | the flash box stays in place |
+
+- **Semantics.** The redesign changes markup and the interaction shell only. The form
+  field names, the labels, the `_csrf` field, the typed name confirmation and the action
+  URLs are taken over unchanged; the destructive actions keep `class="danger"`, the
+  header cells keep `scope="col"`, the focusable scroll regions keep `tabindex="0"` and
+  `role="region"`.
 - After a refused action the non-secret inputs are preserved on the server (shown
   once on the redirect target) so a correction does not start from an empty form;
   passwords and tokens are never preserved. The layout shows a breadcrumb trail, the

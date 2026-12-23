@@ -66,6 +66,13 @@ func TestLayoutLandmarksSkipLinkAndMenuButton(t *testing.T) {
 		`<main id="main" tabindex="-1">`,
 		`<button type="button" class="menu-toggle" aria-expanded="false" aria-controls="main-nav" hidden>Menü</button>`,
 		`<a href="/account" aria-current="page">Konto</a>`,
+		// The shell of the redesign: the dark sidebar with the navigation
+		// and the theme switch, the content column beside it.
+		`<div class="app">`,
+		`<aside class="sidebar">`,
+		`<p class="sidebar-brand">ai-ploy</p>`,
+		`<form method="post" action="/theme" class="theme" role="group" aria-label="Farbschema">`,
+		`href="/static/components.css`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("the layout misses %s", want)
@@ -135,11 +142,11 @@ func TestTablesAreStructured(t *testing.T) {
 			}
 		}
 	})
-	if tables != 20 {
-		t.Errorf("%d tables in the templates, want 20 (update the count when a table is added or removed)", tables)
+	if tables != 19 {
+		t.Errorf("%d tables in the templates, want 19 (update the count when a table is added or removed)", tables)
 	}
-	if cards != 8 {
-		t.Errorf("%d card tables in the templates, want 8", cards)
+	if cards != 7 {
+		t.Errorf("%d card tables in the templates, want 6", cards)
 	}
 }
 

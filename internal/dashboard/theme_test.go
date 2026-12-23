@@ -168,7 +168,7 @@ func TestAssetsAreVersionedAndStillServed(t *testing.T) {
 		t.Errorf("versioned stylesheet: %d %q", st, hdr.Get("Content-Type"))
 	}
 	// Every embedded asset has its own version; an unknown name stays plain.
-	for _, name := range []string{"static.css", "pages-a.css", "pages-b.css", "app.js"} {
+	for _, name := range []string{"static.css", "components.css", "pages-a.css", "pages-b.css", "app.js"} {
 		if assetVersions[name] == "" {
 			t.Errorf("%s has no version", name)
 		}
@@ -198,7 +198,7 @@ var (
 	tokenLine = regexp.MustCompile(`^(--[a-z0-9-]+):\s*(#[0-9a-fA-F]{6});$`)
 )
 
-var stylesheets = []string{"static.css", "pages-a.css", "pages-b.css"}
+var stylesheets = []string{"static.css", "components.css", "pages-a.css", "pages-b.css"}
 
 // TestColorsOnlyInTokenDeclarations: no colour literal outside the token
 // blocks — not in a stylesheet rule, not in a template, not in Go code.
@@ -392,6 +392,12 @@ func TestTokenContrastMeetsWCAGAA(t *testing.T) {
 		{"border-strong", "bg", 3}, {"border-strong", "surface", 3},
 		{"focus-ring", "bg", 3}, {"focus-ring", "surface", 3},
 		{"chart-cpu", "surface", 3}, {"chart-mem", "surface", 3}, {"chart-disk", "surface", 3}, {"chart-load", "surface", 3},
+		// The sidebar (dark in both themes) and the focus ring of the
+		// component layer.
+		{"sidebar-fg", "sidebar-bg", 4.5},
+		{"sidebar-muted", "sidebar-bg", 4.5},
+		{"sidebar-active-fg", "sidebar-active-bg", 4.5},
+		{"ring", "surface", 3},
 	}
 	for _, mode := range []string{"light", "dark"} {
 		for _, p := range pairs {

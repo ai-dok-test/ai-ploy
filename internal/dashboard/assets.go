@@ -16,7 +16,7 @@ import (
 //go:embed templates
 var templatesFS embed.FS
 
-//go:embed assets/static.css assets/app.js assets/pages-a.css assets/pages-b.css
+//go:embed assets/static.css assets/components.css assets/app.js assets/pages-a.css assets/pages-b.css
 var assetsFS embed.FS
 
 // templateRoot is the templates tree without its directory prefix.
@@ -112,6 +112,10 @@ type PageData struct {
 	// Breadcrumb is the trail from the host overview to this page (the
 	// layout renders it as a named navigation; nil on pages without one).
 	Breadcrumb []Crumb
+	// Tab is the tab of the page that is shown (the ?tab= parameter). The
+	// templates mark the matching tab as the selected one; an empty value
+	// leaves the choice to the page (the first tab).
+	Tab string
 	// Form holds the non-secret inputs of the last failed submission of
 	// this session, shown once on the redirect target (form.go). The
 	// templates read them through Val.
@@ -158,6 +162,7 @@ func (s *Server) renderPage(cx *Context, view string, data any) {
 		Theme:      themeOf(cx.R),
 		ReturnTo:   cx.R.URL.RequestURI(),
 		Breadcrumb: crumbsFor(cx.R.URL.Path),
+		Tab:        cx.R.URL.Query().Get("tab"),
 		Form:       s.takeForm(cx.Session.ID, cx.R.URL.Path),
 		Data:       data,
 	}

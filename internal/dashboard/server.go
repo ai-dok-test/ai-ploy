@@ -748,8 +748,9 @@ func loadStatic() map[string]staticAsset {
 	if b, err := fs.ReadFile(assetsRoot, "app.js"); err == nil {
 		m["app.js"] = staticAsset{body: b, contentType: "text/javascript; charset=utf-8"}
 	}
-	// Page groups bring their own stylesheet (the page lanes of Pass 4).
-	for _, name := range []string{"pages-a.css", "pages-b.css"} {
+	// The stylesheets of the design system and the page groups bring their
+	// own file (the component layer and the pages of the old layout).
+	for _, name := range []string{"components.css", "pages-a.css", "pages-b.css"} {
 		if b, err := fs.ReadFile(assetsRoot, name); err == nil {
 			m[name] = staticAsset{body: b, contentType: "text/css; charset=utf-8"}
 		}

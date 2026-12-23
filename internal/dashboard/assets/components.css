@@ -1,0 +1,734 @@
+/* Dashboard component layer — cards, statistics, fields, menus, dialogs,
+   tabs, toasts and the terminal card. The token layer, the base and the
+   app shell live in static.css; this file only consumes the tokens.
+
+   Look: shadcn "identity" variant — a surface card with a 1px border and
+   an 8px radius, a quiet uppercase section label, hairline separators and
+   pill badges. Colours come from the tokens, never from a literal. */
+
+/* -------------------------------------------------------------- buttons -- */
+
+/* The variants of the base button (static.css carries the element look).
+   They are repeated here so the component layer stands on its own — the
+   declarations are identical, keep both files in sync. */
+button.primary,
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+button.primary:hover,
+.btn.primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+button.outline,
+.btn.outline {
+  background: var(--surface);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+button.outline:hover,
+.btn.outline:hover {
+  background: var(--surface-2);
+}
+
+button.ghost,
+.btn.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+}
+
+button.ghost:hover,
+.btn.ghost:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+button.danger,
+.btn.danger {
+  background: var(--surface);
+  border-color: var(--err-fg);
+  color: var(--err-fg);
+}
+
+button.danger:hover,
+.btn.danger:hover {
+  background: var(--err-bg);
+}
+
+button.linklike,
+.btn.linklike,
+.linklike {
+  min-height: 0;
+  padding: 0;
+  background: transparent;
+  border-color: transparent;
+  color: var(--accent);
+  font-weight: 400;
+  text-decoration: underline;
+  text-underline-offset: .15em;
+}
+
+button.linklike:hover,
+.btn.linklike:hover,
+.linklike:hover {
+  background: transparent;
+  color: var(--accent-hover);
+}
+
+/* ---------------------------------------------------------------- cards -- */
+
+.card {
+  margin: 0 0 1.25rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+}
+
+.card-header {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+  padding: .8rem 1rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.card-title {
+  margin: 0;
+  font-size: .95rem;
+  font-weight: 600;
+  letter-spacing: -.01em;
+}
+
+.card-body {
+  padding: 1rem;
+}
+
+/* The last form of a card body ends at the padding of the card. */
+.card-body > form:last-child {
+  margin-bottom: 0;
+}
+
+.card-footer {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  padding: .7rem 1rem;
+  background: var(--surface-2);
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+  color: var(--text-muted);
+  font-size: .85rem;
+}
+
+/* The actions of a card header (right aligned). */
+.card-actions {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  margin-left: auto;
+}
+
+.card-actions form {
+  margin: 0;
+}
+
+/* ---------------------------------------------------------- statistics -- */
+
+/* A metric tile: a quiet label above a large number. */
+.stat {
+  padding: .9rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+}
+
+.stat-label {
+  margin: 0 0 .25rem;
+  color: var(--text-muted);
+  font-size: .72rem;
+  font-weight: 600;
+  letter-spacing: .09em;
+  text-transform: uppercase;
+}
+
+.stat-value {
+  margin: 0;
+  font-size: 1.6rem;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------------------------------------------------------------- forms -- */
+
+/* A field: label, control and hint — the control itself is styled by the
+   base layer (input, select, textarea). */
+.field {
+  margin: 0 0 1rem;
+}
+
+.field-label {
+  display: block;
+  margin: 0 0 .3rem;
+  font-size: .85rem;
+  font-weight: 600;
+}
+
+.field-hint {
+  display: block;
+  margin: .3rem 0 0;
+  color: var(--text-muted);
+  font-size: .8rem;
+}
+
+/* A section label above a group of cards. */
+.section-title {
+  margin: 1.75rem 0 .6rem;
+  color: var(--text-muted);
+  font-size: .72rem;
+  font-weight: 600;
+  letter-spacing: .11em;
+  text-transform: uppercase;
+}
+
+/* The placeholder of an empty list. */
+.empty-state {
+  padding: 2.25rem 1rem;
+  background: var(--surface);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-lg);
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.empty-state p {
+  margin: 0;
+}
+
+/* A key/value list (dl.kv > dt/dd). */
+.kv {
+  display: grid;
+  grid-template-columns: minmax(7rem, 11rem) 1fr;
+  gap: .4rem 1rem;
+  margin: 0;
+  font-size: .9rem;
+}
+
+.kv dt {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.kv dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* --------------------------------------------------------------- grids -- */
+
+.grid {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+}
+
+.grid-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.grid-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+@media (max-width: 63.99rem) {
+  .grid-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 47.99rem) {
+  .grid-2,
+  .grid-3 {
+    grid-template-columns: 1fr;
+  }
+
+  .kv {
+    grid-template-columns: 1fr;
+    gap: .15rem;
+  }
+
+  .kv dd {
+    margin-bottom: .5rem;
+  }
+}
+
+/* ---------------------------------------------------------------- menus -- */
+
+/* The kebab menu of a row: <details class="menu"> with a summary. */
+.menu {
+  position: relative;
+  display: inline-block;
+}
+
+.menu-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 1rem;
+  line-height: 1;
+  list-style: none;
+}
+
+.menu-trigger::-webkit-details-marker {
+  display: none;
+}
+
+.menu-trigger:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.menu[open] .menu-trigger {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+/* The panel of the menu: a raised card, anchored to the right edge of the
+   trigger so it never leaves the viewport. */
+.menu-items {
+  position: absolute;
+  top: calc(100% + .35rem);
+  right: 0;
+  z-index: 50;
+  min-width: 11rem;
+  padding: .3rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: 0 .5rem 1.5rem var(--shadow-color);
+}
+
+.menu-item {
+  display: block;
+  padding: .35rem .6rem;
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font-size: .875rem;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.menu-item:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+/* The forms of the menu keep their own semantics (POST + _csrf). */
+.menu-items form {
+  margin: 0;
+  max-width: none;
+}
+
+.menu-items form button {
+  width: 100%;
+  justify-content: flex-start;
+  border-color: transparent;
+  background: transparent;
+}
+
+.menu-items form button:hover {
+  background: var(--surface-2);
+}
+
+/* On narrow viewports the panel flows below the trigger — a fixed panel
+   would leave the viewport. */
+@media (max-width: 47.99rem) {
+  .menu {
+    display: block;
+    width: 100%;
+  }
+
+  .menu-items {
+    position: static;
+    width: 100%;
+    margin-top: .35rem;
+    box-shadow: none;
+  }
+}
+
+/* -------------------------------------------------------------- dialogs -- */
+
+/* The native dialog: a centred card. Without the open attribute the
+   browser renders nothing — the no-JS fallback stays a <noscript> form. */
+.dialog {
+  width: min(30rem, calc(100vw - 2rem));
+  max-height: 90vh;
+  margin: auto;
+  padding: 0;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 1.5rem 3rem var(--shadow-color);
+  overflow: auto;
+}
+
+.dialog::backdrop {
+  /* A dark scrim in both themes: --sidebar-bg is dark in both of them. */
+  background: var(--sidebar-bg);
+  opacity: .55;
+}
+
+.dialog[open] {
+  animation: dialog-in .18s ease;
+}
+
+.dialog-header {
+  padding: 1.1rem 1.25rem .4rem;
+}
+
+.dialog-title {
+  margin: 0;
+  font-size: 1.1rem;
+  font-weight: 600;
+  letter-spacing: -.015em;
+}
+
+.dialog-body {
+  padding: .6rem 1.25rem 1.1rem;
+}
+
+.dialog-body p {
+  margin: 0 0 .75rem;
+}
+
+.dialog-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: .5rem;
+  padding: .8rem 1.25rem 1rem;
+  background: var(--surface-2);
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+}
+
+.dialog-footer form {
+  margin: 0;
+}
+
+.dialog form {
+  margin: 0;
+}
+
+@keyframes dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(.5rem);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* ----------------------------------------------------------------- tabs -- */
+
+.tabs {
+  margin: 0 0 1.25rem;
+}
+
+.tablist {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .1rem;
+  margin-bottom: 1.25rem;
+  border-bottom: 1px solid var(--border);
+}
+
+/* The tabs are links: without JavaScript they simply navigate. */
+.tab {
+  display: inline-flex;
+  align-items: center;
+  margin-bottom: -1px;
+  padding: .5rem .8rem;
+  border-bottom: 2px solid transparent;
+  color: var(--text-muted);
+  font-size: .9rem;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.tab:hover {
+  color: var(--text);
+}
+
+.tab[aria-selected="true"] {
+  border-bottom-color: var(--accent);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.tabpanel {
+  margin: 0;
+}
+
+/* Only with JavaScript the inactive panels are hidden — without it every
+   panel stays visible and the content is complete. */
+html.js .tabpanel {
+  display: none;
+}
+
+html.js .tabpanel[data-active="true"] {
+  display: block;
+}
+
+/* --------------------------------------------------------------- toasts -- */
+
+.toast-container {
+  position: fixed;
+  top: 1rem;
+  right: 1rem;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: .5rem;
+  width: min(22rem, calc(100vw - 2rem));
+  pointer-events: none;
+}
+
+.toast {
+  display: flex;
+  align-items: flex-start;
+  gap: .5rem;
+  margin: 0;
+  padding: .7rem .9rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-left-color: var(--text-muted);
+  border-radius: var(--radius-md);
+  box-shadow: 0 .5rem 1.5rem var(--shadow-color);
+  font-size: .9rem;
+  pointer-events: auto;
+}
+
+.toast.ok {
+  background: var(--ok-bg);
+  border-color: var(--ok-fg);
+  color: var(--ok-fg);
+}
+
+.toast.error {
+  background: var(--err-bg);
+  border-color: var(--err-fg);
+  color: var(--err-fg);
+}
+
+.toast.info {
+  background: var(--info-bg);
+  border-color: var(--info-fg);
+  color: var(--info-fg);
+}
+
+/* The flash box that app.js lifts into the toast layer keeps its own
+   classes — it looks the same there. */
+.toast-container .flash {
+  margin: 0;
+  box-shadow: 0 .5rem 1.5rem var(--shadow-color);
+}
+
+/* The closing button of a toast (app.js appends it). */
+.toast-close {
+  flex: none;
+  width: 1.5rem;
+  height: 1.5rem;
+  min-height: 0;
+  margin-left: auto;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: inherit;
+  font-size: 1.1rem;
+  line-height: 1;
+}
+
+.toast-close:hover {
+  background: var(--surface-3);
+}
+
+/* ------------------------------------------------------------- terminal -- */
+
+/* The log output: a dark card that scrolls, in both themes. */
+.terminal {
+  margin: 0 0 1.25rem;
+  padding: .9rem 1rem;
+  max-height: 32rem;
+  overflow: auto;
+  background: var(--pre-bg);
+  color: var(--pre-fg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: .82rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.terminal pre {
+  margin: 0;
+  padding: 0;
+  background: none;
+  border: 0;
+}
+
+/* --------------------------------------------------- environment rows -- */
+
+/* The environment rows of a project card: the name and its state on the
+   left, the technical details in the middle, the actions on the right. */
+.env-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.env-item {
+  padding: .65rem 0;
+  border-top: 1px solid var(--border);
+}
+
+.env-item:first-child {
+  border-top: 0;
+}
+
+.env-row {
+  display: flex;
+  align-items: center;
+  gap: .5rem .9rem;
+  flex-wrap: wrap;
+}
+
+.env-main {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+
+.env-name {
+  font-weight: 600;
+}
+
+.env-meta {
+  display: flex;
+  align-items: center;
+  gap: .5rem .9rem;
+  flex-wrap: wrap;
+  color: var(--text-muted);
+  font-size: .85rem;
+}
+
+.env-url a {
+  overflow-wrap: anywhere;
+}
+
+.env-drift:empty,
+.env-error:empty,
+.env-url:empty {
+  display: none;
+}
+
+.env-error {
+  color: var(--err-fg);
+}
+
+.env-row .menu {
+  flex: none;
+  margin-left: auto;
+}
+
+/* --------------------------------------------------- authentication -- */
+
+/* The standalone pages (login, setup, TOTP): one centred card. */
+.auth-card {
+  padding: 1.5rem;
+}
+
+.auth-brand {
+  margin: 0 0 1.25rem;
+  font-size: 1.05rem;
+  font-weight: 700;
+  letter-spacing: .16em;
+  text-transform: uppercase;
+}
+
+/* ------------------------------------------------- reduced motion, dark -- */
+
+/* Motion is decoration: without it the dashboard stays usable. */
+@media (prefers-reduced-motion: reduce) {
+  .dialog[open] {
+    animation: none;
+  }
+
+  html.js .sidebar {
+    transition: none;
+  }
+
+  button,
+  .btn {
+    transition: none;
+  }
+}
+
+/* ------------------------------------------------- corrections (C1/C5) -- */
+
+/* A menu inside a horizontally scrolling table would be cut off: overflow-x
+   makes overflow-y scrollable, so the wrapper clips a panel that opens below
+   the last row. Inside a table the panel therefore opens in the cell — the
+   row grows, the wrapper scrolls, and the action stays reachable with and
+   without JavaScript. */
+.table-scroll .menu-items {
+  position: static;
+  width: 100%;
+  min-width: 0;
+  margin-top: .35rem;
+  box-shadow: none;
+}
+
+.table-scroll .menu-item {
+  white-space: normal;
+}
+
+/* The card table inside a card: the rows carry no second frame, the card
+   is already the frame. */
+.card table.cards tr {
+  background: none;
+  border: 0;
+  border-radius: 0;
+  padding: .35rem 0;
+}
+
+.card table.cards td:last-child {
+  border-top: 0;
+  padding-top: .45rem;
+  margin-top: 0;
+}

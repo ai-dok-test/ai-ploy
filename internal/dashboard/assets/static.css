@@ -1,147 +1,302 @@
-/* Dashboard stylesheet (phase D, spec 07 §3): plain, compact, one column.
-   No inline styles anywhere — this file is the only styling, CSP: style-src 'self'.
+/* Dashboard design system — token layer, base and app shell.
+   Look: shadcn "identity" variant — a dark sidebar in both themes, 1px
+   borders instead of shadows, 6–8px radii, neutral zinc surfaces and an
+   indigo/violet accent. The component layer lives in components.css.
 
-   Colours: every value is a token. The semantic tokens are defined three
+   Colours: every value is a token. The semantic tokens are declared three
    times — light, dark (explicit choice of the operator) and dark (system
    setting) — and nowhere else may a colour literal stand (a test enforces
    it). data-theme on <html> carries the choice: "light", "dark" or
    "system" (the default: the stylesheet follows prefers-color-scheme). */
 
+/* --------------------------------------------------------------- tokens -- */
+
 :root {
   color-scheme: light;
-  --radius: .5rem;
 
   /* Surfaces */
-  --bg: #f6f7f9;
+  --bg: #f7f7f8;
   --surface: #ffffff;
-  --surface-2: #eef0f3;
-  --surface-3: #e1e5ea;
-  --border: #d9dde3;
-  --border-strong: #7f8791;
+  --surface-2: #f1f3f5;
+  --surface-3: #e4e7eb;
+  --border: #dfe3e8;
+  --border-strong: #71717a;
 
   /* Text */
-  --text: #1b1f24;
-  --text-muted: #5b6570;
+  --text: #18181b;
+  --text-muted: #52525b;
 
   /* Accent: links, the primary action, the focus ring */
-  --accent: #0b5fd9;
-  --accent-hover: #0a4fb5;
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
   --accent-fg: #ffffff;
-  --focus-ring: #0b5fd9;
+
+  /* Focus: --ring is the ring, --focus-ring its alias */
+  --focus-ring: #4f46e5;
+  --ring: #4f46e5;
+
+  /* The sidebar is dark in both themes — it has its own tokens */
+  --sidebar-bg: #18181b;
+  --sidebar-fg: #fafafa;
+  --sidebar-muted: #a1a1aa;
+  --sidebar-border: #27272a;
+  --sidebar-active-bg: #4f46e5;
+  --sidebar-active-fg: #ffffff;
+
+  /* Status: text and border on the tinted surface */
+  --ok-bg: #ecfdf3;
+  --ok-fg: #166534;
+  --warn-bg: #fffbeb;
+  --warn-fg: #92400e;
+  --err-bg: #fef2f2;
+  --err-fg: #991b1b;
+  --info-bg: #eff6ff;
+  --info-fg: #1e40af;
+
+  /* Log output (a dark terminal in both themes) */
+  --pre-bg: #18181b;
+  --pre-fg: #e4e4e7;
+
+  /* Chart series */
+  --chart-cpu: #166534;
+  --chart-mem: #1e40af;
+  --chart-disk: #92400e;
+  --chart-load: #991b1b;
+
+  /* The TOTP code: always dark on light, a scanner needs the contrast */
   --qr-bg: #ffffff;
   --qr-fg: #000000;
 
-  /* Status: text and border on the tinted surface */
-  --ok-bg: #e6f4e6;
-  --ok-fg: #17521b;
-  --warn-bg: #fff4d6;
-  --warn-fg: #6b4e00;
-  --err-bg: #fbe9e9;
-  --err-fg: #7a1c1c;
-  --info-bg: #e8f0fb;
-  --info-fg: #1c3d6e;
+  /* The single shadow tint — the only shadow of the system */
+  --shadow-color: #0f172a;
 
-  /* Log output (a dark terminal in both themes) */
-  --pre-bg: #14171b;
-  --pre-fg: #dfe3e8;
-
-  /* Chart series */
-  --chart-cpu: #17521b;
-  --chart-mem: #1c3d6e;
-  --chart-disk: #6b4e00;
-  --chart-load: #7a1c1c;
+  /* Radii (shadcn scale). Declared once, not part of the colour blocks. */
+  --radius-sm: .375rem;
+  --radius-md: .5rem;
+  --radius-lg: .75rem;
 }
 
+/* The dark block: the operator chose "dark" explicitly. */
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --bg: #0e1013;
-  --surface: #16191e;
-  --surface-2: #1f2329;
-  --surface-3: #2a2f37;
-  --border: #2a2f37;
-  --border-strong: #68717d;
+  /* Surfaces */
+  --bg: #09090b;
+  --surface: #131316;
+  --surface-2: #1c1c1f;
+  --surface-3: #27272a;
+  --border: #27272a;
+  --border-strong: #a1a1aa;
 
-  --text: #e6e9ee;
-  --text-muted: #9aa4b0;
+  /* Text */
+  --text: #fafafa;
+  --text-muted: #a1a1aa;
 
-  --accent: #5aa2ff;
-  --accent-hover: #7db6ff;
-  --accent-fg: #06121f;
-  --focus-ring: #5aa2ff;
+  /* Accent: links, the primary action, the focus ring */
+  --accent: #818cf8;
+  --accent-hover: #a5b4fc;
+  --accent-fg: #10101a;
+
+  /* Focus: --ring is the ring, --focus-ring its alias */
+  --focus-ring: #818cf8;
+  --ring: #818cf8;
+
+  /* The sidebar is dark in both themes — it has its own tokens */
+  --sidebar-bg: #09090b;
+  --sidebar-fg: #fafafa;
+  --sidebar-muted: #a1a1aa;
+  --sidebar-border: #27272a;
+  --sidebar-active-bg: #4f46e5;
+  --sidebar-active-fg: #ffffff;
+
+  /* Status: text and border on the tinted surface */
+  --ok-bg: #0f2e17;
+  --ok-fg: #86efac;
+  --warn-bg: #2e2410;
+  --warn-fg: #fcd34d;
+  --err-bg: #2e1416;
+  --err-fg: #fca5a5;
+  --info-bg: #101c33;
+  --info-fg: #93c5fd;
+
+  /* Log output (a dark terminal in both themes) */
+  --pre-bg: #09090b;
+  --pre-fg: #e4e4e7;
+
+  /* Chart series */
+  --chart-cpu: #86efac;
+  --chart-mem: #93c5fd;
+  --chart-disk: #fcd34d;
+  --chart-load: #fca5a5;
+
+  /* The TOTP code: always dark on light, a scanner needs the contrast */
   --qr-bg: #ffffff;
   --qr-fg: #000000;
 
-  --ok-bg: #14261a;
-  --ok-fg: #7fd68a;
-  --warn-bg: #2a2210;
-  --warn-fg: #f0c060;
-  --err-bg: #2c1516;
-  --err-fg: #ff8f8f;
-  --info-bg: #122238;
-  --info-fg: #8cc0ff;
-
-  --pre-bg: #0a0c0e;
-  --pre-fg: #dfe3e8;
-
-  --chart-cpu: #7fd68a;
-  --chart-mem: #8cc0ff;
-  --chart-disk: #f0c060;
-  --chart-load: #ff8f8f;
+  /* The single shadow tint — the only shadow of the system */
+  --shadow-color: #0f172a;
 }
 
+/* The dark block of the system setting — identical to the one above. */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
 
-    --bg: #0e1013;
-    --surface: #16191e;
-    --surface-2: #1f2329;
-    --surface-3: #2a2f37;
-    --border: #2a2f37;
-    --border-strong: #68717d;
+    /* Surfaces */
+    --bg: #09090b;
+    --surface: #131316;
+    --surface-2: #1c1c1f;
+    --surface-3: #27272a;
+    --border: #27272a;
+    --border-strong: #a1a1aa;
 
-    --text: #e6e9ee;
-    --text-muted: #9aa4b0;
+    /* Text */
+    --text: #fafafa;
+    --text-muted: #a1a1aa;
 
-    --accent: #5aa2ff;
-    --accent-hover: #7db6ff;
-    --accent-fg: #06121f;
-    --focus-ring: #5aa2ff;
-  --qr-bg: #ffffff;
-  --qr-fg: #000000;
+    /* Accent: links, the primary action, the focus ring */
+    --accent: #818cf8;
+    --accent-hover: #a5b4fc;
+    --accent-fg: #10101a;
 
-    --ok-bg: #14261a;
-    --ok-fg: #7fd68a;
-    --warn-bg: #2a2210;
-    --warn-fg: #f0c060;
-    --err-bg: #2c1516;
-    --err-fg: #ff8f8f;
-    --info-bg: #122238;
-    --info-fg: #8cc0ff;
+    /* Focus: --ring is the ring, --focus-ring its alias */
+    --focus-ring: #818cf8;
+    --ring: #818cf8;
 
-    --pre-bg: #0a0c0e;
-    --pre-fg: #dfe3e8;
+    /* The sidebar is dark in both themes — it has its own tokens */
+    --sidebar-bg: #09090b;
+    --sidebar-fg: #fafafa;
+    --sidebar-muted: #a1a1aa;
+    --sidebar-border: #27272a;
+    --sidebar-active-bg: #4f46e5;
+    --sidebar-active-fg: #ffffff;
 
-    --chart-cpu: #7fd68a;
-    --chart-mem: #8cc0ff;
-    --chart-disk: #f0c060;
-    --chart-load: #ff8f8f;
+    /* Status: text and border on the tinted surface */
+    --ok-bg: #0f2e17;
+    --ok-fg: #86efac;
+    --warn-bg: #2e2410;
+    --warn-fg: #fcd34d;
+    --err-bg: #2e1416;
+    --err-fg: #fca5a5;
+    --info-bg: #101c33;
+    --info-fg: #93c5fd;
+
+    /* Log output (a dark terminal in both themes) */
+    --pre-bg: #09090b;
+    --pre-fg: #e4e4e7;
+
+    /* Chart series */
+    --chart-cpu: #86efac;
+    --chart-mem: #93c5fd;
+    --chart-disk: #fcd34d;
+    --chart-load: #fca5a5;
+
+    /* The TOTP code: always dark on light, a scanner needs the contrast */
+    --qr-bg: #ffffff;
+    --qr-fg: #000000;
+
+    /* The single shadow tint — the only shadow of the system */
+    --shadow-color: #0f172a;
   }
 }
 
-* { box-sizing: border-box; }
+/* ------------------------------------------------------------------ base -- */
 
-body {
-  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
-  color: var(--text);
-  background: var(--bg);
-  margin: 0 auto;
-  max-width: 64rem;
-  padding: 0 1rem 3rem;
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
 }
 
-body.narrow { max-width: 30rem; padding-top: 3rem; }
+/* The hidden attribute wins over every display rule of the system: the menu
+   button and the collapsed navigation depend on it. */
+[hidden] {
+  display: none;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 15px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+/* The standalone pages (login, setup, error) stand centred in a narrow
+   column — the dashboard shell does not apply to them. */
+body.narrow {
+  max-width: 26rem;
+  margin: 0 auto;
+  padding: 14vh 1rem 3rem;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  margin: 1.5rem 0 .6rem;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -.015em;
+}
+
+h1 {
+  font-size: 1.55rem;
+  letter-spacing: -.025em;
+}
+
+h2 {
+  font-size: 1.2rem;
+}
+
+h3 {
+  font-size: 1rem;
+}
+
+h4 {
+  font-size: .9rem;
+}
+
+p {
+  margin: 0 0 1rem;
+}
+
+a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: .15em;
+}
+
+a:hover {
+  color: var(--accent-hover);
+}
+
+hr {
+  height: 0;
+  margin: 1.5rem 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+small {
+  font-size: .8rem;
+}
+
+strong {
+  font-weight: 600;
+}
 
 /* Skip link: off-screen until it has the focus. */
 .skip {
@@ -149,160 +304,84 @@ body.narrow { max-width: 30rem; padding-top: 3rem; }
   width: 1px;
   height: 1px;
   margin: -1px;
+  padding: 0;
   overflow: hidden;
   clip-path: inset(50%);
   white-space: nowrap;
 }
+
 .skip:focus {
   position: fixed;
-  top: .5rem;
-  left: .5rem;
-  z-index: 10;
+  top: .75rem;
+  left: .75rem;
+  z-index: 100;
   width: auto;
   height: auto;
   margin: 0;
   overflow: visible;
   clip-path: none;
-  padding: .35rem .8rem;
+  padding: .5rem .9rem;
   background: var(--surface);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-md);
+  box-shadow: 0 .5rem 1.5rem var(--shadow-color);
   color: var(--accent);
+  font-weight: 600;
+  text-decoration: none;
 }
 
 /* Focus: a visible ring for every focusable element — never removed. */
 :focus-visible {
-  outline: 2px solid var(--focus-ring);
+  outline: 2px solid var(--ring);
   outline-offset: 2px;
 }
 
-h1 { font-size: 1.4rem; margin: 1rem 0 .5rem; }
-h2 { font-size: 1.1rem; margin: 1.25rem 0 .5rem; }
-
-header.top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: .5rem 1rem;
-  border-bottom: 1px solid var(--border);
-  padding: .75rem 0 .5rem;
+code {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: .05rem .3rem;
+  font-size: .85em;
 }
 
-/* From tablet width up the header stays visible while scrolling; the
-   scroll margin keeps focused content out from under it. */
-@media (min-width: 48rem) {
-  header.top { position: sticky; top: 0; z-index: 10; background: var(--bg); }
-  main, h1, h2, h3, .table-scroll[tabindex="0"] { scroll-margin-top: 4.5rem; }
+pre {
+  margin: 0 0 1rem;
+  padding: .9rem 1rem;
+  background: var(--pre-bg);
+  color: var(--pre-fg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: .82rem;
+  line-height: 1.55;
+  overflow-x: auto;
 }
 
-p.brand { font-weight: 700; margin: 0; letter-spacing: .03em; }
-
-nav.main { padding: .5rem 0; border-bottom: 1px solid var(--border); }
-nav.main a, nav.hosts a { margin-right: .9rem; color: var(--accent); }
-nav.hosts { display: inline; }
-
-nav.main a[aria-current="page"] {
-  color: var(--text);
-  font-weight: 600;
-  text-decoration-thickness: 2px;
-  text-underline-offset: .2em;
-}
-
-/* Breadcrumb trail under the main navigation. */
-nav.crumbs { padding: .5rem 0 0; font-size: .9rem; color: var(--text-muted); }
-nav.crumbs ol {
-  display: flex;
-  flex-wrap: wrap;
-  gap: .25rem .5rem;
-  list-style: none;
-  margin: 0;
+pre code {
+  background: none;
+  border: 0;
   padding: 0;
 }
-nav.crumbs li + li::before { content: "›"; margin-right: .5rem; }
-nav.crumbs [aria-current="location"] { color: var(--text); font-weight: 600; }
 
-/* Collapsible guidance (stage 4): native disclosure, open by default. */
-details.instructions { margin: .5rem 0 1rem; }
-details.instructions summary { font-weight: 600; cursor: pointer; padding: .35rem 0; }
-
-/* The menu button of narrow viewports: app.js shows it and collapses the
-   navigation; without JavaScript it stays hidden and the navigation open. */
-.menu-toggle { margin-left: auto; }
-
-@media (max-width: 63.99rem) {
-  form.theme { margin: 0; }
-  nav.main a { display: block; padding: .5rem 0; }
-  nav.main form.inline { display: block; margin: .5rem 0; }
+/* Log output: the wrapper scrolls sideways (app.js turns it into a
+   focusable region while it overflows); the <pre> itself stays <pre>. */
+.log-scroll {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--pre-bg);
 }
 
-footer.foot { color: var(--text-muted); font-size: .85rem; margin-top: 2rem; }
-
-form { margin: .5rem 0; max-width: 28rem; }
-form.inline { display: inline; max-width: none; }
-form.inline button { padding: 0; }
-
-/* Theme switch (Hell/Dunkel/System): three submit buttons, the chosen one
-   is pressed. */
-form.theme { display: inline-flex; gap: .25rem; margin: 0 0 0 auto; max-width: none; }
-form.theme button[aria-pressed="true"] {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-fg);
+.log-scroll > pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  overflow-x: visible;
 }
 
-label { display: block; margin: .5rem 0; }
-label input {
-  display: block;
-  width: 100%;
-  padding: .35rem .5rem;
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
-  color: var(--text);
-  font: inherit;
-}
-
-label select, label textarea {
-  display: block;
-  width: 100%;
-  padding: .35rem .5rem;
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
-  color: var(--text);
-  font: inherit;
-}
-
-button, .linklike {
-  font: inherit;
-  padding: .35rem .8rem;
-  border: 1px solid var(--border-strong);
-  background: var(--surface-2);
-  cursor: pointer;
-}
-button:hover { background: var(--surface-3); }
-
-/* Variants: the main action of a form (primary) and destructive actions
-   (danger). */
-button.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-fg);
-}
-button.primary:hover {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
-}
-button.danger { border-color: var(--err-fg); color: var(--err-fg); }
-button.danger:hover { background: var(--err-bg); }
-
-button.linklike {
-  border: none;
-  background: none;
-  color: var(--accent);
-  text-decoration: underline;
-}
-
-/* Wide tables scroll sideways inside their wrapper; the caption names the
-   table for assistive technology (the heading above says the same). */
-.table-scroll { overflow-x: auto; }
+/* The caption names the table for assistive technology (the heading above
+   says the same) — it stays out of sight. */
 caption {
   position: absolute;
   width: 1px;
@@ -314,155 +393,300 @@ caption {
   white-space: nowrap;
 }
 
-table {
-  border-collapse: collapse;
+/* --------------------------------------------------------------- tables -- */
+
+/* shadcn table: a small uppercase head row, hairline separators, a soft
+   row hover. The wrapper carries the border, the table the rows. The
+   class .table is the same styling for a table that carries it. */
+table,
+.table {
   width: 100%;
-  margin: .5rem 0;
-  font-size: .92rem;
+  border-collapse: separate;
+  border-spacing: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  font-size: .9rem;
 }
-th, td {
+
+th,
+td {
+  padding: .55rem .8rem;
   text-align: left;
-  border-bottom: 1px solid var(--border);
-  padding: .35rem .5rem;
   vertical-align: top;
 }
-th { color: var(--text-muted); font-weight: 600; }
 
-pre {
-  background: var(--pre-bg);
-  color: var(--pre-fg);
-  padding: .75rem;
-  overflow-x: auto;
-  font-size: .85rem;
-}
-
-/* Log output: the wrapper scrolls sideways (app.js turns it into a
-   focusable region while it overflows); the <pre> itself stays <pre>. */
-.log-scroll { overflow-x: auto; }
-.log-scroll > pre { overflow-x: visible; }
-
-code {
+th {
   background: var(--surface-2);
-  padding: .05rem .25rem;
-  font-size: .9em;
+  color: var(--text-muted);
+  font-size: .72rem;
+  font-weight: 600;
+  letter-spacing: .07em;
+  text-transform: uppercase;
+  white-space: nowrap;
 }
 
-.flash { padding: .5rem .75rem; margin: .75rem 0; border: 1px solid var(--border); }
-.flash.ok { background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-fg); }
-.flash.error { background: var(--err-bg); color: var(--err-fg); border-color: var(--err-fg); }
-.flash.info { background: var(--info-bg); color: var(--info-fg); border-color: var(--info-fg); }
-
-.banner.warning {
-  background: var(--warn-bg);
-  color: var(--warn-fg);
-  border: 1px solid var(--warn-fg);
-  padding: .6rem .75rem;
-  margin: .75rem 0;
+thead th:first-child {
+  border-top-left-radius: var(--radius-lg);
 }
-.banner.warning p { margin: .15rem 0; }
 
-.badge {
+thead th:last-child {
+  border-top-right-radius: var(--radius-lg);
+}
+
+thead th {
+  border-bottom: 1px solid var(--border);
+}
+
+tbody td {
+  border-bottom: 1px solid var(--border);
+}
+
+tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+tbody tr:hover td {
+  background: var(--surface-2);
+}
+
+/* Wide tables scroll sideways inside their wrapper. */
+.table-scroll {
+  overflow-x: auto;
+  margin: 0 0 1.25rem;
+}
+
+/* ---------------------------------------------------------------- forms -- */
+
+form {
+  margin: 0 0 1.25rem;
+  max-width: 32rem;
+}
+
+form.inline {
+  display: inline;
+  max-width: none;
+  margin: 0;
+}
+
+/* The compact controls of the inline action forms inside the tables. */
+form.inline label {
   display: inline-block;
-  font-size: .78rem;
-  padding: .1rem .45rem;
-  border: 1px solid var(--text-muted);
+  margin: 0 .5rem 0 0;
+}
+
+form.inline label input {
+  display: inline-block;
+  width: 10rem;
+}
+
+label {
+  display: block;
+  margin: .85rem 0 .25rem;
+  font-size: .875rem;
+  font-weight: 500;
+}
+
+input,
+select,
+textarea {
+  font: inherit;
+  color: var(--text);
+}
+
+input:not([type="hidden"]),
+select,
+textarea {
+  display: block;
+  width: 100%;
+  padding: .45rem .65rem;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+}
+
+textarea {
+  min-height: 6rem;
+  resize: vertical;
+}
+
+input::placeholder,
+textarea::placeholder {
   color: var(--text-muted);
 }
 
-/* A one-time secret (a new token, an enrollment token, a generated access
-   password): shown exactly once, in the page of the redirect target. */
-section.oneshot {
-  border: 1px solid var(--warn-fg);
+input:focus,
+select:focus,
+textarea:focus {
+  border-color: var(--accent);
+}
+
+/* -------------------------------------------------------------- buttons -- */
+
+/* The base look comes from the element: a destructive button is written
+   <button type="submit" class="danger">, never <button class="btn danger">.
+   The variants below repeat in components.css — keep both in sync. */
+button,
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .4rem;
+  min-height: 2.25rem;
+  padding: .35rem .85rem;
+  font: inherit;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  text-decoration: none;
+  transition: background-color .15s ease, border-color .15s ease, color .15s ease;
+}
+
+button:hover,
+.btn:hover {
+  background: var(--surface-2);
+}
+
+button:active,
+.btn:active {
+  background: var(--surface-3);
+}
+
+button:disabled,
+.btn:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+
+/* Variants: the main action of a form (primary), a quiet action (outline
+   and ghost) and destructive actions (danger). */
+button.primary,
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+button.primary:hover,
+.btn.primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+button.outline,
+.btn.outline {
+  background: var(--surface);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+button.outline:hover,
+.btn.outline:hover {
+  background: var(--surface-2);
+}
+
+button.ghost,
+.btn.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+}
+
+button.ghost:hover,
+.btn.ghost:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+button.danger,
+.btn.danger {
+  background: var(--surface);
+  border-color: var(--err-fg);
+  color: var(--err-fg);
+}
+
+button.danger:hover,
+.btn.danger:hover {
+  background: var(--err-bg);
+}
+
+button.linklike,
+.btn.linklike,
+.linklike {
+  min-height: 0;
+  padding: 0;
+  background: transparent;
+  border-color: transparent;
+  color: var(--accent);
+  font-weight: 400;
+  text-decoration: underline;
+  text-underline-offset: .15em;
+}
+
+button.linklike:hover,
+.btn.linklike:hover,
+.linklike:hover {
+  background: transparent;
+  color: var(--accent-hover);
+}
+
+/* ------------------------------------------------------------- messages -- */
+
+/* The flash box stays where it is without JavaScript; app.js lifts it
+   into the toast layer (components.css). */
+.flash {
+  padding: .6rem .9rem;
+  margin: 0 0 1rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: var(--radius-sm);
+}
+
+.flash.ok {
+  background: var(--ok-bg);
+  color: var(--ok-fg);
+  border-color: var(--ok-fg);
+}
+
+.flash.error {
+  background: var(--err-bg);
+  color: var(--err-fg);
+  border-color: var(--err-fg);
+}
+
+.flash.info {
+  background: var(--info-bg);
+  color: var(--info-fg);
+  border-color: var(--info-fg);
+}
+
+.banner.warning {
+  padding: .7rem .9rem;
+  margin: 0 0 1.25rem;
   background: var(--warn-bg);
   color: var(--warn-fg);
-  padding: .6rem .75rem;
-  margin: .75rem 0;
-}
-section.oneshot h2 { margin: 0 0 .3rem; font-size: 1rem; }
-pre.oneshot {
-  background: var(--surface);
-  color: var(--text);
   border: 1px solid var(--warn-fg);
-  padding: .5rem;
-  overflow-x: auto;
-  white-space: pre-wrap;
-  word-break: break-all;
+  border-radius: var(--radius-sm);
 }
 
-/* Narrow viewports (stage 3): forms and controls in full width with
-   finger-sized targets (44 px), action tables as labelled cards, and long
-   content wrapping instead of scrolling the page sideways. The 1rem font
-   size of the fields stops mobile browsers from zooming on focus. */
-@media (max-width: 47.99rem) {
-  body { padding: 0 .75rem 3rem; }
+.banner.warning p {
+  margin: .15rem 0;
+}
 
-  form { max-width: none; }
-  form.inline { display: block; margin: .45rem 0; }
-  form.inline label { display: block; margin: .35rem 0; }
-  form.inline label input { display: block; width: 100%; }
-
-  input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]),
-  select, textarea {
-    min-height: 2.75rem;
-    padding: .45rem .6rem;
-    font-size: 1rem;
-  }
-  label input[type="checkbox"], label input[type="radio"] {
-    width: 1.25rem;
-    height: 1.25rem;
-    min-height: 0;
-  }
-  button { min-height: 2.75rem; padding: .5rem 1rem; }
-
-  nav.main a { padding: .7rem .25rem; }
-  nav.hosts a {
-    display: inline-flex;
-    align-items: center;
-    min-height: 2.75rem;
-    padding: 0 .25rem;
-  }
-
-  table.cards td { overflow-wrap: anywhere; }
-  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-
-  /* Action tables (class "cards") stack as labelled cards; the header row
-     is hidden visually (the caption stays the accessible name). */
-  table.cards thead {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    margin: -1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-  table.cards, table.cards tbody, table.cards tr, table.cards td {
-    display: block;
-    width: 100%;
-  }
-  table.cards tr {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: .6rem .9rem;
-    margin: 0 0 1rem;
-  }
-  table.cards td { border-bottom: none; padding: .45rem 0; }
-  table.cards td::before {
-    content: attr(data-label);
-    display: block;
-    color: var(--text-muted);
-    font-weight: 600;
-    font-size: .85rem;
-    margin-bottom: .1rem;
-  }
-  table.cards td:last-child {
-    border-top: 1px solid var(--border);
-    padding-top: .7rem;
-    margin-top: .3rem;
-  }
-  table.cards td:not([data-label])::before { content: none; }
-  table.cards td input:not([type="hidden"]) { width: 100%; }
+/* Form-level validation error of a page (the flash covers action errors). */
+.formerror {
+  padding: .6rem .9rem;
+  margin: 0 0 1.25rem;
+  background: var(--err-bg);
+  color: var(--err-fg);
+  border: 1px solid var(--err-fg);
+  border-radius: var(--radius-sm);
 }
 
 /* Inline hint or note (login, setup and the pages). */
@@ -470,6 +694,417 @@ pre.oneshot {
   color: var(--text-muted);
   font-size: .9rem;
   margin: .4rem 0;
+}
+
+/* Secondary text of a line (a branch, a slot, a hint). */
+p.muted,
+span.muted,
+td.muted,
+div.muted {
+  color: var(--text-muted);
+  font-size: .9rem;
+}
+
+/* --------------------------------------------------------------- badges -- */
+
+/* A pill badge: the state of a host, an environment, a certificate. */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  padding: .05rem .5rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: .75rem;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.badge.ok {
+  border-color: var(--ok-fg);
+  color: var(--ok-fg);
+  background: var(--ok-bg);
+}
+
+.badge.err {
+  border-color: var(--err-fg);
+  color: var(--err-fg);
+  background: var(--err-bg);
+}
+
+.badge.warn {
+  border-color: var(--warn-fg);
+  color: var(--warn-fg);
+  background: var(--warn-bg);
+}
+
+.badge.info {
+  border-color: var(--info-fg);
+  color: var(--info-fg);
+  background: var(--info-bg);
+}
+
+.badge.sm {
+  padding: 0 .4rem;
+  font-size: .68rem;
+}
+
+/* ------------------------------------------------------------ the shell -- */
+
+.app {
+  display: grid;
+  grid-template-columns: 16rem 1fr;
+  min-height: 100vh;
+}
+
+/* The sidebar is dark in both themes — it only ever uses the
+   --sidebar-* tokens (--text is dark in the light theme). */
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 1.1rem;
+  padding: 1.25rem 1rem;
+  background: var(--sidebar-bg);
+  color: var(--sidebar-fg);
+  border-right: 1px solid var(--sidebar-border);
+}
+
+.sidebar-brand {
+  margin: 0;
+  color: var(--sidebar-fg);
+  font-size: 1rem;
+  font-weight: 700;
+  letter-spacing: .14em;
+  text-transform: uppercase;
+}
+
+/* A labelled group of sidebar entries. */
+.sidebar-section {
+  display: flex;
+  flex-direction: column;
+  gap: .75rem;
+  margin: 0;
+  padding: .9rem 0 0;
+  border-top: 1px solid var(--sidebar-border);
+}
+
+/* As a label (a paragraph or a heading) it is a quiet uppercase line. */
+p.sidebar-section,
+h2.sidebar-section,
+h3.sidebar-section {
+  display: block;
+  padding: .9rem 0 .3rem;
+  color: var(--sidebar-muted);
+  font-size: .68rem;
+  font-weight: 600;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+}
+
+.sidebar a {
+  color: var(--sidebar-muted);
+  text-decoration: none;
+}
+
+.sidebar a:hover {
+  color: var(--sidebar-fg);
+}
+
+/* The navigation of the sidebar: a vertical list of quiet entries, the
+   current one filled. */
+.sidebar nav.main {
+  margin: 0;
+}
+
+.sidebar nav.main a {
+  display: block;
+  padding: .45rem .6rem;
+  border-radius: var(--radius-sm);
+  font-size: .9rem;
+}
+
+.sidebar nav.main a:hover {
+  background: var(--sidebar-border);
+  color: var(--sidebar-fg);
+}
+
+.sidebar nav.main a[aria-current="page"] {
+  background: var(--sidebar-active-bg);
+  color: var(--sidebar-active-fg);
+  font-weight: 600;
+}
+
+/* The host switcher: small chips. */
+.hosts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem;
+  margin: 0;
+}
+
+.hosts a {
+  display: inline-flex;
+  align-items: center;
+  padding: .2rem .6rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: .78rem;
+  text-decoration: none;
+}
+
+.hosts a:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+/* The host of the page is marked (aria-current). */
+.hosts a[aria-current] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+}
+
+.sidebar .hosts a {
+  background: transparent;
+  border-color: var(--sidebar-border);
+  color: var(--sidebar-muted);
+}
+
+.sidebar .hosts a:hover {
+  border-color: var(--sidebar-active-bg);
+  color: var(--sidebar-fg);
+}
+
+.sidebar .hosts a[aria-current] {
+  background: var(--sidebar-active-bg);
+  border-color: var(--sidebar-active-bg);
+  color: var(--sidebar-active-fg);
+}
+
+/* The wordmark of the legacy top bar (the sidebar carries .sidebar-brand). */
+.brand {
+  margin: 0;
+  font-weight: 700;
+  letter-spacing: .06em;
+}
+
+/* The theme switch (Hell/Dunkel/System): three submit buttons, the chosen
+   one is pressed. */
+.theme {
+  display: inline-flex;
+  gap: .15rem;
+  margin: 0;
+  max-width: none;
+  padding: .2rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.theme button {
+  min-height: 1.9rem;
+  padding: .2rem .55rem;
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+  font-size: .78rem;
+}
+
+.theme button:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.theme button[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+}
+
+/* In the sidebar the switch keeps to the --sidebar-* tokens. */
+.sidebar .theme {
+  width: 100%;
+  background: transparent;
+  border-color: var(--sidebar-border);
+}
+
+.sidebar .theme button {
+  flex: 1;
+  background: transparent;
+  border-color: transparent;
+  color: var(--sidebar-muted);
+}
+
+.sidebar .theme button:hover {
+  background: var(--sidebar-border);
+  color: var(--sidebar-fg);
+}
+
+.sidebar .theme button[aria-pressed="true"] {
+  background: var(--sidebar-active-bg);
+  border-color: var(--sidebar-active-bg);
+  color: var(--sidebar-active-fg);
+}
+
+/* The logout of the sidebar stands left like every other entry. */
+.sidebar .linklike {
+  justify-content: flex-start;
+}
+
+/* The right column: header, main and footer. */
+.content {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 0 clamp(1rem, 2.5vw, 2.25rem) 3rem;
+  background: radial-gradient(90rem 30rem at 50% -18rem, var(--surface-2), var(--bg) 70%);
+}
+
+.content > main {
+  width: 100%;
+  max-width: 78rem;
+}
+
+/* The header of the content column: the breadcrumb trail and the menu
+   button of narrow viewports. */
+.top {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: .75rem 1rem;
+  flex-wrap: wrap;
+  width: 100%;
+  max-width: 78rem;
+  margin: 0 0 1.25rem;
+  padding: .75rem 0;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+
+/* The breadcrumb trail. */
+.crumbs {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: .8rem;
+  color: var(--text-muted);
+}
+
+.crumbs ol {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .35rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.crumbs li + li::before {
+  content: "›";
+  margin-right: .35rem;
+  color: var(--border-strong);
+}
+
+.crumbs a {
+  color: var(--text-muted);
+  text-decoration: none;
+}
+
+.crumbs a:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.crumbs [aria-current="location"] {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* The menu button of narrow viewports: app.js shows it and collapses the
+   navigation; without JavaScript it stays hidden and the navigation open.
+   It stands left of the breadcrumb trail. */
+.menu-toggle {
+  margin-right: .35rem;
+}
+
+/* The footer of the content column. */
+.foot {
+  width: 100%;
+  max-width: 78rem;
+  margin-top: 2.5rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: .8rem;
+}
+
+.foot p {
+  margin: 0;
+}
+
+/* The legacy top bar (before the shell): the navigation stays in one row. */
+body > nav.main {
+  margin: 0 0 1rem;
+}
+
+body > nav.main a {
+  display: inline-block;
+  margin: 0 .9rem .25rem 0;
+  color: var(--accent);
+}
+
+body > nav.main a[aria-current="page"] {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* Collapsible guidance (stage 4): native disclosure, open by default. */
+details.instructions {
+  margin: .5rem 0 1rem;
+}
+
+details.instructions summary {
+  padding: .35rem 0;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* A one-time secret (a new token, an enrollment token, a generated access
+   password): shown exactly once, in the page of the redirect target. */
+.oneshot {
+  padding: .8rem 1rem;
+  margin: 0 0 1.25rem;
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border: 1px solid var(--warn-fg);
+  border-radius: var(--radius-md);
+}
+
+.oneshot h2 {
+  margin: 0 0 .3rem;
+  font-size: 1rem;
+}
+
+.oneshot pre,
+pre.oneshot {
+  margin: .5rem 0 0;
+  padding: .5rem .7rem;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--warn-fg);
+  border-radius: var(--radius-sm);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 
 /* The TOTP QR code (phase E): always dark on light — a scanner needs the
@@ -481,8 +1116,285 @@ pre.oneshot {
   padding: .5rem;
   background: var(--qr-bg);
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: var(--radius-md);
 }
+
 .totp-qr .m {
   fill: var(--qr-fg);
+}
+
+/* Server-rendered SVG charts: fluid width, readable height. */
+svg[role="img"] {
+  width: 100%;
+  height: auto;
+  max-width: 40rem;
+}
+
+/* Chart colours come from the theme's tokens — presentation attributes
+   cannot use CSS variables, so the template emits classes. */
+.chart-bg {
+  fill: var(--surface);
+}
+
+.chart-axis {
+  stroke: var(--border-strong);
+}
+
+.chart-grid {
+  stroke: var(--border);
+}
+
+.chart-series {
+  fill: none;
+  stroke-width: 1.5;
+}
+
+.chart-series.chart-cpu {
+  stroke: var(--chart-cpu);
+}
+
+.chart-series.chart-mem {
+  stroke: var(--chart-mem);
+}
+
+.chart-series.chart-disk {
+  stroke: var(--chart-disk);
+}
+
+.chart-series.chart-load {
+  stroke: var(--chart-load);
+}
+
+.chart-legend.chart-cpu {
+  fill: var(--chart-cpu);
+}
+
+.chart-legend.chart-mem {
+  fill: var(--chart-mem);
+}
+
+.chart-legend.chart-disk {
+  fill: var(--chart-disk);
+}
+
+.chart-legend.chart-load {
+  fill: var(--chart-load);
+}
+
+/* The legend as a readable list under the chart (readable at every width,
+   unlike text inside the scaled SVG). */
+.chart-legend-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .25rem 1rem;
+  list-style: none;
+  margin: .25rem 0 .5rem;
+  padding: 0;
+  font-size: .9rem;
+}
+
+.chart-legend-list li {
+  display: flex;
+  align-items: center;
+  gap: .4rem;
+}
+
+.chart-dot {
+  width: .7em;
+  height: .7em;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+
+.chart-legend-list li.chart-cpu {
+  color: var(--chart-cpu);
+}
+
+.chart-legend-list li.chart-mem {
+  color: var(--chart-mem);
+}
+
+.chart-legend-list li.chart-disk {
+  color: var(--chart-disk);
+}
+
+.chart-legend-list li.chart-load {
+  color: var(--chart-load);
+}
+
+/* ----------------------------------------------------------- responsive -- */
+
+/* From 64rem the sidebar stands next to the content and stays in sight
+   while the content scrolls. */
+@media (min-width: 64rem) {
+  .sidebar {
+    position: sticky;
+    top: 0;
+    align-self: start;
+    height: 100vh;
+    overflow-y: auto;
+  }
+}
+
+/* Below 64rem the sidebar becomes a drawer — but only when JavaScript is
+   active. Without it the sidebar stays in the flow, plainly visible, and
+   the whole dashboard works. */
+@media (max-width: 63.99rem) {
+  .app {
+    grid-template-columns: 1fr;
+  }
+
+  html.js .sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 40;
+    width: 16rem;
+    max-width: 85vw;
+    overflow-y: auto;
+    transform: translateX(-100%);
+    transition: transform .22s ease;
+  }
+
+  html.js .sidebar.sidebar-open {
+    transform: none;
+    box-shadow: 1rem 0 2rem var(--shadow-color);
+  }
+}
+
+/* Narrow viewports (stage 3): forms and controls in full width with
+   finger-sized targets (44 px), action tables as labelled cards, and long
+   content wrapping instead of scrolling the page sideways. The 1rem font
+   size of the fields stops mobile browsers from zooming on focus. */
+@media (max-width: 47.99rem) {
+  body.narrow {
+    padding: 3rem 1rem 2rem;
+  }
+
+  form {
+    max-width: none;
+  }
+
+  form.inline {
+    display: block;
+    margin: .45rem 0;
+  }
+
+  form.inline label {
+    display: block;
+    margin: .35rem 0;
+  }
+
+  form.inline label input {
+    display: block;
+    width: 100%;
+  }
+
+  input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]),
+  select,
+  textarea {
+    min-height: 2.75rem;
+    padding: .45rem .6rem;
+    font-size: 1rem;
+  }
+
+  label input[type="checkbox"],
+  label input[type="radio"] {
+    width: 1.25rem;
+    height: 1.25rem;
+    min-height: 0;
+  }
+
+  button {
+    min-height: 2.75rem;
+    padding: .5rem 1rem;
+  }
+
+  button.linklike,
+  .linklike {
+    min-height: 2.75rem;
+  }
+
+  .sidebar nav.main a {
+    padding: .6rem .6rem;
+  }
+
+  .hosts a {
+    min-height: 2.75rem;
+  }
+
+  table.cards td {
+    overflow-wrap: anywhere;
+  }
+
+  pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  /* Action tables (class "cards") stack as labelled cards; the header row
+     is hidden visually (the caption stays the accessible name). */
+  table.cards {
+    background: none;
+    border: 0;
+    border-radius: 0;
+  }
+
+  table.cards thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  table.cards,
+  table.cards tbody,
+  table.cards tr,
+  table.cards td {
+    display: block;
+    width: 100%;
+  }
+
+  table.cards tr {
+    margin: 0 0 1rem;
+    padding: .6rem .9rem;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+  }
+
+  table.cards td {
+    padding: .45rem 0;
+    border-bottom: 0;
+  }
+
+  table.cards td::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: .1rem;
+    color: var(--text-muted);
+    font-size: .72rem;
+    font-weight: 600;
+    letter-spacing: .07em;
+    text-transform: uppercase;
+  }
+
+  table.cards td:last-child {
+    margin-top: .3rem;
+    padding-top: .7rem;
+    border-top: 1px solid var(--border);
+  }
+
+  table.cards td:not([data-label])::before {
+    content: none;
+  }
+
+  table.cards td input:not([type="hidden"]) {
+    width: 100%;
+  }
 }

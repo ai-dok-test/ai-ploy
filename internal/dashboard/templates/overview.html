@@ -2,75 +2,127 @@
 {{define "content"}}
 <h1>Projekte – Host {{.HostID}}</h1>
 {{if .Data.Note}}<p class="flash info">{{.Data.Note}}</p>{{end}}
+<div class="grid">
 {{range .Data.Projects}}
-<section>
-  <h2><a href="{{.Base}}/projects/{{.Name}}">{{.Name}}</a> <span class="badge {{.StateClass}}">{{.State}}</span></h2>
-  <p class="muted">{{.RepoURL}} · Standard-Branch {{.DefaultBranch}} · Compose {{.ComposePath}}</p>
-  <div class="table-scroll">
-  <table class="cards">
-    <caption>Umgebungen von {{.Name}}</caption>
-    <thead>
-      <tr><th scope="col">Umgebung</th><th scope="col">Status</th><th scope="col">URL</th><th scope="col">Ref / SHA</th><th scope="col">Drift</th><th scope="col">Letzter Fehler</th><th scope="col">Aktionen</th></tr>
-    </thead>
-    <tbody>
-      {{if not .Envs}}<tr><td colspan="7">Keine Umgebungen.</td></tr>{{end}}
+<article class="card">
+  <header class="card-header">
+    <h2 class="card-title"><a href="{{.Base}}/projects/{{.Name}}">{{.Name}}</a></h2>
+    <span class="badge {{.StateClass}}">{{.State}}</span>
+  </header>
+  <div class="card-body">
+    <p class="muted">{{.RepoURL}} · Standard-Branch {{.DefaultBranch}} · Compose {{.ComposePath}}</p>
+    {{if not .Envs}}
+    <p class="empty-state">Keine Umgebungen.</p>
+    {{else}}
+    <ul class="env-list">
       {{range .Envs}}
-      <tr>
-        <td data-label="Umgebung"><a href="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}">{{.Label}}</a>{{if .Branch}} <span class="muted">{{.Branch}}</span>{{end}}</td>
-        <td data-label="Status"><span class="badge {{.StateClass}}">{{.State}}</span>{{if .Slot}} <span class="muted">Slot {{.Slot}}</span>{{end}}{{if .IsProduction}}{{if .UpdateAvailable}} <span class="badge warn">Update verfügbar</span>{{end}}{{end}}</td>
-        <td data-label="URL">{{if .URL}}<a href="{{.URL}}">{{.URL}}</a>{{else}}–{{end}}</td>
-        <td data-label="Ref / SHA">{{if .CurrentSHA}}<span class="muted">{{.CurrentRef}}</span> <code>{{.CurrentSHA}}</code>{{else}}–{{end}}{{if .DesiredSHA}} → <span class="muted">{{.DesiredRef}}</span> <code>{{.DesiredSHA}}</code>{{end}}</td>
-        <td data-label="Drift">{{if .Drift}}<span class="badge warn">Drift</span>{{else}}–{{end}}</td>
-        <td data-label="Letzter Fehler">{{if .LastErrorCode}}<code>{{.LastErrorCode}}</code> {{.LastErrorMessage}}{{else}}–{{end}}</td>
-        <td>
-          {{if .CanDeploy}}
-          <form class="inline" method="post" action="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}/deploy">
+      <li class="env-item">
+        <div class="env-row">
+          <div class="env-main">
+            <a class="env-name" href="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}">{{.Label}}</a>
+            <span class="badge {{.StateClass}}">{{.State}}</span>
+            {{if .Slot}}<span class="muted">Slot {{.Slot}}</span>{{end}}
+            {{if .IsProduction}}{{if .UpdateAvailable}} <span class="badge warn">Update verfügbar</span>{{end}}{{end}}
+          </div>
+          <div class="env-meta">
+            <span class="env-url">{{if .URL}}<a href="{{.URL}}">{{.URL}}</a>{{else}}–{{end}}</span>
+            <span class="env-ref">{{if .CurrentSHA}}<span class="muted">{{.CurrentRef}}</span> <code>{{.CurrentSHA}}</code>{{else}}–{{end}}{{if .DesiredSHA}} → <span class="muted">{{.DesiredRef}}</span> <code>{{.DesiredSHA}}</code>{{end}}</span>
+            <span class="env-drift">{{if .Drift}}<span class="badge warn">Drift</span>{{else}}–{{end}}</span>
+            <span class="env-error">{{if .LastErrorCode}}<code>{{.LastErrorCode}}</code> {{.LastErrorMessage}}{{else}}–{{end}}</span>
+          </div>
+          <details class="menu">
+            <summary class="menu-trigger" aria-label="Aktionen für {{.Label}}">⋯</summary>
+            <div class="menu-items">
+              {{if .CanDeploy}}
+              <form class="menu-item" method="post" action="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}/deploy">
+                <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+                <label>Ref <input type="text" name="ref" value="{{$.Val "ref" ""}}"></label>
+                <button type="submit">Deployen</button>
+              </form>
+              {{end}}
+              {{if .CanTrigger}}
+              <form class="menu-item" method="post" action="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}/deploy">
+                <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+                <button type="submit">Auslösen</button>
+              </form>
+              {{end}}
+              <form class="menu-item" method="post" action="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}/rollback">
+                <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+                <button type="submit">Zurücksetzen</button>
+              </form>
+              {{if .RunningDeployment}}
+              <form class="menu-item" method="post" action="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}/cancel">
+                <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+                <input type="hidden" name="deployment" value="{{.RunningDeployment}}">
+                <button type="submit">Abbrechen</button>
+              </form>
+              {{end}}
+              {{if .DestroyConfirm}}
+              <button type="button" class="danger" data-dialog-open="destroy-{{.Project}}-{{.Name}}">Zerstören</button>
+              {{end}}
+            </div>
+          </details>
+        </div>
+        {{if .DestroyConfirm}}
+        <dialog class="dialog" id="destroy-{{.Project}}-{{.Name}}">
+          <form method="post" action="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}/destroy">
             <input type="hidden" name="_csrf" value="{{$.CSRF}}">
-            <label>Ref <input type="text" name="ref" value="{{$.Val "ref" ""}}"></label>
-            <button type="submit">Deployen</button>
+            <div class="dialog-header">
+              <h3 class="dialog-title">Umgebung {{.Label}} zerstören</h3>
+            </div>
+            <div class="dialog-body">
+              <p>Die Umgebung {{.Label}} von {{.Project}} wird zerstört. Diese Aktion ist nicht umkehrbar.</p>
+              <label>Namen bestätigen <input type="text" name="confirm"></label>
+            </div>
+            <div class="dialog-footer">
+              <button type="button" class="outline" data-dialog-close>Abbrechen</button>
+              <button type="submit" class="danger">Zerstören</button>
+            </div>
           </form>
-          {{end}}
-          {{if .CanTrigger}}
-          <form class="inline" method="post" action="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}/deploy">
+        </dialog>
+        <noscript>
+          <form class="menu-item" method="post" action="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}/destroy">
             <input type="hidden" name="_csrf" value="{{$.CSRF}}">
-            <button type="submit">Auslösen</button>
-          </form>
-          {{end}}
-          <form class="inline" method="post" action="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}/rollback">
-            <input type="hidden" name="_csrf" value="{{$.CSRF}}">
-            <button type="submit">Zurücksetzen</button>
-          </form>
-          {{if .RunningDeployment}}
-          <form class="inline" method="post" action="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}/cancel">
-            <input type="hidden" name="_csrf" value="{{$.CSRF}}">
-            <input type="hidden" name="deployment" value="{{.RunningDeployment}}">
-            <button type="submit">Abbrechen</button>
-          </form>
-          {{end}}
-          <form class="inline" method="post" action="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}/destroy">
-            <input type="hidden" name="_csrf" value="{{$.CSRF}}">
-            {{if .DestroyConfirm}}<label>Namen bestätigen <input type="text" name="confirm"></label>{{end}}
+            <label>Namen bestätigen <input type="text" name="confirm"></label>
             <button type="submit" class="danger">Zerstören</button>
           </form>
-        </td>
-      </tr>
+        </noscript>
+        {{end}}
+      </li>
       {{end}}
-    </tbody>
-  </table>
+    </ul>
+    {{end}}
   </div>
-</section>
+</article>
 {{else}}
-<p>Keine Projekte auf diesem Host.</p>
+<p class="empty-state">Keine Projekte auf diesem Host.</p>
 {{end}}
-<section>
-  <h2>Projekt anlegen</h2>
-  <form method="post" action="{{.Data.Base}}/projects">
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <label>Name <input type="text" name="name" value="{{$.Val "name" ""}}" required pattern="[a-z0-9]([a-z0-9-]*[a-z0-9])?"></label>
-    <label>Repository (repo_url) <input type="text" name="repo_url" value="{{$.Val "repo_url" ""}}" required></label>
-    <label>Standard-Branch <input type="text" name="default_branch" value="{{$.Val "default_branch" ""}}"></label>
-    <label>Compose-Pfad <input type="text" name="compose_path" value="{{$.Val "compose_path" ""}}"></label>
-    <button type="submit" class="primary">Anlegen</button>
-  </form>
+</div>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Projekt anlegen</h2>
+  </header>
+  <div class="card-body">
+    <form method="post" action="{{.Data.Base}}/projects">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <div class="field">
+        <label class="field-label" for="new-project-name">Name</label>
+        <input id="new-project-name" type="text" name="name" value="{{$.Val "name" ""}}" required pattern="[a-z0-9]([a-z0-9-]*[a-z0-9])?">
+      </div>
+      <div class="field">
+        <label class="field-label" for="new-project-repo">Repository (repo_url)</label>
+        <input id="new-project-repo" type="text" name="repo_url" value="{{$.Val "repo_url" ""}}" required>
+      </div>
+      <div class="field">
+        <label class="field-label" for="new-project-branch">Standard-Branch</label>
+        <input id="new-project-branch" type="text" name="default_branch" value="{{$.Val "default_branch" ""}}">
+      </div>
+      <div class="field">
+        <label class="field-label" for="new-project-compose">Compose-Pfad</label>
+        <input id="new-project-compose" type="text" name="compose_path" value="{{$.Val "compose_path" ""}}">
+      </div>
+      <button type="submit" class="primary">Anlegen</button>
+    </form>
+  </div>
 </section>
 {{end}}

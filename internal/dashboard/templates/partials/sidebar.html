@@ -1,0 +1,22 @@
+{{define "sidebar"}}
+<p class="sidebar-brand">ai-ploy</p>
+{{template "hostswitcher" .}}
+<nav class="main" id="main-nav" aria-label="Hauptnavigation">
+  {{range .Nav}}<a href="{{.Path}}"{{if .Current}} aria-current="page"{{end}}>{{.Label}}</a>{{end}}
+</nav>
+<div class="sidebar-section">
+  <form method="post" action="/theme" class="theme" role="group" aria-label="Farbschema">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <input type="hidden" name="return_to" value="{{.ReturnTo}}">
+    <button type="submit" name="theme" value="light" aria-pressed="{{if eq .Theme "light"}}true{{else}}false{{end}}">Hell</button>
+    <button type="submit" name="theme" value="dark" aria-pressed="{{if eq .Theme "dark"}}true{{else}}false{{end}}">Dunkel</button>
+    <button type="submit" name="theme" value="system" aria-pressed="{{if eq .Theme "system"}}true{{else}}false{{end}}">System</button>
+  </form>
+  {{if .Auth}}
+  <form method="post" action="/logout" class="inline">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <button type="submit" class="linklike">Abmelden</button>
+  </form>
+  {{end}}
+</div>
+{{end}}

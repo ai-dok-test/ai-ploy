@@ -1,3 +1,3 @@
 {{define "hostswitcher"}}{{if .Auth}}<nav class="hosts" aria-label="Hosts">
-{{range .Hosts}}<a href="/hosts/{{.ID}}">{{.Name}}</a>{{end}}
+{{range .Hosts}}<a href="/hosts/{{.ID}}"{{if eq .ID $.HostID}} aria-current="true"{{end}}>{{.Name}}</a>{{end}}
 </nav>{{end}}{{end}}
