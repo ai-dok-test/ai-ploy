@@ -16,6 +16,7 @@
 | [`plan/phaseC.md`](plan/phaseC.md) | Phase C: hardening, validator in Go, mTLS — spikes, decisions, results |
 | [`plan/phaseD.md`](plan/phaseD.md) | Phase D: dashboard, production, settings, attached hosts — spikes, decisions, passes, results (2026-12-22, browser setup 2026-12-23) |
 | [`plan/phaseE.md`](plan/phaseE.md) | Phase E (2026-12-23): TOTP instead of the browser PKCS#12, dashboard without `client_auth`, bundled agent setup, certificate default lifetime 8760 h |
+| [`plan/dashboard-redesign.md`](plan/dashboard-redesign.md) | Redesign of the dashboard: shadcn-style identity look (dark sidebar, accent, cards), interaction layer (dropdown, dialog, tabs, toast) — five commits, C1 with the overview first |
 | [`intent/totp-dashboard.md`](intent/totp-dashboard.md) | Operator decision of 2026-12-23: dashboard sign-in with password + TOTP, mTLS for agents/servers unchanged |
 | [`intent/dashboard.md`](intent/dashboard.md) | Confirmed intent of 2026-12-22: operable operator panel under `ai-ploy.<domain>` (interview) |
 | [`spec/07-dashboard.md`](spec/07-dashboard.md) | Dashboard and operator API: login, pages, settings and guarded switch, production, logs, metrics, attached hosts (implemented 2026-12-22; manifest registration open, S-D1) |
