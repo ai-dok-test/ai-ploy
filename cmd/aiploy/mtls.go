@@ -40,6 +40,8 @@ func runMTLS(args []string) int {
 		return mtlsList(args[1:])
 	case "revoke":
 		return mtlsRevoke(args[1:])
+	case "export-p12":
+		return mtlsExportP12(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "fehler: unknown mtls command %q\n", args[0])
 		mtlsUsage()
@@ -52,7 +54,9 @@ func mtlsUsage() {
   aiploy mtls enroll --enroll-token-file F [--label L] [--enroll-url URL]
   aiploy mtls enroll-token --token-id tok_x [--label L] [--ttl-minutes N]
   aiploy mtls list
-  aiploy mtls revoke <serial>`)
+  aiploy mtls revoke <serial>
+  aiploy mtls export-p12 [--cert F] [--key F] [--out dashboard.p12] [--name N] --password-file F
+      (the browser bundle of the enrolled certificate; import it, then delete it)`)
 }
 
 // mtlsEnroll generates a key locally (inside client.Enroll — the key never

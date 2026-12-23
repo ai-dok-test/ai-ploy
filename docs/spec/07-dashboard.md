@@ -511,8 +511,10 @@ With `exposure: public` the dashboard site gets the same `client_auth` block as
 (as for the API). The operator's browser therefore needs a client certificate in
 addition to the password: mint an enrollment token (dashboard or
 `aiploy mtls enroll-token`), enroll on the operator's machine (`aiploy mtls enroll`),
-import key and certificate into the browser as PKCS#12 (`openssl pkcs12 -export`;
-runbook). This step is manual in this version.
+import key and certificate into the browser as PKCS#12 (`aiploy mtls export-p12
+--password-file F`, or `openssl pkcs12 -export -keypbe PBE-SHA1-3DES -certpbe
+PBE-SHA1-3DES -macalg sha1` by hand — the OpenSSL 3 default encryption is refused by iOS,
+iPadOS, older macOS and older Windows; runbook). This step is manual in this version.
 
 ### 7.3 Residual risks (accepted)
 

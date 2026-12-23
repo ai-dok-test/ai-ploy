@@ -465,10 +465,26 @@ addition to the password. Mint an enrollment token (dashboard or
 browser by hand:
 
 ```bash
-openssl pkcs12 -export -out dashboard.p12 \
-  -inkey ~/.config/aiploy/client.key -in ~/.config/aiploy/client.crt
-# import dashboard.p12 in the browser (certificates → personal), then delete it
+# the import password in a file only you can read (at least one character;
+# iOS and Windows refuse a bundle without a password)
+umask 077; printf '%s\n' 'the-import-password' > ~/.aiploy-p12-pass
+aiploy mtls export-p12 --password-file ~/.aiploy-p12-pass   # writes dashboard.p12 (0600)
+rm ~/.aiploy-p12-pass
+# or by hand with openssl — with these algorithms: OpenSSL 3 encrypts PKCS#12
+# with AES-256/PBKDF2 by default, which iOS, iPadOS, older macOS and older
+# Windows refuse ("Ungültiges Profil" or a wrong-password message)
+openssl pkcs12 -export -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 \
+  -out dashboard.p12 -inkey ~/.config/aiploy/config.key -in ~/.config/aiploy/config.crt
+# import dashboard.p12 in the browser or the system key store (certificates →
+# personal), then delete the bundle and the password file
 ```
+
+`aiploy mtls enroll` writes the pair next to the client configuration
+(`config.crt`, `config.key`). The bundle is a transport file: it carries the
+private key in the oldest still supported encryption, which is why it is
+written 0600, protected by the import password and deleted right after the
+import. A `.crt` file alone is not enough — the browser needs key and
+certificate together (the PKCS#12 bundle).
 
 The guarded switch refuses `exposure: public` until at least one client
 certificate is enrolled (`409 client_certificate_missing`). ACME stays

@@ -47,6 +47,11 @@
     <li>Das Secret in eine Datei legen (Mode 0600).</li>
   </ol>
   <pre>aiploy mtls enroll --enroll-token-file &lt;datei&gt; [--label operator-laptop]</pre>
-  <p>Das Kommando erzeugt Schlüssel und Zertifikat für den Browser (Import als PKCS#12, siehe Runbook). Die Erneuerung läuft später mit <code>aiploy mtls renew</code>.</p>
+  <p>Das Kommando erzeugt Schlüssel und Zertifikat für den Browser. Für den Import ein PKCS#12-Bündel bauen (Passwortdatei 0600, mindestens ein Zeichen), dann im Browser oder Systemschlüsselbund importieren und die Datei danach löschen:</p>
+  <pre>aiploy mtls export-p12 --password-file &lt;datei mit dem Import-Passwort&gt;   # erzeugt dashboard.p12</pre>
+  <p>Von Hand geht es nur mit diesen Algorithmen (der OpenSSL-3-Standard AES/PBKDF2 wird von iOS, iPadOS, älterem macOS und älterem Windows mit „ungültiges Profil" abgelehnt):</p>
+  <pre>openssl pkcs12 -export -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 \
+  -out dashboard.p12 -inkey ~/.config/aiploy/config.key -in ~/.config/aiploy/config.crt</pre>
+  <p>Die Erneuerung läuft später mit <code>aiploy mtls renew</code>.</p>
 </section>
 {{end}}
