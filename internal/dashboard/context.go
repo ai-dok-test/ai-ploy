@@ -266,7 +266,7 @@ func (cx *Context) handleUnauthorized(status int, body []byte) error {
 func (cx *Context) endSession() {
 	_ = cx.srv.accounts().Logout(cx.Session.ID)
 	deleteCookie(cx.W, sessionCookie)
-	deleteCookie(cx.W, csrfCookie)
+	deletePreSessionCookies(cx.W)
 	cx.srv.dropOneShots(cx.Session.ID, cx.Session.Username)
 }
 

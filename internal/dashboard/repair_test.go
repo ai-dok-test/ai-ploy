@@ -215,7 +215,7 @@ func TestHostsActionsTargetLocalAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.get("/setup", nil)
-	form := url.Values{"code": {code}, "username": {"operator"}, "password": {testPassword}, "_csrf": {c.cookies[csrfCookie]}}
+	form := url.Values{"code": {code}, "username": {"operator"}, "password": {testPassword}, "_csrf": {csrfTokenOf(c.cookies[csrfCookieSetup])}}
 	st, hdr, body := c.post("/setup", form, map[string][]string{"Origin": {testOrigin}})
 	if st != http.StatusSeeOther {
 		t.Fatalf("setup: %d %s", st, body)

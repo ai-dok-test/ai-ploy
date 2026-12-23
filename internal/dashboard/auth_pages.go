@@ -48,7 +48,7 @@ func (s *Server) loginForm(w http.ResponseWriter, r *http.Request) {
 		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
 		return
 	}
-	setPreSessionCSRF(w, tok)
+	tok = setPreSessionCSRF(w, r, csrfCookieFor("/login"), tok)
 	s.renderStandalone(w, "login.html", http.StatusOK, authPageData{CSRF: tok, Flash: s.takeFlash(w, r), Theme: themeOf(r)})
 }
 
@@ -153,7 +153,7 @@ func (s *Server) totpForm(w http.ResponseWriter, r *http.Request) {
 		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
 		return
 	}
-	setPreSessionCSRF(w, tok)
+	tok = setPreSessionCSRF(w, r, csrfCookieFor("/login/totp"), tok)
 	s.renderStandalone(w, "login-totp.html", http.StatusOK, authPageData{CSRF: tok, Theme: themeOf(r)})
 }
 
@@ -163,7 +163,7 @@ func (s *Server) retryTOTPForm(w http.ResponseWriter, r *http.Request, message s
 		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
 		return
 	}
-	setPreSessionCSRF(w, tok)
+	tok = setPreSessionCSRF(w, r, csrfCookieFor("/login/totp"), tok)
 	s.renderStandalone(w, "login-totp.html", http.StatusOK, authPageData{CSRF: tok, Message: message, Theme: themeOf(r)})
 }
 
@@ -195,7 +195,7 @@ func (s *Server) totpSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	dropPending(id)
 	s.audit("dashboard.login", http.StatusOK, ip)
-	deleteCookie(w, csrfCookie)
+	deletePreSessionCookies(w)
 	deleteCookie(w, pendingCookie)
 	setSessionCookie(w, sess.ID)
 	http.Redirect(w, r, "/hosts/local", http.StatusSeeOther)
@@ -217,7 +217,7 @@ func (s *Server) totpSetupForm(w http.ResponseWriter, r *http.Request) {
 		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
 		return
 	}
-	setPreSessionCSRF(w, tok)
+	tok = setPreSessionCSRF(w, r, csrfCookieFor("/login/totp-setup"), tok)
 	_ = row
 	s.renderStandalone(w, "login-totp-setup.html", http.StatusOK, authPageData{CSRF: tok, Theme: themeOf(r), TOTPSecret: seed, TOTPURI: totpURI(p.username, seed)})
 }
@@ -246,7 +246,7 @@ func (s *Server) totpSetupSubmit(w http.ResponseWriter, r *http.Request) {
 				s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
 				return
 			}
-			setPreSessionCSRF(w, tok)
+			tok = setPreSessionCSRF(w, r, csrfCookieFor("/login/totp-setup"), tok)
 			s.renderStandalone(w, "login-totp-setup.html", http.StatusOK, authPageData{CSRF: tok, Message: loginFailedMessage, Theme: themeOf(r), TOTPSecret: seed, TOTPURI: totpURI(p.username, seed)})
 			return
 		}
@@ -261,7 +261,7 @@ func (s *Server) totpSetupSubmit(w http.ResponseWriter, r *http.Request) {
 	dropPending(id)
 	s.audit("dashboard.totp_enrolled", http.StatusOK, ip)
 	s.audit("dashboard.login", http.StatusOK, ip)
-	deleteCookie(w, csrfCookie)
+	deletePreSessionCookies(w)
 	deleteCookie(w, pendingCookie)
 	setSessionCookie(w, sess.ID)
 	http.Redirect(w, r, "/hosts/local", http.StatusSeeOther)
@@ -318,7 +318,7 @@ func (s *Server) retryLoginForm(w http.ResponseWriter, r *http.Request, message 
 		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
 		return
 	}
-	setPreSessionCSRF(w, tok)
+	tok = setPreSessionCSRF(w, r, csrfCookieFor("/login"), tok)
 	s.renderStandalone(w, "login.html", http.StatusOK, authPageData{CSRF: tok, Message: message, Theme: themeOf(r)})
 }
 
@@ -335,7 +335,7 @@ func (s *Server) setupForm(w http.ResponseWriter, r *http.Request) {
 		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
 		return
 	}
-	setPreSessionCSRF(w, tok)
+	tok = setPreSessionCSRF(w, r, csrfCookieFor("/setup"), tok)
 	data := authPageData{CSRF: tok, Flash: s.takeFlash(w, r), Reset: exists, Theme: themeOf(r)}
 	if exists {
 		// The reset keeps the username; the form shows it and submits it.
@@ -400,7 +400,7 @@ func (s *Server) retrySetupForm(w http.ResponseWriter, r *http.Request, status i
 		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
 		return
 	}
-	setPreSessionCSRF(w, tok)
+	tok = setPreSessionCSRF(w, r, csrfCookieFor("/setup"), tok)
 	data := authPageData{CSRF: tok, Message: message, Reset: exists, Theme: themeOf(r)}
 	if exists {
 		if row, ok, err := s.accounts().st.DashboardOperator(); err == nil && ok {
@@ -418,7 +418,7 @@ func (s *Server) logoutSubmit(w http.ResponseWriter, r *http.Request) {
 		s.dropOneShots(sess.ID, sess.Username)
 	}
 	deleteCookie(w, sessionCookie)
-	deleteCookie(w, csrfCookie)
+	deletePreSessionCookies(w)
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 

@@ -260,7 +260,7 @@ func TestPerIPLoginLimitBeforeHash(t *testing.T) {
 	if st != http.StatusOK {
 		t.Fatalf("GET /login for the other address: %d", st)
 	}
-	form := url.Values{"username": {"operator"}, "password": {"wrong password indeed"}, "_csrf": {env.c.cookies[csrfCookie]}}
+	form := url.Values{"username": {"operator"}, "password": {"wrong password indeed"}, "_csrf": {csrfTokenOf(env.c.cookies[csrfCookieLogin])}}
 	st, _, _ = env.c.post("/login", form, map[string][]string{"Origin": {testOrigin}, "X-Real-IP": {"10.9.8.7"}})
 	if st == http.StatusTooManyRequests {
 		t.Fatal("the other source address was limited as well")
@@ -273,7 +273,7 @@ func TestBodyCapRejectsOversizedForms(t *testing.T) {
 	env := newTestEnv(t, nil).start()
 	seedAccount(env.t, env.st)
 	env.c.get("/login", nil)
-	form := url.Values{"username": {strings.Repeat("a", maxBodyBytes+1024)}, "password": {"x"}, "_csrf": {env.c.cookies[csrfCookie]}}
+	form := url.Values{"username": {strings.Repeat("a", maxBodyBytes+1024)}, "password": {"x"}, "_csrf": {csrfTokenOf(env.c.cookies[csrfCookieLogin])}}
 	st, _, _ := env.c.post("/login", form, map[string][]string{"Origin": {testOrigin}})
 	if st != http.StatusBadRequest {
 		t.Fatalf("oversized body: %d, want 400", st)
@@ -317,7 +317,7 @@ func TestOriginNullIsForeignAndRefererFallbackEverywhere(t *testing.T) {
 	}
 	c2 := newTestClient(t, env.base)
 	c2.get("/login", nil)
-	lform := url.Values{"username": {"operator"}, "password": {testPassword}, "_csrf": {c2.cookies[csrfCookie]}}
+	lform := url.Values{"username": {"operator"}, "password": {testPassword}, "_csrf": {csrfTokenOf(c2.cookies[csrfCookieLogin])}}
 	if st, _, _ := c2.post("/login", lform, map[string][]string{"Origin": {"null"}}); st != http.StatusForbidden {
 		t.Fatalf("Origin: null on login: %d, want 403", st)
 	}

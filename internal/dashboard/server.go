@@ -20,6 +20,7 @@ import (
 	"errors"
 	"html/template"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -66,6 +67,41 @@ const (
 	flashCookie   = "__Host-aiploy_flash"
 	themeCookie   = "__Host-aiploy_theme"
 )
+
+// The pre-session forms (login, setup, the TOTP steps) have their own
+// CSRF cookie each: two open tabs must not invalidate each other (a
+// shared cookie would rotate under the older tab, and its form would then
+// be refused with 403).
+const (
+	csrfCookieLogin = "__Host-aiploy_csrf_login"
+	csrfCookieSetup = "__Host-aiploy_csrf_setup"
+	csrfCookieTOTP  = "__Host-aiploy_csrf_totp"
+	// The enrollment page has its own cookie: it follows the code page
+	// and must not rotate its token.
+	csrfCookieTOTPSetup = "__Host-aiploy_csrf_totp_setup"
+)
+
+// csrfCookieFor names the pre-session CSRF cookie of a path ("" for paths
+// that do not use one).
+func csrfCookieFor(p string) string {
+	switch p {
+	case "/login":
+		return csrfCookieLogin
+	case "/setup":
+		return csrfCookieSetup
+	case "/login/totp":
+		return csrfCookieTOTP
+	case "/login/totp-setup":
+		return csrfCookieTOTPSetup
+	}
+	return ""
+}
+
+// csrfGraceSeconds is the time a pre-session CSRF token stays valid. The
+// cookie holds the issue time and the token; a render inside the grace
+// period keeps the token, so a second tab does not invalidate the first
+// one; after it a render mints a new one.
+const csrfGraceSeconds = 300
 
 // ErrSkipRender is returned by a Page handler that wrote its own response
 // (a download, a stream): the renderer writes nothing afterwards.
@@ -336,12 +372,19 @@ func (s *Server) preState(w http.ResponseWriter, r *http.Request, sess Session, 
 	// the session's token for everything else. Constant-time comparison.
 	var want string
 	if authFormPath(r.URL.Path) {
-		c, err := r.Cookie(csrfCookie)
+		name := csrfCookieFor(r.URL.Path)
+		c, err := r.Cookie(name)
 		if err != nil || c.Value == "" {
+			log.Printf("dashboard: CSRF refused on %s: the cookie %s is missing (no cookie sent?)", r.URL.Path, name)
 			s.plainError(w, r, 403, "Zugriff verweigert", "CSRF-Token fehlt.")
 			return false
 		}
-		want = c.Value
+		want = csrfTokenOf(c.Value)
+		if want == "" {
+			log.Printf("dashboard: CSRF refused on %s: the cookie %s carries no token", r.URL.Path, name)
+			s.plainError(w, r, 403, "Zugriff verweigert", "CSRF-Token ungültig.")
+			return false
+		}
 	} else {
 		if !hasSession {
 			// No session, nothing to protect (e.g. POST /logout clears the
@@ -355,6 +398,7 @@ func (s *Server) preState(w http.ResponseWriter, r *http.Request, sess Session, 
 		got = r.Header.Get("X-CSRF-Token")
 	}
 	if got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
+		log.Printf("dashboard: CSRF refused on %s: the submitted token does not match the cookie", r.URL.Path)
 		s.plainError(w, r, 403, "Zugriff verweigert", "CSRF-Token ungültig.")
 		return false
 	}
@@ -386,6 +430,7 @@ func (s *Server) checkOrigin(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	if len(r.Header.Values("Origin")) > 0 {
+		log.Printf("dashboard: Origin refused on %s: %q (expected %q)", r.URL.Path, r.Header.Values("Origin"), want)
 		s.plainError(w, r, 403, "Zugriff verweigert", "Fremder Origin.")
 		return false
 	}
@@ -394,6 +439,7 @@ func (s *Server) checkOrigin(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 	}
+	log.Printf("dashboard: Origin refused on %s: neither Origin nor a same-origin Referer was sent", r.URL.Path)
 	s.plainError(w, r, 403, "Zugriff verweigert", "Origin fehlt oder ist fremd.")
 	return false
 }
@@ -493,6 +539,14 @@ func setSessionCookie(w http.ResponseWriter, value string) {
 	})
 }
 
+// deletePreSessionCookies removes every pre-session CSRF cookie (the
+// forms of the login, the setup and the TOTP steps).
+func deletePreSessionCookies(w http.ResponseWriter) {
+	for _, name := range []string{csrfCookieLogin, csrfCookieSetup, csrfCookieTOTP, csrfCookieTOTPSetup, csrfCookie} {
+		deleteCookie(w, name)
+	}
+}
+
 func deleteCookie(w http.ResponseWriter, name string) {
 	// MaxAge -1 sends "Max-Age=0": the browser deletes the cookie at once.
 	http.SetCookie(w, &http.Cookie{
@@ -501,12 +555,50 @@ func deleteCookie(w http.ResponseWriter, name string) {
 	})
 }
 
-// setPreSessionCSRF rotates the pre-session token: called on every render
-// of a login/setup form (the value is embedded in the form and compared in
-// constant time when the form comes back).
-func setPreSessionCSRF(w http.ResponseWriter, value string) {
+// csrfTokenOf returns the token part of a pre-session CSRF cookie value
+// ("<issued>-<token>"); "" when the value carries none.
+func csrfTokenOf(value string) string {
+	if i := strings.IndexByte(value, '-'); i >= 0 {
+		return value[i+1:]
+	}
+	return ""
+}
+
+// csrfCookieValue builds the cookie value of a pre-session CSRF token:
+// the issue time (seconds) and the token.
+func csrfCookieValue(token string, now time.Time) string {
+	return strconv.FormatInt(now.Unix(), 10) + "-" + token
+}
+
+// setPreSessionCSRF keeps or rotates the pre-session token of a form and
+// returns the token the page must carry: a render inside the grace period
+// keeps the token of the cookie (a second tab does not invalidate the
+// first one), after it the new token is minted. The cookie name is the one
+// of the path — every form has its own.
+func setPreSessionCSRF(w http.ResponseWriter, r *http.Request, name, token string) string {
+	if name == "" {
+		name = csrfCookie
+	}
+	if c, err := r.Cookie(name); err == nil {
+		if v := c.Value; v != "" {
+			if i := strings.IndexByte(v, '-'); i > 0 {
+				if issued, perr := strconv.ParseInt(v[:i], 10, 64); perr == nil &&
+					time.Since(time.Unix(issued, 0)) < csrfGraceSeconds*time.Second {
+					// Inside the grace period: the token of the cookie
+					// stays valid and the form carries it again.
+					setCSRFCookie(w, name, v)
+					return v[i+1:]
+				}
+			}
+		}
+	}
+	setCSRFCookie(w, name, csrfCookieValue(token, time.Now()))
+	return token
+}
+
+func setCSRFCookie(w http.ResponseWriter, name, value string) {
 	http.SetCookie(w, &http.Cookie{
-		Name: csrfCookie, Value: value, Path: "/",
+		Name: name, Value: value, Path: "/",
 		Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode,
 	})
 }

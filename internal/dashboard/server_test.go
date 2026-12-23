@@ -196,7 +196,11 @@ func (c *testClient) finishPending(loc string) (int, http.Header, string) {
 		if !ok {
 			c.t.Fatal("test TOTP code")
 		}
-		form := url.Values{"code": {code}, "_csrf": {c.cookies[csrfCookie]}}
+		name := csrfCookieTOTP
+		if loc == "/login/totp-setup" {
+			name = csrfCookieTOTPSetup
+		}
+		form := url.Values{"code": {code}, "_csrf": {csrfTokenOf(c.cookies[name])}}
 		st2, hdr2, body2 := c.post(loc, form, map[string][]string{"Origin": {testOrigin}})
 		if st2 == http.StatusSeeOther {
 			return st2, hdr2, body2
@@ -215,7 +219,7 @@ func (c *testClient) login2(user, pass string) (int, string) {
 	if st, _, _ := c.get("/login", nil); st != http.StatusOK {
 		c.t.Fatalf("GET /login: %d", st)
 	}
-	form := url.Values{"username": {user}, "password": {pass}, "_csrf": {c.cookies[csrfCookie]}}
+	form := url.Values{"username": {user}, "password": {pass}, "_csrf": {csrfTokenOf(c.cookies[csrfCookieLogin])}}
 	st, hdr, body := c.post("/login", form, map[string][]string{"Origin": {testOrigin}})
 	if st == http.StatusSeeOther {
 		if loc := hdr.Get("Location"); loc == "/login/totp" || loc == "/login/totp-setup" {
@@ -310,7 +314,7 @@ func (env *testEnv) setupViaHTTP() (int, http.Header, string, string) {
 	if st, _, _ := env.c.get("/setup", nil); st != http.StatusOK {
 		env.t.Fatalf("GET /setup: %d", st)
 	}
-	form := url.Values{"code": {code}, "username": {"operator"}, "password": {testPassword}, "_csrf": {env.c.cookies[csrfCookie]}}
+	form := url.Values{"code": {code}, "username": {"operator"}, "password": {testPassword}, "_csrf": {csrfTokenOf(env.c.cookies[csrfCookieSetup])}}
 	st, hdr, body := env.c.post("/setup", form, map[string][]string{"Origin": {testOrigin}})
 	if st != http.StatusSeeOther {
 		env.t.Fatalf("POST /setup: %d (%s)", st, body)
@@ -401,7 +405,7 @@ func TestCookieFlagsNamesAndRotation(t *testing.T) {
 	if st != http.StatusOK {
 		t.Fatalf("GET /login: %d", st)
 	}
-	sc := setCookieOf(t, hdr, csrfCookie)
+	sc := setCookieOf(t, hdr, csrfCookieLogin)
 	if sc == "" {
 		t.Fatal("no pre-session CSRF cookie")
 	}
@@ -416,7 +420,7 @@ func TestCookieFlagsNamesAndRotation(t *testing.T) {
 
 	// A successful login sets the session cookie and deletes the
 	// pre-session cookie.
-	form := url.Values{"username": {"operator"}, "password": {testPassword}, "_csrf": {env.c.cookies[csrfCookie]}}
+	form := url.Values{"username": {"operator"}, "password": {testPassword}, "_csrf": {csrfTokenOf(env.c.cookies[csrfCookieLogin])}}
 	st, hdr, _ = env.c.post("/login", form, map[string][]string{"Origin": {testOrigin}})
 	if st != http.StatusSeeOther {
 		t.Fatalf("POST /login: %d", st)
@@ -444,7 +448,7 @@ func TestCookieFlagsNamesAndRotation(t *testing.T) {
 	if !strings.Contains(ssc, "Max-Age="+strconv.Itoa(int(SessionLifetime.Seconds()))) {
 		t.Errorf("session cookie has no absolute Max-Age: %s", ssc)
 	}
-	if del := setCookieOf(t, hdr, csrfCookie); del == "" || !strings.Contains(del, "Max-Age=0") {
+	if del := setCookieOf(t, hdr, csrfCookieLogin); del == "" || !strings.Contains(del, "Max-Age=0") {
 		t.Errorf("pre-session cookie not deleted after login: %q", del)
 	}
 	sess1 := env.c.sessionID()
@@ -490,10 +494,10 @@ func TestSetupAndResetRotateCookies(t *testing.T) {
 	if st, _, _ := env.c.get("/setup", nil); st != http.StatusOK {
 		t.Fatalf("GET /setup: %d", st)
 	}
-	if env.c.cookies[csrfCookie] == "" {
+	if env.c.cookies[csrfCookieSetup] == "" {
 		t.Fatal("no pre-session cookie after GET /setup")
 	}
-	form := url.Values{"code": {code}, "username": {"operator"}, "password": {testPassword}, "_csrf": {env.c.cookies[csrfCookie]}}
+	form := url.Values{"code": {code}, "username": {"operator"}, "password": {testPassword}, "_csrf": {csrfTokenOf(env.c.cookies[csrfCookieSetup])}}
 	st, hdr, _ := env.c.post("/setup", form, map[string][]string{"Origin": {testOrigin}})
 	if st != http.StatusSeeOther {
 		t.Fatalf("POST /setup: %d", st)
@@ -522,7 +526,7 @@ func TestSetupAndResetRotateCookies(t *testing.T) {
 	if !strings.Contains(body, "Passwort zurücksetzen") || !strings.Contains(body, "operator") {
 		t.Errorf("reset form wrong: %s", body)
 	}
-	form = url.Values{"code": {code2}, "username": {"operator"}, "password": {"a new valid passphrase"}, "_csrf": {env.c.cookies[csrfCookie]}}
+	form = url.Values{"code": {code2}, "username": {"operator"}, "password": {"a new valid passphrase"}, "_csrf": {csrfTokenOf(env.c.cookies[csrfCookieSetup])}}
 	st, hdr, _ = env.c.post("/setup", form, map[string][]string{"Origin": {testOrigin}})
 	if st != http.StatusSeeOther {
 		t.Fatalf("POST /setup (reset): %d", st)
@@ -586,7 +590,7 @@ func TestCSRFAndOriginRejections(t *testing.T) {
 	if st, _, _ := c2.get("/login", nil); st != http.StatusOK {
 		t.Fatalf("GET /login: %d", st)
 	}
-	lform := url.Values{"username": {"operator"}, "password": {"a new valid passphrase"}, "_csrf": {c2.cookies[csrfCookie]}}
+	lform := url.Values{"username": {"operator"}, "password": {"a new valid passphrase"}, "_csrf": {csrfTokenOf(c2.cookies[csrfCookieLogin])}}
 	st, _, _ = c2.post("/login", lform, map[string][]string{"Referer": {testOrigin + "/login"}})
 	if st != http.StatusSeeOther {
 		t.Fatalf("login with same-origin Referer: %d", st)
@@ -594,7 +598,7 @@ func TestCSRFAndOriginRejections(t *testing.T) {
 	// ... and rejects a foreign Referer.
 	c3 := newTestClient(t, env.base)
 	c3.get("/login", nil)
-	lform = url.Values{"username": {"operator"}, "password": {testPassword}, "_csrf": {c3.cookies[csrfCookie]}}
+	lform = url.Values{"username": {"operator"}, "password": {testPassword}, "_csrf": {csrfTokenOf(c3.cookies[csrfCookieLogin])}}
 	st, _, _ = c3.post("/login", lform, map[string][]string{"Referer": {"https://evil.example/login"}})
 	if st != http.StatusForbidden {
 		t.Fatalf("login with foreign Referer: %d", st)
@@ -602,7 +606,7 @@ func TestCSRFAndOriginRejections(t *testing.T) {
 	// Neither Origin nor Referer → 403.
 	c4 := newTestClient(t, env.base)
 	c4.get("/login", nil)
-	lform = url.Values{"username": {"operator"}, "password": {testPassword}, "_csrf": {c4.cookies[csrfCookie]}}
+	lform = url.Values{"username": {"operator"}, "password": {testPassword}, "_csrf": {csrfTokenOf(c4.cookies[csrfCookieLogin])}}
 	st, _, _ = c4.post("/login", lform, nil)
 	if st != http.StatusForbidden {
 		t.Fatalf("login without Origin and Referer: %d", st)
@@ -723,7 +727,7 @@ func TestNoSecretMarkerInAnyResponse(t *testing.T) {
 	if st, _, _ := env.c.get("/setup", nil); st != http.StatusOK {
 		t.Fatalf("GET /setup: %d", st)
 	}
-	form := url.Values{"code": {code}, "username": {"operator"}, "password": {testPassword}, "_csrf": {env.c.cookies[csrfCookie]}}
+	form := url.Values{"code": {code}, "username": {"operator"}, "password": {testPassword}, "_csrf": {csrfTokenOf(env.c.cookies[csrfCookieSetup])}}
 	st, hdr, body := env.c.post("/setup", form, map[string][]string{"Origin": {testOrigin}})
 	if st != http.StatusSeeOther {
 		t.Fatalf("POST /setup: %d (%s)", st, body)

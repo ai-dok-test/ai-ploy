@@ -249,7 +249,7 @@ func (e *realEnv) setup() {
 	if st, _, _ := e.c.get("/setup", nil); st != http.StatusOK {
 		e.t.Fatalf("GET /setup: %d", st)
 	}
-	form := url.Values{"code": {code}, "username": {"operator"}, "password": {testPassword}, "_csrf": {e.c.cookies[csrfCookie]}}
+	form := url.Values{"code": {code}, "username": {"operator"}, "password": {testPassword}, "_csrf": {csrfTokenOf(e.c.cookies[csrfCookieSetup])}}
 	st, hdr, body := e.c.post("/setup", form, map[string][]string{"Origin": {testOrigin}})
 	if st != http.StatusSeeOther {
 		e.t.Fatalf("POST /setup: %d (%s)", st, body)
