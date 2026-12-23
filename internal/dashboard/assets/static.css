@@ -458,3 +458,10 @@ pre.oneshot {
   table.cards td:not([data-label])::before { content: none; }
   table.cards td input:not([type="hidden"]) { width: 100%; }
 }
+
+/* Inline hint or note (login, setup and the pages). */
+.note {
+  color: var(--text-muted);
+  font-size: .9rem;
+  margin: .4rem 0;
+}

@@ -24,6 +24,7 @@
   <input type="hidden" name="_csrf" value="{{.CSRF}}">
   <button type="submit" class="primary">Passwort setzen</button>
 </form>
+<p class="note"><a href="/login">Zurück zur Anmeldung</a></p>
 {{else}}
 <h2>Ersteinrichtung</h2>
 <p>Der Setup-Code kommt vom Host-Installer oder von <code>aiployd operator setup-code</code>. Er ist einmal benutzbar.</p>
@@ -40,6 +41,7 @@
   <input type="hidden" name="_csrf" value="{{.CSRF}}">
   <button type="submit" class="primary">Einrichten</button>
 </form>
+<p class="note"><a href="/login">Zurück zur Anmeldung</a></p>
 {{end}}
 </body>
 </html>

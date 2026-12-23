@@ -355,6 +355,31 @@ func checkMarkerFree(t *testing.T, label string, hdr http.Header, body string, m
 	}
 }
 
+// TestLoginPageLinksToTheSetup: the operator must find the way to the
+// setup (first account or password reset) from the login page — the setup
+// code comes from the host, the login page is where the operator starts.
+func TestLoginPageLinksToTheSetup(t *testing.T) {
+	env := newTestEnv(t, nil).start()
+	st, _, body := env.c.get("/login", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /login: %d", st)
+	}
+	if !strings.Contains(body, `href="/setup"`) {
+		t.Error("the login page does not link to the setup page")
+	}
+	if !strings.Contains(body, "Setup-Code") {
+		t.Error("the login page does not mention the setup code")
+	}
+	// The setup page leads back to the login.
+	st, _, body = env.c.get("/setup", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /setup: %d", st)
+	}
+	if !strings.Contains(body, `href="/login"`) {
+		t.Error("the setup page does not link back to the login")
+	}
+}
+
 // --- Test 1: cookie flags, names, rotation ----------------------------------
 
 func setCookieOf(t *testing.T, hdr http.Header, name string) string {

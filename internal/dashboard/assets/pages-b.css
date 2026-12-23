@@ -4,13 +4,6 @@
    here is progressive refinement. CSP: style-src 'self'. Colours are
    tokens of static.css. */
 
-/* Inline hint or note (degrades to a plain paragraph without this file). */
-.note {
-  color: var(--text-muted);
-  font-size: .9rem;
-  margin: .4rem 0;
-}
-
 /* Form-level validation error of a page (the flash covers action errors). */
 .formerror {
   background: var(--err-bg);
