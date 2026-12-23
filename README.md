@@ -64,9 +64,16 @@ minisign -Vm install-agent.sh -x install-agent.sh.minisig -P <release-public-key
 bash install-agent.sh \
   --api https://api.example.com \
   --ca-fingerprint sha256:<fingerprint-from-host-installation> \
-  --token-file <agent-token-file> \
+  --setup-file <setup-file> \
   --release "$REL"
 ```
+
+The setup file holds the two secrets of one agent (mode 600, `token=` and
+`enroll_token=` lines); the dashboard page „Token & mTLS" → „Agent einrichten
+(ein Schritt)" mints both at once and shows the file ready to save. The key is
+created on the agent machine itself — only the CSR ever leaves it. Without the
+file the single secrets also work: `--token-file`, `--enroll-token-file` or
+`AIPLOY_TOKEN` / `AIPLOY_ENROLL_TOKEN` (never in argv).
 
 Provider auth (optional): the installer stores the provider key in OpenCode's own
 credential store, so agent runs need no exported environment variable. The file has

@@ -272,18 +272,23 @@ func putPending(p pendingLogin) (string, error) {
 		return "", err
 	}
 	pendingMu.Lock()
-	defer pendingMu.Unlock()
 	// Opportunistic sweep so abandoned pendings do not accumulate.
 	now := time.Now()
+	var stale []string
 	for k, v := range pending {
 		if now.After(v.expires) {
 			delete(pending, k)
 			if v.candidateKey != "" {
-				go dropCandidate(v.candidateKey)
+				stale = append(stale, v.candidateKey)
 			}
 		}
 	}
 	pending[id] = p
+	pendingMu.Unlock()
+	// The candidate seeds die outside the lock.
+	for _, key := range stale {
+		dropCandidate(key)
+	}
 	return id, nil
 }
 
