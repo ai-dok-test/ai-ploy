@@ -207,6 +207,13 @@ R=$(curl -s -o /dev/null -w '%{http_code}' --cacert "$CA" --resolve ca.test-03.l
 [ "$R" = 200 ] && ok "ca.root.crt via https" || bad "ca https code=$R"
 R=$(curl -s -o /dev/null -w '%{http_code}' --resolve ca.test-03.lan:80:127.0.0.1 http://ca.test-03.lan/root.key)
 [ "$R" = 404 ] && ok "ca.root.key not fetchable (404)" || bad "ca.root.key code=$R"
+# The root in DER form (phase D): the device key stores install this form;
+# it must be the same certificate as the PEM.
+R=$(curl -s -o /dev/null -w '%{http_code}' --cacert "$CA" --resolve ca.test-03.lan:443:127.0.0.1 https://ca.test-03.lan/root.cer)
+[ "$R" = 200 ] && ok "ca.root.cer (DER) via https" || bad "ca cer code=$R"
+FP_PEM=$(curl -s --resolve ca.test-03.lan:443:127.0.0.1 --cacert "$CA" https://ca.test-03.lan/root.crt | openssl x509 -noout -fingerprint -sha256 2>/dev/null)
+FP_DER=$(curl -s --resolve ca.test-03.lan:443:127.0.0.1 --cacert "$CA" https://ca.test-03.lan/root.cer | openssl x509 -inform DER -noout -fingerprint -sha256 2>/dev/null)
+[ -n "$FP_PEM" ] && [ "$FP_PEM" = "$FP_DER" ] && ok "root.cer is the same certificate as root.crt" || bad "DER root differs or unparsable (pem='$FP_PEM' der='$FP_DER')"
 R=$(curl -fsS --cacert "$CA" "${CURL_TLS[@]}" "$API_HTTPS/ping" --resolve api.test-03.lan:443:127.0.0.1 2>/dev/null || echo FAIL)
 printf '%s' "$R" | grep -q '"ok":true' && ok "api via https+CA" || bad "api https ($R)"
 if command -v dig >/dev/null; then

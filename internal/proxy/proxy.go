@@ -96,18 +96,29 @@ func RenderGeneration(cfg config.Config, routes []Route, generation string) stri
 	b.WriteString("}\n\n")
 	// The ca.<domain> site serves ca_dir directly. That is safe despite the
 	// key material in it (offline mode holds intermediate.key there): the
-	// file_server only ever answers the exact matcher "@root path /root.crt"
+	// file_server only ever answers the exact matchers "@root path
+	// /root.crt" and "@der path /root.cer"
 	// — every other request (including /intermediate.key) falls into the
 	// catch-all handle and is answered with 404. A separate public copy of
 	// the root was dropped because it left a 404 window on a fresh host,
 	// where Caddy creates root.crt lazily and EnsurePublicRoot only ran on
 	// reloads.
+	// The root is served in two forms through two exact matchers: PEM as
+	// /root.crt (agent installer, attach, aiploy client) and DER as
+	// /root.cer (the form iOS, iPadOS, Android and Windows install as a
+	// trusted root; a PEM file named .crt is refused there). root.cer is
+	// generated from root.crt before every render (EnsureRootDER); when it
+	// does not exist yet, that matcher answers 404 like the catch-all.
 	b.WriteString("(ca_files) {\n")
 	b.WriteString("\troot * \"" + cfg.CADir + "\"\n")
-	b.WriteString("\theader Content-Type application/x-x509-ca-cert\n")
-	b.WriteString("\theader Content-Disposition \"attachment; filename=aiploy-root.crt\"\n")
 	b.WriteString("\t@root path /root.crt\n")
+	b.WriteString("\theader @root Content-Type application/x-x509-ca-cert\n")
+	b.WriteString("\theader @root Content-Disposition \"attachment; filename=aiploy-root.crt\"\n")
 	b.WriteString("\thandle @root {\n\t\tfile_server\n\t}\n")
+	b.WriteString("\t@der path /root.cer\n")
+	b.WriteString("\theader @der Content-Type application/pkix-cert\n")
+	b.WriteString("\theader @der Content-Disposition \"attachment; filename=aiploy-root.cer\"\n")
+	b.WriteString("\thandle @der {\n\t\tfile_server\n\t}\n")
 	b.WriteString("\thandle {\n\t\trespond \"Not found\" 404\n\t}\n")
 	b.WriteString("}\n\n")
 	b.WriteString("http://ca." + cfg.Domain + ":80 {\n\timport ca_files\n}\n\n")

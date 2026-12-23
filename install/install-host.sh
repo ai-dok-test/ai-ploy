@@ -1416,12 +1416,15 @@ if [ "$CA_OFFLINE_EFF" = 1 ] && [ -f "$CA_DIR_CFG/root.crt" ]; then
   # configuration) — printed only after the chain self-test has passed.
   FP=$(openssl x509 -in "$CA_DIR_CFG/root.crt" -noout -fingerprint -sha256 | sed 's/.*=//')
   echo "CA fingerprint (SHA-256): $FP"
-  echo "Root-CA: http://ca.${DOMAIN}/root.crt (offline root: $CA_DIR_CFG/root.crt, intermediate $CA_DIR_CFG/intermediate.crt)"
+  echo "Root-CA: http://ca.${DOMAIN}/root.crt (PEM; offline root: $CA_DIR_CFG/root.crt, intermediate $CA_DIR_CFG/intermediate.crt)"
 elif [ -f "$CA_DIR/root.crt" ]; then
   FP=$(openssl x509 -in "$CA_DIR/root.crt" -noout -fingerprint -sha256 | sed 's/.*=//')
   echo "CA fingerprint (SHA-256): $FP"
-  echo "Root-CA: http://ca.${DOMAIN}/root.crt"
+  echo "Root-CA: http://ca.${DOMAIN}/root.crt (PEM — aiploy, Agent-Installer, Anbinden)"
 fi
+# The same root as DER: the form iOS, iPadOS, Android and Windows install
+# (a PEM file named .crt is refused there with "ungültiges Profil").
+echo "Root-CA (DER, zum Installieren auf iOS/iPadOS/Android/Windows): http://ca.${DOMAIN}/root.cer"
 echo "API: https://api.${DOMAIN}/v1"
 echo "Agent installer:"
 echo "  curl -fsSL <release>/install-agent.sh | bash -s -- --api https://api.${DOMAIN} --ca-fingerprint sha256:${FP:-} --token-file <(ausgabe oben: agent-Zeile)"

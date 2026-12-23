@@ -787,6 +787,16 @@ func (m *Manager) proxySnapshotLocked() (config.Config, string, bool) {
 // is pending, the generation to stamp (empty without one) and whether a
 // switch is pending. It takes the switch mutex; a caller that already
 // holds it uses proxySnapshotLocked.
+// prepareRootDER keeps the DER copy of the platform root current before
+// every render (ca.<domain>/root.cer, the form the device key stores
+// install). A failure is logged: the PEM form keeps working, the next
+// render retries.
+func prepareRootDER(cfg config.Config) {
+	if err := proxy.EnsureRootDER(cfg.CADir); err != nil {
+		log.Printf("warn: root.cer (DER form of the platform root) could not be written in %s: %v", cfg.CADir, err)
+	}
+}
+
 func (m *Manager) ProxySnapshot() (config.Config, string, bool) {
 	m.switchMu.Lock()
 	defer m.switchMu.Unlock()
@@ -821,6 +831,7 @@ func (m *Manager) ReloadProxyFromStore(st *store.Store) error {
 	m.switchMu.Lock()
 	defer m.switchMu.Unlock()
 	cfg, generation, pending := m.proxySnapshotLocked()
+	prepareRootDER(cfg)
 	routes, err := proxy.RoutesFromStore(cfg, st)
 	if err != nil {
 		return err
@@ -847,6 +858,7 @@ func (m *Manager) ReloadProxyCfgFromStore(st *store.Store) (config.Config, error
 	m.switchMu.Lock()
 	defer m.switchMu.Unlock()
 	cfg, generation, pending := m.proxySnapshotLocked()
+	prepareRootDER(cfg)
 	routes, err := proxy.RoutesFromStore(cfg, st)
 	if err != nil {
 		return cfg, err

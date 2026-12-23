@@ -456,6 +456,21 @@ and revokes the dedicated token remotely (best effort). Settings of attached
 hosts are read-only in the dashboard; GitHub registration and the operator
 account exist only on the local host.
 
+### Trusting the platform root in a browser or on a device
+
+`http://ca.<domain>/root.crt` serves the root as PEM (the agent installer, the
+attach flow and the aiploy client read this form). Browsers and the system key
+stores of iOS, iPadOS, Android and Windows install a root as **DER**: a PEM file
+named `.crt` is refused there with "ungültiges Profil" or an invalid-format
+message. The platform therefore also serves `http://ca.<domain>/root.cer`
+(DER, the same certificate — `full-function.sh` compares the fingerprints).
+Import that file (iOS/iPadOS: open it, then Settings → General → VPN & Device
+Management → install the profile, then enable it under Certificate Trust
+Settings; Android: Settings → Security → Encryption & credentials → Install a
+certificate → CA certificate; Windows/macOS/Linux: import into the system
+trust store) and compare the SHA-256 fingerprint with the one the installer
+printed.
+
 ### Public operation with a browser certificate
 
 With `exposure: public` the dashboard site requires a client certificate in
