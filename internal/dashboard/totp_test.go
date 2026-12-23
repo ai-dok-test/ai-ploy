@@ -147,3 +147,35 @@ func TestOperatorSetClearsTOTP(t *testing.T) {
 		t.Fatal("seed survived `operator set`")
 	}
 }
+
+// TestPendingLoginIsBoundToTheSourceAddress: the pending login (the state
+// between the password and the TOTP step) belongs to the address that
+// verified the password. A cookie copied to another address does not
+// complete the login.
+func TestPendingLoginIsBoundToTheSourceAddress(t *testing.T) {
+	env := newTestEnv(t, nil).start()
+	seedAccount(env.t, env.st)
+	secret, _ := newTOTPSecret()
+	code, _ := totpCode(secret, totpStepAt(*env.clock))
+	if err := env.acc.ActivateTOTP(secret, code); err != nil {
+		t.Fatal(err)
+	}
+	// The pending state of another address exists but does not match the
+	// source address of the request.
+	row, err := env.acc.VerifyCredentials("operator", testPassword, "10.0.0.9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := putPending(pendingLogin{
+		username: row.Username, ip: "10.0.0.9", enrolled: true,
+		passwordHash: row.PasswordHash, expires: time.Now().Add(pendingTTL),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.c.cookies[pendingCookie] = id
+	env.c.get("/login/totp", nil) // the request comes from 192.0.2.1 (httptest)
+	if _, ok := getPending(id); ok {
+		t.Fatal("the pending login survived a request from another address")
+	}
+}

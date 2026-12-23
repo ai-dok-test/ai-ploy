@@ -125,8 +125,25 @@ func (s *Server) pendingRow(id string) (pendingLogin, store.DashboardOperatorRow
 	return p, row, true
 }
 
+// pendingFor returns the pending login of the request. It answers false
+// when there is none, when it expired or when it belongs to another source
+// address: the pending state is bound to the address that verified the
+// password (a cookie copied elsewhere must not complete the login).
+func (s *Server) pendingFor(r *http.Request) (pendingLogin, store.DashboardOperatorRow, string, bool) {
+	id := pendingFrom(r)
+	p, row, ok := s.pendingRow(id)
+	if !ok {
+		return pendingLogin{}, store.DashboardOperatorRow{}, "", false
+	}
+	if ip, _ := sourceIP(r); ip != p.ip {
+		dropPending(id)
+		return pendingLogin{}, store.DashboardOperatorRow{}, "", false
+	}
+	return p, row, id, true
+}
+
 func (s *Server) totpForm(w http.ResponseWriter, r *http.Request) {
-	p, _, ok := s.pendingRow(pendingFrom(r))
+	p, _, _, ok := s.pendingFor(r)
 	if !ok || !p.enrolled {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
@@ -156,8 +173,7 @@ func (s *Server) totpSubmit(w http.ResponseWriter, r *http.Request) {
 		s.plainError(w, r, 429, "Zu viele Versuche", "Bitte kurz warten und es erneut versuchen.")
 		return
 	}
-	id := pendingFrom(r)
-	p, row, ok := s.pendingRow(id)
+	p, row, id, ok := s.pendingFor(r)
 	if !ok || !p.enrolled {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
@@ -186,12 +202,12 @@ func (s *Server) totpSubmit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) totpSetupForm(w http.ResponseWriter, r *http.Request) {
-	p, row, ok := s.pendingRow(pendingFrom(r))
+	p, row, id, ok := s.pendingFor(r)
 	if !ok || p.enrolled {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
-	seed, ok := peekCandidate("pend:" + pendingFrom(r))
+	seed, ok := peekCandidate("pend:" + id)
 	if !ok {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
@@ -212,8 +228,7 @@ func (s *Server) totpSetupSubmit(w http.ResponseWriter, r *http.Request) {
 		s.plainError(w, r, 429, "Zu viele Versuche", "Bitte kurz warten und es erneut versuchen.")
 		return
 	}
-	id := pendingFrom(r)
-	p, row, ok := s.pendingRow(id)
+	p, row, id, ok := s.pendingFor(r)
 	if !ok || p.enrolled {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
