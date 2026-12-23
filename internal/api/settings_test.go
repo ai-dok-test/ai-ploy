@@ -231,6 +231,10 @@ func TestSettingsCertTTLLive(t *testing.T) {
 	e := setup(t)
 	e.attachSettings(t, func(string) string { return "" })
 	srv := e.api
+	// The PKI directory must be a temporary one: the default is
+	// /var/lib/aiploy/pki, which a test user cannot create (the CI runs
+	// unprivileged).
+	srv.cfg.PKIDir = t.TempDir()
 	// Ensure the client CA exists (issueClientCert reads it from the
 	// start-up PKI directory).
 	if err := pki.EnsureClientCA(srv.cfg.PKIDir); err != nil {

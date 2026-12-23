@@ -219,8 +219,17 @@ func TestCollectOnceWritesEnvAndHostRows(t *testing.T) {
 	// The host row: state dir 100/25 + docker root 200/50, /proc values and
 	// the docker system df numbers in extra.
 	host := hostRow(t, st, "2026-12-22T15:04:00Z")
-	if host.Disk != (100-25)+(200-50) || host.DiskLimit != 300 {
-		t.Errorf("host disk = %d/%d, want used 225 of 300", host.Disk, host.DiskLimit)
+	// The state directory and the Docker root are counted once per
+	// filesystem (the collector measures every device only once). Whether
+	// they are two devices depends on the machine the test runs on, so the
+	// expectation follows the real devices.
+	wantDisk, wantLimit := int64(100-25), int64(100)
+	if !sameFilesystem(cfg.StateDir, "/var/lib/docker") {
+		wantDisk += 200 - 50
+		wantLimit += 200
+	}
+	if host.Disk != wantDisk || host.DiskLimit != wantLimit {
+		t.Errorf("host disk = %d/%d, want used %d of %d", host.Disk, host.DiskLimit, wantDisk, wantLimit)
 	}
 	if host.MemLimit != 4_000_000*1024 || host.MemAvg != 2_000_000*1024 {
 		t.Errorf("host mem = %d of %d, want 2000000KiB of 4000000KiB", host.MemAvg, host.MemLimit)
