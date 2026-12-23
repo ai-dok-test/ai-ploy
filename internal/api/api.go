@@ -541,6 +541,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/mtls/renew", s.auth(s.renewClientCert, true))
 	mux.HandleFunc("GET /v1/mtls/certs", s.auth(s.listClientCerts, false))
 	mux.HandleFunc("DELETE /v1/mtls/certs/{serial}", s.auth(s.revokeClientCert, true))
+	// Browser certificates (operator requirement of 2026-12-23): the
+	// platform issues the operator's browser certificate itself and hands
+	// it out as a ready PKCS#12; registered in mtls_browser.go.
+	s.registerBrowserCertRoutes(mux)
 	mux.HandleFunc("GET /v1/overview", s.auth(s.overview, false))
 	mux.HandleFunc("GET /v1/audit", s.auth(s.auditList, false))
 	// Live configuration (phase D, spec 07 §4.1): read the sources, change

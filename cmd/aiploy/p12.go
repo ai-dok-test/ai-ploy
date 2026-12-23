@@ -5,9 +5,10 @@ package main
 //
 // `aiploy mtls enroll` writes key and certificate as PEM files; browsers
 // and the system key stores of Apple and Windows take a client certificate
-// only as PKCS#12. The bundle is built with the openssl of the operator's
-// machine, in the oldest still supported encryption (PBE-SHA1-3DES with a
-// SHA-1 MAC): OpenSSL 3 encrypts PKCS#12 with AES-256/PBKDF2 by default,
+// only as PKCS#12. The bundle is built by the shared pki.PKCS12 with the
+// openssl of the host, in the oldest still supported encryption
+// (PBE-SHA1-3DES with a SHA-1 MAC): OpenSSL 3 encrypts PKCS#12 with
+// AES-256/PBKDF2 by default,
 // which the importers of iOS, iPadOS, older macOS and older Windows refuse
 // ("Ungültiges Profil", or a wrong-password message) — reported by the
 // operator on 2026-12-23. The bundle is a transport file protected by a
@@ -16,13 +17,13 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"flag"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"aiploy/internal/pki"
 )
 
 // p12Args holds the arguments of `aiploy mtls export-p12`.
@@ -59,9 +60,10 @@ func parseP12Args(args []string, cfg ClientConfig) (p12Args, error) {
 	return a, nil
 }
 
-// exportPKCS12 builds the PKCS#12 bundle. The password never appears in an
-// argument (it reaches openssl over a 0600 temporary file), an existing
-// output file is never overwritten, and the bundle is written 0600.
+// exportPKCS12 builds the PKCS#12 bundle with the shared pki.PKCS12 (the
+// same openssl invocation as the server-side browser enrollment: PBE-SHA1-3DES
+// with a SHA-1 MAC, the password only ever in a 0600 temporary file). An
+// existing output file is never overwritten, and the bundle is written 0600.
 func exportPKCS12(a p12Args) error {
 	password, err := readPasswordFile(a.PasswordFile)
 	if err != nil {
@@ -72,44 +74,22 @@ func exportPKCS12(a p12Args) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	openssl, err := exec.LookPath("openssl")
-	if err != nil {
-		return fmt.Errorf("openssl is needed to build the bundle (package openssl on your machine)")
-	}
-	// The password goes to openssl through a file only the operator can
-	// read; argv and the environment never carry it.
-	tmpDir := os.TempDir()
-	pwFile, err := os.CreateTemp(tmpDir, "aiploy-p12-pass-")
+	keyPEM, err := os.ReadFile(a.KeyFile)
 	if err != nil {
 		return err
 	}
-	pwPath := pwFile.Name()
-	defer os.Remove(pwPath)
-	if err := pwFile.Chmod(0o600); err != nil {
-		pwFile.Close()
+	certPEM, err := os.ReadFile(a.CertFile)
+	if err != nil {
 		return err
 	}
-	if _, err := pwFile.WriteString(password); err != nil {
-		pwFile.Close()
-		return err
-	}
-	if err := pwFile.Close(); err != nil {
+	bundle, err := pki.PKCS12(keyPEM, certPEM, password, a.Name)
+	if err != nil {
 		return err
 	}
 	outTmp := a.OutFile + fmt.Sprintf(".tmp-%d", os.Getpid())
 	defer os.Remove(outTmp)
-	cmd := exec.Command(openssl, "pkcs12", "-export",
-		"-keypbe", "PBE-SHA1-3DES", "-certpbe", "PBE-SHA1-3DES", "-macalg", "sha1",
-		"-inkey", a.KeyFile, "-in", a.CertFile, "-name", a.Name,
-		"-out", outTmp, "-passout", "file:"+pwPath)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = err.Error()
-		}
-		return fmt.Errorf("openssl pkcs12: %v: %s", err, msg)
+	if err := os.WriteFile(outTmp, bundle, 0o600); err != nil {
+		return err
 	}
 	if err := os.Chmod(outTmp, 0o600); err != nil {
 		return err

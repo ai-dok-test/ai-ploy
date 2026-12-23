@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -400,4 +401,94 @@ func (s *Store) TokenByID(id string) (Token, bool) {
 		return Token{}, false
 	}
 	return t, true
+}
+
+// Browser certificates (operator requirement of 2026-12-23) are bound to
+// ONE dedicated operator token named "browser" that the platform creates
+// once and keeps: its secret is stored encrypted (credentials scope
+// "platform", kind "browser_token", name "token") so that it survives
+// restarts. The token is deliberately NOT rotated by `aiployd operator set`
+// or the setup (the dashboard token is): a password reset must not kill
+// every browser certificate, otherwise the operator could not reach the
+// dashboard any more to create a new one.
+const (
+	// BrowserTokenName is the name of the API token the browser
+	// certificates are bound to (role operator).
+	BrowserTokenName = "browser"
+	// CredentialKindBrowserToken is the credentials kind that holds the
+	// secret of the browser token (scope platform, name "token").
+	CredentialKindBrowserToken = "browser_token"
+)
+
+// EnsureBrowserToken returns the active operator token named "browser",
+// creating it when it does not exist. The secret is generated like every
+// API token (aip_<12hex>_<48hex>) and only its SHA-256 is stored in the
+// token row; the plaintext goes encrypted into credentials and is never
+// shown anywhere.
+func (s *Store) EnsureBrowserToken() (Token, error) {
+	// Reuse the active operator token named "browser".
+	toks, err := s.ListTokens()
+	if err != nil {
+		return Token{}, err
+	}
+	for _, t := range toks {
+		if t.Name == BrowserTokenName && t.Role == "operator" && t.RevokedAt == "" &&
+			(t.ExpiresAt == "" || t.ExpiresAt > now()) {
+			return t, nil
+		}
+	}
+	// Create it exactly like the dashboard token (same transaction shape:
+	// revoke strays, mint, store the secret encrypted — a crash cannot
+	// leave a live token without its stored secret).
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return Token{}, err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return Token{}, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		}
+	}()
+	// At most one active token may carry the name.
+	if _, err := conn.ExecContext(ctx, `UPDATE tokens SET revoked_at=? WHERE name=? AND revoked_at=''`, now(), BrowserTokenName); err != nil {
+		return Token{}, err
+	}
+	if _, err := conn.ExecContext(ctx, `DELETE FROM credentials WHERE scope=? AND kind=? AND name=?`,
+		CredentialScopePlatform, CredentialKindBrowserToken, dashboardTokenCredentialName); err != nil {
+		return Token{}, err
+	}
+	id := RandID("tok_")
+	secret := make([]byte, 24)
+	if _, err := rand.Read(secret); err != nil {
+		return Token{}, err
+	}
+	full := "aip_" + strings.TrimPrefix(id, "tok_") + "_" + hex.EncodeToString(secret)
+	if _, err := conn.ExecContext(ctx, `INSERT INTO tokens(id,name,hash,role,scope_project,created_at) VALUES(?,?,?,?,?,?)`,
+		id, BrowserTokenName, HashToken(full), "operator", "", now()); err != nil {
+		return Token{}, err
+	}
+	enc, err := encryptSecret(s, full)
+	if err != nil {
+		return Token{}, err
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO credentials(scope,kind,name,value_enc,updated_at) VALUES(?,?,?,?,?)
+		ON CONFLICT(scope, kind, name) DO UPDATE SET value_enc=excluded.value_enc, updated_at=excluded.updated_at`,
+		CredentialScopePlatform, CredentialKindBrowserToken, dashboardTokenCredentialName, enc, now()); err != nil {
+		return Token{}, err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return Token{}, err
+	}
+	committed = true
+	tok, ok := s.TokenByID(id)
+	if !ok {
+		return Token{}, errors.New("browser token row lost after insert")
+	}
+	return tok, nil
 }

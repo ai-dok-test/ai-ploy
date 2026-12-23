@@ -19,15 +19,20 @@ import (
 	"aiploy/internal/store"
 )
 
-// EnrollHandler is the mux of the enrollment listener. It registers exactly
-// one route; every other path (and every other method on it) answers 404 —
-// the enroll host must never be a second door to the API.
+// EnrollHandler is the mux of the enrollment listener. Besides the JSON
+// enrollment endpoint it serves the browser enrollment page (`/`,
+// `/style.css`, `POST /browser-enroll` — the operator cannot reach the
+// dashboard before having a certificate, so the enroll host, which is
+// reachable without one, hands out the first one). Every other path (and
+// every other method on it) answers 404 — the enroll host must never be a
+// second door to the API.
 func (s *Server) EnrollHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "Not found", "", nil)
 	})
 	mux.HandleFunc("POST /v1/mtls/enroll", s.enroll)
+	s.registerBrowserEnrollRoutes(mux)
 	return mux
 }
 
@@ -74,6 +79,13 @@ func requireMTLS(w http.ResponseWriter, s *Server) bool {
 // the token. The certificate is not yet stored — the caller decides how
 // (enrollment consumes the enrollment token, renewal does not).
 func (s *Server) issueClientCert(tokenID string, csr *x509.CertificateRequest, label string) (store.ClientCert, []byte, []byte, error) {
+	return s.issueClientCertTTL(tokenID, csr, label, s.Cfg().CertTTL())
+}
+
+// issueClientCertTTL is issueClientCert with an explicit lifetime. The
+// browser certificates (mtls_browser.go) use it with their own TTL — they
+// cannot renew themselves, so they live a year and are revoked instead.
+func (s *Server) issueClientCertTTL(tokenID string, csr *x509.CertificateRequest, label string, ttl time.Duration) (store.ClientCert, []byte, []byte, error) {
 	if err := pki.EnsureClientCA(s.cfg.PKIDir); err != nil {
 		return store.ClientCert{}, nil, nil, err
 	}
@@ -87,7 +99,7 @@ func (s *Server) issueClientCert(tokenID string, csr *x509.CertificateRequest, l
 	}
 	// The PKI directory is a start-up setting; the certificate lifetime is
 	// runtime (mtls_cert_ttl_hours, phase D) and comes from the snapshot.
-	cert, certPEM, err := pki.IssueClientCertificate(caCertPEM, caKeyPEM, csr, tokenID, s.Cfg().CertTTL())
+	cert, certPEM, err := pki.IssueClientCertificate(caCertPEM, caKeyPEM, csr, tokenID, ttl)
 	if err != nil {
 		return store.ClientCert{}, nil, nil, err
 	}

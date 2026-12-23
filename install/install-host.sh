@@ -1428,11 +1428,59 @@ echo "Root-CA (DER, zum Installieren auf iOS/iPadOS/Android/Windows): http://ca.
 echo "API: https://api.${DOMAIN}/v1"
 echo "Agent installer:"
 echo "  curl -fsSL <release>/install-agent.sh | bash -s -- --api https://api.${DOMAIN} --ca-fingerprint sha256:${FP:-} --token-file <(ausgabe oben: agent-Zeile)"
-if [ -n "$RESOLVED_MTLS_MODE" ] && [ "$RESOLVED_MTLS_MODE" != off ]; then
-  echo "mTLS ($RESOLVED_MTLS_MODE): mint a one-time enrollment token on this host (loopback only):"
-  echo "  curl -sS -X POST http://127.0.0.1:8080/v1/mtls/enroll-tokens -H \"Authorization: Bearer <operator token>\" -H 'Content-Type: application/json' -d '{\"token_id\":\"tok_...\",\"label\":\"<machine>\"}'"
-  echo "  then enroll the agent machine with the agent installer (--enroll-token-file) or:"
-  echo "  aiploy mtls enroll --enroll-token-file <file> --label \"\$(hostname)\""
+# --- Browser-Einrichtung (ohne Kommandos) ------------------------------------
+# The platform issues the operator's browser certificate itself (PKCS#12
+# download) and the first device enrolls over https://enroll.<domain>/ with a
+# one-time token. The installer mints that token here over the loopback API
+# with the bootstrap operator token; when the call fails the operator gets the
+# hint to mint it on the dashboard page „Token & mTLS" instead — the
+# installation never aborts for it. With mtls off/optional only steps 1 and 3
+# are printed (a browser certificate is not needed there).
+if [ "$DRY" = 0 ]; then
+  BROWSER_TOKEN=$(awk '/^operator:/{print $2; exit}' "$BOOTSTRAP" 2>/dev/null) || true
+  BROWSER_LISTEN=$(aiploy_cfg_get listen /etc/aiploy/config.yaml 2>/dev/null) || true
+  BROWSER_LISTEN=${BROWSER_LISTEN:-127.0.0.1:8080}
+  BROWSER_ENROLL_TOKEN="" BROWSER_ENROLL_EXPIRES=""
+  case "$RESOLVED_MTLS_MODE" in
+    required)
+      if [ -n "$BROWSER_TOKEN" ]; then
+        BROWSER_OUT=$(curl -sS --max-time 10 -X POST \
+          -H "Authorization: Bearer $BROWSER_TOKEN" -H 'Content-Type: application/json' \
+          -d '{"ttl_minutes": 1440}' "http://${BROWSER_LISTEN}/v1/mtls/browser-enroll-tokens" 2>/dev/null) || BROWSER_OUT=""
+        if [ -n "$BROWSER_OUT" ]; then
+          BROWSER_ENROLL_TOKEN=$(printf '%s' "$BROWSER_OUT" | jq -r '.token // empty' 2>/dev/null) || BROWSER_ENROLL_TOKEN=""
+          BROWSER_ENROLL_EXPIRES=$(printf '%s' "$BROWSER_OUT" | jq -r '.expires_at // empty' 2>/dev/null) || BROWSER_ENROLL_EXPIRES=""
+          case "$BROWSER_ENROLL_TOKEN" in enr_*) ;; *) BROWSER_ENROLL_TOKEN="" ;; esac
+        fi
+      fi
+      ;;
+  esac
+  echo
+  echo "Browser-Einrichtung (ohne Kommandos):"
+  echo "  1. Wurzel installieren: http://ca.${DOMAIN}/root.cer (auf dem Gerät importieren; Fingerabdruck siehe oben vergleichen)"
+  if [ "$RESOLVED_MTLS_MODE" = required ]; then
+    echo "  2. Browser-Zertifikat: https://enroll.${DOMAIN}/"
+    if [ -n "$BROWSER_ENROLL_TOKEN" ]; then
+      echo "     Einrichtungs-Token (einmalig, 24 h): $BROWSER_ENROLL_TOKEN"
+      if [ -n "$BROWSER_ENROLL_EXPIRES" ]; then echo "     gültig bis: $BROWSER_ENROLL_EXPIRES"; fi
+    else
+      echo "     Einrichtungs-Token konnte hier nicht ausgestellt werden — im Dashboard unter „Token & mTLS“ den Knopf „Einrichtungs-Token für die Ersteinrichtung ausstellen“ benutzen."
+    fi
+  else
+    echo "  (mTLS ist ${RESOLVED_MTLS_MODE:-nicht eingerichtet}: ein Browser-Zertifikat ist nicht nötig — es lässt sich jederzeit im Dashboard unter „Token & mTLS“ ausstellen.)"
+  fi
+  echo "  3. Dashboard: https://ai-ploy.${DOMAIN}/ (falls unten ein Setup-Code gedruckt ist: damit anmelden)"
+fi
+
+# --- Agent machines (not the operator's browser) --------------------------------
+# The browser needs no command (block above). An agent machine still needs
+# its own certificate bound to its agent token: a one-time enrollment token
+# (dashboard „Token & mTLS" or the loopback call below) and the agent
+# installer with --enroll-token-file.
+if [ "$DRY" = 0 ] && [ -n "$RESOLVED_MTLS_MODE" ] && [ "$RESOLVED_MTLS_MODE" != off ]; then
+  echo
+  echo "Agent-Maschinen (mTLS $RESOLVED_MTLS_MODE): Enrollment-Token auf dieser Host oder im Dashboard ausstellen, dann den Agent-Installer mit --enroll-token-file:"
+  echo "  curl -sS -X POST http://${BROWSER_LISTEN:-127.0.0.1:8080}/v1/mtls/enroll-tokens -H \"Authorization: Bearer <operator token>\" -H 'Content-Type: application/json' -d '{\"token_id\":\"tok_...\",\"label\":\"<machine>\"}'"
   echo "  DNS record: enroll.${DOMAIN} A $(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
 fi
 

@@ -458,52 +458,86 @@ account exist only on the local host.
 
 ### Trusting the platform root in a browser or on a device
 
-`http://ca.<domain>/root.crt` serves the root as PEM (the agent installer, the
-attach flow and the aiploy client read this form). Browsers and the system key
-stores of iOS, iPadOS, Android and Windows install a root as **DER**: a PEM file
-named `.crt` is refused there with "ungültiges Profil" or an invalid-format
-message. The platform therefore also serves `http://ca.<domain>/root.cer`
-(DER, the same certificate — `full-function.sh` compares the fingerprints).
-Import that file (iOS/iPadOS: open it, then Settings → General → VPN & Device
-Management → install the profile, then enable it under Certificate Trust
-Settings; Android: Settings → Security → Encryption & credentials → Install a
-certificate → CA certificate; Windows/macOS/Linux: import into the system
-trust store) and compare the SHA-256 fingerprint with the one the installer
-printed.
+After the host one-liner everything happens in the browser; the installer
+prints the steps under **„Browser-Einrichtung (ohne Kommandos)"**. The root
+lives at `http://ca.<domain>/root.crt` (PEM — the agent installer, the attach
+flow and the aiploy client read this form). Browsers and the system key
+stores of iOS, iPadOS, Android and Windows install a root as **DER**: a PEM
+file named `.crt` is refused there with "ungültiges Profil" or an
+invalid-format message. The platform therefore serves
+`http://ca.<domain>/root.cer` (DER, the same certificate — `full-function.sh`
+compares the fingerprints). Download that file, import it and compare the
+SHA-256 fingerprint with the one the installer printed:
+
+- iOS/iPadOS: open it, then Settings → General → VPN & Device Management →
+  install the profile, then enable it under Certificate Trust Settings.
+- Android: Settings → Security → Encryption & credentials → Install a
+  certificate → CA certificate.
+- Windows/macOS/Linux: import into the system trust store.
 
 ### Public operation with a browser certificate
 
-With `exposure: public` the dashboard site requires a client certificate in
-addition to the password. Mint an enrollment token (dashboard or
-`aiploy mtls enroll-token`), enroll on the operator's machine
-(`aiploy mtls enroll`), then build a PKCS#12 bundle and import it into the
-browser by hand:
+The platform issues the operator's browser certificate itself and hands it
+out as a ready PKCS#12 file — **no command runs on the operator's machine**.
+The flow (the installer prints the URLs; the dashboard page „Token & mTLS"
+offers the same steps later):
+
+1. **Wurzel installieren** — `http://ca.<domain>/root.cer` (see above).
+2. **Zertifikat holen** — for the very first device open
+   `https://enroll.<domain>/` and use the **one-time enrollment token** the
+   installer printed (single use, 24 h via the installer, 60 minutes default
+   via the dashboard). Enter a device name and an import password; the page
+   answers with `aiploy-browser-<name>-<date>.p12`. Every further device
+   downloads its certificate directly on the dashboard page
+   `/hosts/local/mtls` („Browser-Zertifikat erstellen").
+3. **Import** — the bundle carries key and certificate together in the
+   encryption the importers accept (PBE-SHA1-3DES with a SHA-1 MAC — the
+   OpenSSL 3 default AES-256/PBKDF2 is refused by iOS, iPadOS, older macOS
+   and older Windows with "ungültiges Profil" or a wrong-password message):
+   - macOS/iOS/iPadOS: open the file, then Settings → Profile Downloaded → Install
+   - Windows: double click → install in the personal certificate store; Chrome and Edge use it
+   - Firefox: Settings → Privacy & Security → Certificates → View Certificates → Import
+   - Linux/Chrome: Settings → Privacy and security → Security → Manage certificates → Import
+4. **Dashboard** — `https://ai-ploy.<domain>/` (with `exposure: public` the
+   site asks for the client certificate, then the password).
+
+Decisions: browser certificates live **one year**, are **revocable** any time
+on the mTLS page („Widerrufen", effective at the next application check, like
+every client certificate), and belong to a dedicated operator token named
+`browser` that the platform creates once and keeps — **a password reset does
+not rotate that token** (otherwise a reset would kill every browser
+certificate and lock the operator out). The platform keeps neither the import
+password nor the bundle; the bundle is a transport file protected by the
+import password and is deleted right after the import. A `.crt` file alone is
+not enough — the browser needs key and certificate together.
+
+**Ohne Browser (Agent-Maschinen, Notfall):** the CLI path stays for agent
+machines. Mint an enrollment token for the machine's token (dashboard or
+`aiploy mtls enroll-token`), then enroll with
+`aiploy mtls enroll --enroll-token-file <file>` (writes `config.crt`,
+`config.key` next to the client configuration). Only as the emergency path
+for a browser — for example when the enroll page is unreachable — build the
+bundle by hand, with these algorithms:
 
 ```bash
-# the import password in a file only you can read (at least one character;
+# the import password in a file only you can read (at least four characters;
 # iOS and Windows refuse a bundle without a password)
 umask 077; printf '%s\n' 'the-import-password' > ~/.aiploy-p12-pass
 aiploy mtls export-p12 --password-file ~/.aiploy-p12-pass   # writes dashboard.p12 (0600)
 rm ~/.aiploy-p12-pass
-# or by hand with openssl — with these algorithms: OpenSSL 3 encrypts PKCS#12
-# with AES-256/PBKDF2 by default, which iOS, iPadOS, older macOS and older
-# Windows refuse ("Ungültiges Profil" or a wrong-password message)
+# or directly with openssl — the OpenSSL 3 default encryption is refused by
+# iOS, iPadOS, older macOS and older Windows ("ungültiges Profil")
 openssl pkcs12 -export -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 \
   -out dashboard.p12 -inkey ~/.config/aiploy/config.key -in ~/.config/aiploy/config.crt
 # import dashboard.p12 in the browser or the system key store (certificates →
 # personal), then delete the bundle and the password file
 ```
 
-`aiploy mtls enroll` writes the pair next to the client configuration
-(`config.crt`, `config.key`). The bundle is a transport file: it carries the
-private key in the oldest still supported encryption, which is why it is
-written 0600, protected by the import password and deleted right after the
-import. A `.crt` file alone is not enough — the browser needs key and
-certificate together (the PKCS#12 bundle).
-
 The guarded switch refuses `exposure: public` until at least one client
-certificate is enrolled (`409 client_certificate_missing`). ACME stays
-HTTP-01 only and untested until a real domain exists.
+certificate is enrolled (`409 client_certificate_missing`) — with the browser
+flow the first certificate comes from the enroll page or the dashboard
+download, so that needs no terminal either. ACME stays HTTP-01 only and
+untested until a real domain exists.
 
 ### Troubleshooting: "Caddy admin socket fehlt"
 

@@ -100,7 +100,7 @@ for the local host only.
 | `/projects/{p}` | Project form (repository, default branch, compose path), deploy key, GitHub connection, registry credentials, build secrets | Save (§4.2), verify repository, connect and disconnect GitHub, maintain credentials, delete project | |
 | `/projects/{p}/environments/{env}` | Status, deployments, logs, secrets, access protection, backups (beta, production) | Create environment, deploy, cancel, rollback, trigger, destroy, set secrets, access mode, create and restore backup, download logs | |
 | `/projects/{p}/production` | Current release, newest stable tag, list of stable tags, backups | Create production, **promote** a tag, rollback, backups (§4.3) | |
-| `/tokens`, `/mtls` | API tokens, enrollment tokens, client certificates | Create, revoke, mint (as spec 02) | |
+| `/tokens`, `/mtls` | API tokens, enrollment tokens, client certificates; on `/mtls` additionally the browser certificates of the dedicated token `browser` | Create, revoke, mint (as spec 02); browser certificate: create and download as PKCS#12, mint the one-time enrollment token for the first device, revoke — local host only | |
 | `/github-app` | Status of the GitHub App, registration, installation hint | Register (§4.8), enter app id and key, remove | yes |
 | `/settings` | Platform settings, grouped: runtime, reachability (TLS, exposure, mTLS), read-only startup settings | Save runtime settings (§4.1), start a guarded switch, confirm or revert on `/settings/pending` | yes |
 | `/logs` | Platform logs (aiployd, Caddy, firewall) | Tail, download (§4.4) | |
@@ -509,12 +509,30 @@ residual risks below when this is built.
 With `exposure: public` the dashboard site gets the same `client_auth` block as
 `api.<domain>`, and the daemon refuses to start when the persisted Caddyfile lacks it
 (as for the API). The operator's browser therefore needs a client certificate in
-addition to the password: mint an enrollment token (dashboard or
-`aiploy mtls enroll-token`), enroll on the operator's machine (`aiploy mtls enroll`),
-import key and certificate into the browser as PKCS#12 (`aiploy mtls export-p12
---password-file F`, or `openssl pkcs12 -export -keypbe PBE-SHA1-3DES -certpbe
-PBE-SHA1-3DES -macalg sha1` by hand — the OpenSSL 3 default encryption is refused by iOS,
-iPadOS, older macOS and older Windows; runbook). This step is manual in this version.
+addition to the password — and the platform issues that certificate itself, as a
+ready PKCS#12 download; no command runs on the operator's machine:
+
+- **Enrollment token:** the installer mints one over the loopback API with the
+  bootstrap operator token (`POST /v1/mtls/browser-enroll-tokens`, 24 h) and prints
+  it with `https://enroll.<domain>/`; the dashboard mints further tokens on the
+  „Token & mTLS" page (default 60 minutes, at most 24 h). Every token is single
+  use and shown exactly once.
+- **First device:** the enroll host serves `https://enroll.<domain>/` — one page
+  with the three steps: the root as DER (`http://ca.<domain>/root.cer`), a form
+  with the enrollment token, device name and import password
+  (`POST /browser-enroll` answers `application/x-pkcs12` with
+  `aiploy-browser-<label>-<date>.p12`), and the dashboard URL.
+- **Further devices:** the download form sits directly on the dashboard page
+  `/hosts/local/mtls` (`POST /hosts/local/mtls/browser-cert`): the route streams
+  the API's bundle with its `Content-Type`/`Content-Disposition`; the password is
+  used once for the bundle and never stored, flashed or logged.
+- **Lifetime and revocation:** browser certificates are issued for one year,
+  bound to the dedicated operator token `browser` (created once and kept — a
+  password reset does not rotate it) and revoked over the existing
+  `DELETE /v1/mtls/certs/{serial}` („Widerrufen" on the mTLS page).
+
+The CLI (`aiploy mtls enroll`, `aiploy mtls export-p12`, `openssl pkcs12`) stays
+for agent machines and as the emergency path (runbook).
 
 ### 7.3 Residual risks (accepted)
 
@@ -577,6 +595,8 @@ code for pinned roots, enrollment and renewal moves from `cmd/aiploy` into
 |---|---|
 | Session | 12 h absolute, 60 min idle |
 | Setup code | single use, 24 h |
+| Browser enrollment token | single use; 24 h via the installer, 60 min default via the dashboard (at most 24 h) |
+| Browser certificate | one year; revocable; bound to the dedicated operator token `browser` (not rotated by a password reset) |
 | GitHub `state` | 15 min, single use |
 | Guarded switch | 30–600 s to confirm (default 180); one at a time |
 | Login | 5 failures per account and 15 min; 10 attempts per IP and minute |
@@ -590,7 +610,8 @@ code for pinned roots, enrollment and renewal moves from `cmd/aiploy` into
 ## 11. Known limitations (planned)
 
 - ACME is HTTP-01 only (no DNS-01, no wildcards) and untested against a real domain.
-- The browser certificate for public operation is imported by hand (PKCS#12).
+- The browser certificate for public operation is issued by the platform and imported by
+  hand (one click, PKCS#12 download from the enroll page or the dashboard).
 - Metrics are a measurement over Docker's accounting; disk per environment covers named
   volumes and the work directory, not image layers.
 - Logs are tailed, not streamed.

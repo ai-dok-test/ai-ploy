@@ -131,10 +131,16 @@ the guarded switch for TLS/exposure/mTLS (confirmation through the switched
 configuration, automatic revert), platform logs, audit with filters and
 exports, metrics, and the GitHub App registration (registration over the
 manifest flow is pending the spike S-D1 — the form for app id and private key
-works). Further hosting hosts are **attached** as independent installations
-via the host line the installer prints (`aiploy-host: domain=… api=…
-fingerprint=… operator=…`); at most 32. Agents keep working over MCP, CLI and
-API only — they have no access to production (403, invisible). Details:
+works). After the host one-liner everything else happens in the browser, in
+three steps: install the platform root (`http://ca.<domain>/root.cer`), get
+the browser certificate as a ready PKCS#12 download from the platform (first
+device over `https://enroll.<domain>/` with the one-time enrollment token the
+installer printed, further devices directly on the „Token & mTLS" page), and
+open the dashboard — no command on your own machine. Further hosting hosts
+are **attached** as independent installations via the host line the installer
+prints (`aiploy-host: domain=… api=… fingerprint=… operator=…`); at most 32.
+Agents keep working over MCP, CLI and API only — they have no access to
+production (403, invisible). Details:
 `docs/spec/07-dashboard.md`, runbook section "Dashboard (phase D)".
 
 ## Security in brief
