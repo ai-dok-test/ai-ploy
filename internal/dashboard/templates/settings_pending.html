@@ -4,37 +4,65 @@
 
 <p>Die geänderte Konfiguration ist geladen, aber nicht bestätigt. Bestätigen Sie, solange der Browser sie erreicht — sonst setzt der Timer zurück.</p>
 
-<section>
-  <h2>Änderungen</h2>
-  <div class="table-scroll">
-  <table>
-    <caption>Änderungen der ungesicherten Konfiguration</caption>
-    <thead>
-      <tr><th scope="col">Schlüssel</th><th scope="col">Neuer Wert</th></tr>
-    </thead>
-    <tbody>
-      {{range .Data.Changes}}
-      <tr><td><code>{{.K}}</code></td><td><code>{{.V}}</code></td></tr>
-      {{end}}
-    </tbody>
-  </table>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Änderungen</h2>
+  </header>
+  <div class="card-body">
+    <div class="table-scroll">
+    <table>
+      <caption>Änderungen der ungesicherten Konfiguration</caption>
+      <thead>
+        <tr><th scope="col">Schlüssel</th><th scope="col">Neuer Wert</th></tr>
+      </thead>
+      <tbody>
+        {{range .Data.Changes}}
+        <tr><td><code>{{.K}}</code></td><td><code>{{.V}}</code></td></tr>
+        {{end}}
+      </tbody>
+    </table>
+    </div>
   </div>
 </section>
 
-<section>
-  <h2>Bestätigung</h2>
-  <p>Frist: <strong>{{.Data.ConfirmUntil}}</strong> — Rest:
-    <strong><span data-poll="/hosts/local/json/settings/pending" data-poll-text="seconds_left">{{.Data.SecondsLeft}}</span> Sekunden</strong>
-  </p>
-  <p class="note">Die Bestätigung zählt nur, wenn der Browser die Plattform unter der neuen Konfiguration erreicht (die Generation kommt von Caddy, nicht von dieser Seite). Antwortet die Bestätigung mit 409, wurde Caddy vermutlich neu gestartet — die Konfiguration wurde neu geladen, bitte erneut bestätigen.</p>
-  <form method="post" action="/hosts/local/settings/pending/confirm">
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit" class="primary">Bestätigen</button>
-  </form>
-  <form method="post" action="/hosts/local/settings/pending/revert">
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit" class="primary">Zurücksetzen</button>
-  </form>
-  <p><a href="/hosts/local/settings">Zurück zu den Einstellungen</a></p>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Bestätigung</h2>
+  </header>
+  <div class="card-body">
+    <p>Frist: <strong>{{.Data.ConfirmUntil}}</strong> — Rest:
+      <strong><span data-poll="/hosts/local/json/settings/pending" data-poll-text="seconds_left">{{.Data.SecondsLeft}}</span> Sekunden</strong>
+    </p>
+    <p class="note">Die Bestätigung zählt nur, wenn der Browser die Plattform unter der neuen Konfiguration erreicht (die Generation kommt von Caddy, nicht von dieser Seite). Antwortet die Bestätigung mit 409, wurde Caddy vermutlich neu gestartet — die Konfiguration wurde neu geladen, bitte erneut bestätigen.</p>
+    <p><a href="/hosts/local/settings">Zurück zu den Einstellungen</a></p>
+  </div>
+  <div class="card-footer">
+    <form method="post" action="/hosts/local/settings/pending/confirm">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <button type="submit" class="primary">Bestätigen</button>
+    </form>
+    <button type="button" class="danger" data-dialog-open="revert-pending">Zurücksetzen</button>
+  </div>
+  <dialog class="dialog" id="revert-pending">
+    <form method="post" action="/hosts/local/settings/pending/revert">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <div class="dialog-header">
+        <h3 class="dialog-title">Änderung zurücksetzen</h3>
+      </div>
+      <div class="dialog-body">
+        <p>Die geladene Konfiguration wird verworfen — die vorherige Konfiguration ist wieder aktiv.</p>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="outline" data-dialog-close>Abbrechen</button>
+        <button type="submit" class="danger">Zurücksetzen</button>
+      </div>
+    </form>
+  </dialog>
+  <noscript>
+    <form method="post" action="/hosts/local/settings/pending/revert" class="inline">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <button type="submit" class="danger">Zurücksetzen</button>
+    </form>
+  </noscript>
 </section>
 {{end}}

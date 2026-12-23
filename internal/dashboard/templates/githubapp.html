@@ -2,48 +2,66 @@
 {{define "content"}}
 <h1>GitHub-App</h1>
 
-<section>
-  <h2>Status</h2>
-  {{if .Data.Err}}<p class="formerror">{{.Data.Err}}</p>{{end}}
-  {{if .Data.Configured}}
-  <p>Konfiguriert. App-ID: <strong>{{.Data.AppID}}</strong>{{if .Data.Fingerprint}}, Key-Fingerprint: <code>{{.Data.Fingerprint}}</code>{{end}}.</p>
-  {{else if .Data.KeySet}}
-  <p>Es ist ein Private Key gespeichert, aber keine gültige App-ID gesetzt.</p>
-  {{else}}
-  <p>Noch nicht konfiguriert.</p>
-  {{end}}
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Status</h2>
+  </header>
+  <div class="card-body">
+    {{if .Data.Err}}<p class="formerror">{{.Data.Err}}</p>{{end}}
+    {{if .Data.Configured}}
+    <p>Konfiguriert. App-ID: <strong>{{.Data.AppID}}</strong>{{if .Data.Fingerprint}}, Key-Fingerprint: <code>{{.Data.Fingerprint}}</code>{{end}}.</p>
+    {{else if .Data.KeySet}}
+    <p>Es ist ein Private Key gespeichert, aber keine gültige App-ID gesetzt.</p>
+    {{else}}
+    <p>Noch nicht konfiguriert.</p>
+    {{end}}
+  </div>
 </section>
 
-<section>
-  <h2>App-ID und Private Key</h2>
-  <p>Tragen Sie die Zugangsdaten einer bestehenden GitHub-App ein (App-Einstellungen auf github.com). Der Private Key wird verschlüsselt gespeichert und niemals wieder angezeigt.</p>
-  <p class="note">Die Registrierung aus dem Dashboard (Manifest-Flow) ist in dieser Version nicht enthalten — bitte hier manuell eintragen.</p>
-  <form method="post" action="/hosts/local/github-app/save">
-    <label>App-ID (numerisch)
-      <input name="app_id" value="{{$.Val "app_id" .Data.AppID}}" required maxlength="20">
-    </label>
-    <label>Private Key (PEM, PKCS#1 oder PKCS#8)
-      <textarea name="private_key" rows="10" required></textarea>
-    </label>
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit" class="primary">Speichern</button>
-  </form>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">App-ID und Private Key</h2>
+  </header>
+  <div class="card-body">
+    <p>Tragen Sie die Zugangsdaten einer bestehenden GitHub-App ein (App-Einstellungen auf github.com). Der Private Key wird verschlüsselt gespeichert und niemals wieder angezeigt.</p>
+    <p class="note">Die Registrierung aus dem Dashboard (Manifest-Flow) ist in dieser Version nicht enthalten — bitte hier manuell eintragen.</p>
+    <form method="post" action="/hosts/local/github-app/save">
+      <div class="field">
+        <label class="field-label" for="github-app-id">App-ID (numerisch)</label>
+        <input id="github-app-id" type="text" name="app_id" value="{{$.Val "app_id" .Data.AppID}}" required maxlength="20">
+      </div>
+      <div class="field">
+        <label class="field-label" for="github-app-key">Private Key (PEM, PKCS#1 oder PKCS#8)</label>
+        <textarea id="github-app-key" name="private_key" rows="10" required></textarea>
+      </div>
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <button type="submit" class="primary">Speichern</button>
+    </form>
+  </div>
 </section>
 
-<section>
-  <h2>Installation</h2>
-  <p>Installieren Sie die App auf <strong>allen Repositories</strong> („All repositories“) unter <code>https://github.com/settings/installations</code>.</p>
-  <p>Neue Projekte mit einer <code>https://github.com/…</code>-Repository-URL lösen ihre Installation danach automatisch auf — kein weiter Schritt pro Projekt nötig.</p>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Installation</h2>
+  </header>
+  <div class="card-body">
+    <p>Installieren Sie die App auf <strong>allen Repositories</strong> („All repositories“) unter <code>https://github.com/settings/installations</code>.</p>
+    <p>Neue Projekte mit einer <code>https://github.com/…</code>-Repository-URL lösen ihre Installation danach automatisch auf — kein weiter Schritt pro Projekt nötig.</p>
+  </div>
 </section>
 
 {{if .Data.Configured}}
-<section>
-  <h2>Entfernen</h2>
-  <p>Entfernt App-ID und Private Key. Projekte fallen auf den Deploy-Key-Pfad zurück.</p>
-  <form method="post" action="/hosts/local/github-app/remove">
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit" class="danger">Entfernen</button>
-  </form>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Entfernen</h2>
+  </header>
+  <div class="card-body">
+    <p>Entfernt App-ID und Private Key. Projekte fallen auf den Deploy-Key-Pfad zurück.</p>
+    <form method="post" action="/hosts/local/github-app/remove">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <button type="submit" class="danger">Entfernen</button>
+    </form>
+  </div>
 </section>
 {{end}}
 {{end}}

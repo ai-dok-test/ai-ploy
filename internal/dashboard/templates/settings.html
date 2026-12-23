@@ -3,125 +3,143 @@
 <h1>Einstellungen</h1>
 {{if .Data.Err}}<p class="formerror">{{.Data.Err}}</p>{{end}}
 
-<section>
-  <h2>Laufzeit</h2>
-  <p>Wirken ohne Neustart (im nächsten Durchlauf des jeweiligen Loops). Gespeichert werden nur geänderte Felder; ein eingereichter Wert <code>***</code> bleibt unverändert (die API behält den gespeicherten Wert).</p>
-  {{if .Data.Runtime}}
-  <form method="post" action="/hosts/local/settings/save">
-    <div class="table-scroll" tabindex="0" role="region" aria-label="Laufzeit-Einstellungen">
-    <table class="cards">
-      <caption>Laufzeit-Einstellungen</caption>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Laufzeit</h2>
+  </header>
+  <div class="card-body">
+    <p>Wirken ohne Neustart (im nächsten Durchlauf des jeweiligen Loops). Gespeichert werden nur geänderte Felder; ein eingereichter Wert <code>***</code> bleibt unverändert (die API behält den gespeicherten Wert).</p>
+    {{if .Data.Runtime}}
+    <form method="post" action="/hosts/local/settings/save">
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Laufzeit-Einstellungen">
+      <table class="cards">
+        <caption>Laufzeit-Einstellungen</caption>
+        <thead>
+          <tr><th scope="col">Schlüssel</th><th scope="col">Wert</th><th scope="col">Quelle</th></tr>
+        </thead>
+        <tbody>
+          {{$csrf := $.CSRF}}
+          {{range .Data.Runtime}}
+          <tr>
+            <td data-label="Schlüssel"><code>{{.Key}}</code>{{if .Ignored}} <span class="badge">ignoriert</span>{{end}}</td>
+            <td data-label="Wert">
+              {{if .Env}}
+              <code>{{.Value}}</code> — durch Umgebungsvariable gesetzt, hier nicht änderbar
+              {{else}}
+              <input name="set_{{.Key}}" value="{{$.Val (printf "set_%s" .Key) .Value}}" maxlength="2000" aria-label="{{.Key}}">
+              {{end}}
+            </td>
+            <td data-label="Quelle">{{.Source}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+      </div>
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <button type="submit" class="primary">Speichern</button>
+    </form>
+    {{else}}
+    <p class="note">Keine Laufzeit-Einstellungen vorhanden.</p>
+    {{end}}
+  </div>
+</section>
+
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Erreichbarkeit</h2>
+  </header>
+  <div class="card-body">
+    <p>Diese fünf Schlüssel ändern die Caddy-Konfiguration <strong>jeder</strong> Seite. Sie laufen als ungesicherter Wechsel: die Änderung wird geladen, aber erst nach Bestätigung dauerhaft — sonst setzt ein Timer zurück.</p>
+    <div class="table-scroll">
+    <table>
+      <caption>Erreichbarkeit</caption>
       <thead>
         <tr><th scope="col">Schlüssel</th><th scope="col">Wert</th><th scope="col">Quelle</th></tr>
       </thead>
       <tbody>
-        {{$csrf := $.CSRF}}
-        {{range .Data.Runtime}}
+        <tr><td><code>tls_mode</code></td><td>{{.Data.Reach.TLSMode}}</td><td>{{.Data.Reach.TLSSource}}</td></tr>
+        <tr><td><code>exposure</code></td><td>{{.Data.Reach.Exposure}}</td><td>{{.Data.Reach.ExposureSource}}</td></tr>
+        <tr><td><code>acme_email</code></td><td>{{.Data.Reach.ACMEEmail}}</td><td>{{.Data.Reach.ACMESource}}</td></tr>
+        <tr><td><code>mtls_mode</code></td><td>{{.Data.Reach.MTLSMode}}</td><td>{{.Data.Reach.MTLSSource}}</td></tr>
+        <tr><td><code>mtls_enroll_cidrs</code></td><td>{{.Data.Reach.CIDRs}}</td><td>{{.Data.Reach.CIDRSource}}</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p class="note">Quelle „environment“ heißt: die Umgebungsvariable überschreibt den Schlüssel; der Wechsel nimmt ihn nicht an.</p>
+    <form method="post" action="/hosts/local/settings/proxy">
+      <div class="field">
+        <label class="field-label" for="reach-tls-mode">tls_mode</label>
+        <select id="reach-tls-mode" name="tls_mode">
+          {{$cur := .Data.Reach.TLSMode}}
+          <option value="internal" {{if eq $cur "internal"}}selected{{end}}>internal</option>
+          <option value="acme" {{if eq $cur "acme"}}selected{{end}}>acme</option>
+        </select>
+      </div>
+      <div class="field">
+        <label class="field-label" for="reach-exposure">exposure</label>
+        <select id="reach-exposure" name="exposure">
+          {{$cure := .Data.Reach.Exposure}}
+          <option value="lan" {{if eq $cure "lan"}}selected{{end}}>lan</option>
+          <option value="public" {{if eq $cure "public"}}selected{{end}}>public</option>
+        </select>
+      </div>
+      <div class="field">
+        <label class="field-label" for="reach-acme-email">acme_email</label>
+        <input id="reach-acme-email" type="text" name="acme_email" value="{{$.Val "acme_email" .Data.Reach.ACMEEmail}}" maxlength="254">
+      </div>
+      <div class="field">
+        <label class="field-label" for="reach-mtls-mode">mtls_mode</label>
+        <select id="reach-mtls-mode" name="mtls_mode">
+          {{$curm := .Data.Reach.MTLSMode}}
+          <option value="off" {{if eq $curm "off"}}selected{{end}}>off</option>
+          <option value="optional" {{if eq $curm "optional"}}selected{{end}}>optional</option>
+          <option value="required" {{if eq $curm "required"}}selected{{end}}>required</option>
+        </select>
+      </div>
+      <div class="field">
+        <label class="field-label" for="reach-enroll-cidrs">mtls_enroll_cidrs (Komma-getrennt)</label>
+        <input id="reach-enroll-cidrs" type="text" name="mtls_enroll_cidrs" value="{{$.Val "mtls_enroll_cidrs" .Data.Reach.CIDRs}}" maxlength="2048">
+      </div>
+      <div class="field">
+        <label class="field-label" for="reach-confirm-seconds">confirm_seconds (30–600, Standard 180)</label>
+        <input id="reach-confirm-seconds" type="text" name="confirm_seconds" inputmode="numeric" value="{{$.Val "confirm_seconds" "180"}}">
+      </div>
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <button type="submit" class="primary">Wechsel starten</button>
+    </form>
+    <div class="note">
+      <p><strong>Wechsel zu ACME:</strong> benötigt eine öffentliche Domain und die Ports 80/443 erreichbar aus dem Internet — sonst feuert der Rücksetz-Timer.</p>
+      <p><strong>Wechsel von ACME auf die interne CA:</strong> benötigt die Plattform-Root im Browser — sonst feuert der Rücksetz-Timer.</p>
+      <p>Während des Zeitraums sind die Agenten abgeschnitten. Bestätigt wird nur, wenn der Browser die Plattform unter der neuen Konfiguration erreicht.</p>
+    </div>
+  </div>
+</section>
+
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Start</h2>
+  </header>
+  <div class="card-body">
+    <p>Start-up-Einstellungen sind schreibgeschützt (Domain, Listener, Pfade) — sie bleiben beim Installer.</p>
+    {{if .Data.Startup}}
+    <div class="table-scroll" tabindex="0" role="region" aria-label="Start-up-Einstellungen">
+    <table>
+      <caption>Start-up-Einstellungen</caption>
+      <thead>
+        <tr><th scope="col">Schlüssel</th><th scope="col">Wert</th><th scope="col">Quelle</th></tr>
+      </thead>
+      <tbody>
+        {{range .Data.Startup}}
         <tr>
-          <td data-label="Schlüssel"><code>{{.Key}}</code>{{if .Ignored}} <span class="badge">ignoriert</span>{{end}}</td>
-          <td data-label="Wert">
-            {{if .Env}}
-            <code>{{.Value}}</code> — durch Umgebungsvariable gesetzt, hier nicht änderbar
-            {{else}}
-            <input name="set_{{.Key}}" value="{{$.Val (printf "set_%s" .Key) .Value}}" maxlength="2000" aria-label="{{.Key}}">
-            {{end}}
-          </td>
-          <td data-label="Quelle">{{.Source}}</td>
+          <td><code>{{.Key}}</code></td>
+          <td><code>{{.Value}}</code></td>
+          <td>{{.Source}}</td>
         </tr>
         {{end}}
       </tbody>
     </table>
     </div>
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit" class="primary">Speichern</button>
-  </form>
-  {{else}}
-  <p class="note">Keine Laufzeit-Einstellungen vorhanden.</p>
-  {{end}}
-</section>
-
-<section>
-  <h2>Erreichbarkeit</h2>
-  <p>Diese fünf Schlüssel ändern die Caddy-Konfiguration <strong>jeder</strong> Seite. Sie laufen als ungesicherter Wechsel: die Änderung wird geladen, aber erst nach Bestätigung dauerhaft — sonst setzt ein Timer zurück.</p>
-  <div class="table-scroll">
-  <table>
-    <caption>Erreichbarkeit</caption>
-    <thead>
-      <tr><th scope="col">Schlüssel</th><th scope="col">Wert</th><th scope="col">Quelle</th></tr>
-    </thead>
-    <tbody>
-      <tr><td><code>tls_mode</code></td><td>{{.Data.Reach.TLSMode}}</td><td>{{.Data.Reach.TLSSource}}</td></tr>
-      <tr><td><code>exposure</code></td><td>{{.Data.Reach.Exposure}}</td><td>{{.Data.Reach.ExposureSource}}</td></tr>
-      <tr><td><code>acme_email</code></td><td>{{.Data.Reach.ACMEEmail}}</td><td>{{.Data.Reach.ACMESource}}</td></tr>
-      <tr><td><code>mtls_mode</code></td><td>{{.Data.Reach.MTLSMode}}</td><td>{{.Data.Reach.MTLSSource}}</td></tr>
-      <tr><td><code>mtls_enroll_cidrs</code></td><td>{{.Data.Reach.CIDRs}}</td><td>{{.Data.Reach.CIDRSource}}</td></tr>
-    </tbody>
-  </table>
+    {{end}}
   </div>
-  <p class="note">Quelle „environment“ heißt: die Umgebungsvariable überschreibt den Schlüssel; der Wechsel nimmt ihn nicht an.</p>
-  <form method="post" action="/hosts/local/settings/proxy">
-    <label>tls_mode
-      <select name="tls_mode">
-        {{$cur := .Data.Reach.TLSMode}}
-        <option value="internal" {{if eq $cur "internal"}}selected{{end}}>internal</option>
-        <option value="acme" {{if eq $cur "acme"}}selected{{end}}>acme</option>
-      </select>
-    </label>
-    <label>exposure
-      <select name="exposure">
-        {{$cure := .Data.Reach.Exposure}}
-        <option value="lan" {{if eq $cure "lan"}}selected{{end}}>lan</option>
-        <option value="public" {{if eq $cure "public"}}selected{{end}}>public</option>
-      </select>
-    </label>
-    <label>acme_email
-      <input name="acme_email" value="{{$.Val "acme_email" .Data.Reach.ACMEEmail}}" maxlength="254">
-    </label>
-    <label>mtls_mode
-      <select name="mtls_mode">
-        {{$curm := .Data.Reach.MTLSMode}}
-        <option value="off" {{if eq $curm "off"}}selected{{end}}>off</option>
-        <option value="optional" {{if eq $curm "optional"}}selected{{end}}>optional</option>
-        <option value="required" {{if eq $curm "required"}}selected{{end}}>required</option>
-      </select>
-    </label>
-    <label>mtls_enroll_cidrs (Komma-getrennt)
-      <input name="mtls_enroll_cidrs" value="{{$.Val "mtls_enroll_cidrs" .Data.Reach.CIDRs}}" maxlength="2048">
-    </label>
-    <label>confirm_seconds (30–600, Standard 180)
-      <input name="confirm_seconds" inputmode="numeric" value="{{$.Val "confirm_seconds" "180"}}">
-    </label>
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit" class="primary">Wechsel starten</button>
-  </form>
-  <div class="note">
-    <p><strong>Wechsel zu ACME:</strong> benötigt eine öffentliche Domain und die Ports 80/443 erreichbar aus dem Internet — sonst feuert der Rücksetz-Timer.</p>
-    <p><strong>Wechsel von ACME auf die interne CA:</strong> benötigt die Plattform-Root im Browser — sonst feuert der Rücksetz-Timer.</p>
-    <p>Während des Zeitraums sind die Agenten abgeschnitten. Bestätigt wird nur, wenn der Browser die Plattform unter der neuen Konfiguration erreicht.</p>
-  </div>
-</section>
-
-<section>
-  <h2>Start</h2>
-  <p>Start-up-Einstellungen sind schreibgeschützt (Domain, Listener, Pfade) — sie bleiben beim Installer.</p>
-  {{if .Data.Startup}}
-  <div class="table-scroll" tabindex="0" role="region" aria-label="Start-up-Einstellungen">
-  <table>
-    <caption>Start-up-Einstellungen</caption>
-    <thead>
-      <tr><th scope="col">Schlüssel</th><th scope="col">Wert</th><th scope="col">Quelle</th></tr>
-    </thead>
-    <tbody>
-      {{range .Data.Startup}}
-      <tr>
-        <td><code>{{.Key}}</code></td>
-        <td><code>{{.Value}}</code></td>
-        <td>{{.Source}}</td>
-      </tr>
-      {{end}}
-    </tbody>
-  </table>
-  </div>
-  {{end}}
 </section>
 {{end}}

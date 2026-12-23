@@ -2,54 +2,90 @@
 {{define "content"}}
 <h1>mTLS</h1>
 
-<section>
-  <h2>Status</h2>
-  {{if .Data.Err}}<p class="formerror">{{.Data.Err}}</p>{{end}}
-  <p>Modus: <strong>{{if .Data.Mode}}{{.Data.Mode}}{{else}}unbekannt{{end}}</strong></p>
-  {{if .Data.CAFingerprint}}<p>Client-CA-Fingerprint: <code>{{.Data.CAFingerprint}}</code></p>{{end}}
-  {{if .Data.HealthErr}}<p class="note">{{.Data.HealthErr}}</p>{{end}}
-  {{if .Data.Disabled}}<p class="note">mTLS ist aus (mtls_mode: off) — Zertifikate können weder ausgestellt noch geprüft werden. Der Wechsel läuft über die Einstellungen.</p>{{end}}
-</section>
-
-<section>
-  <h2>Anmeldung</h2>
-  <p>Die Anmeldung am Dashboard läuft mit Passwort und TOTP-Code — ein Browser-Zertifikat ist nicht mehr nötig. Für einen neuen Rechner genügt: die Plattform-Wurzel installieren (<a href="http://ca.{{.Data.Domain}}/root.cer">http://ca.{{.Data.Domain}}/root.cer</a>) und sich anmelden.</p>
-  <p>Die Client-Zertifikate unten gehören zu den Agent-Maschinen und den angebundenen Servern (mTLS zwischen den Maschinen bleibt unverändert). Eine Agent-Maschine richtet ihr Zertifikat mit <code>aiploy mtls enroll --enroll-token-file &lt;datei&gt;</code> ein — der Installer erledigt das mit dem Enrollment-Token von der Token-Seite.</p>
-</section>
-
-<section>
-  <h2>Client-Zertifikate</h2>
-  {{if not .Data.Disabled}}
-  <div class="table-scroll" tabindex="0" role="region" aria-label="Client-Zertifikate">
-  <table>
-    <caption>Client-Zertifikate</caption>
-    <thead>
-      <tr><th scope="col">Seriennummer</th><th scope="col">Label</th><th scope="col">Fingerprint</th><th scope="col">Ausgestellt</th><th scope="col">Läuft ab</th><th scope="col">Status</th><th scope="col">Aktion</th></tr>
-    </thead>
-    <tbody>
-      {{$csrf := $.CSRF}}{{$host := $.HostID}}
-      {{range .Data.Certs}}
-      <tr>
-        <td><code>{{.Serial}}</code></td>
-        <td>{{.Label}}</td>
-        <td><code>{{.Fingerprint}}</code></td>
-        <td>{{.Issued}}</td>
-        <td>{{.Expires}}</td>
-        <td>{{if .Revoked}}widerrufen{{else}}aktiv{{end}}</td>
-        <td>
-          {{if not .Revoked}}
-          <form method="post" action="/hosts/{{$host}}/mtls/revoke-cert" class="inline">
-            <input type="hidden" name="_csrf" value="{{$csrf}}">
-            <input type="hidden" name="serial" value="{{.Serial}}">
-            <button type="submit" class="danger">Widerrufen</button>
-          </form>
-          {{end}}
-        </td>
-      </tr>
-      {{end}}
-    </tbody>
-  </table>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Status</h2>
+  </header>
+  <div class="card-body">
+    {{if .Data.Err}}<p class="formerror">{{.Data.Err}}</p>{{end}}
+    <p>Modus: <strong>{{if .Data.Mode}}{{.Data.Mode}}{{else}}unbekannt{{end}}</strong></p>
+    {{if .Data.CAFingerprint}}<p>Client-CA-Fingerprint: <code>{{.Data.CAFingerprint}}</code></p>{{end}}
+    {{if .Data.HealthErr}}<p class="note">{{.Data.HealthErr}}</p>{{end}}
+    {{if .Data.Disabled}}<p class="note">mTLS ist aus (mtls_mode: off) — Zertifikate können weder ausgestellt noch geprüft werden. Der Wechsel läuft über die Einstellungen.</p>{{end}}
   </div>
-  {{end}}
+</section>
+
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Anmeldung</h2>
+  </header>
+  <div class="card-body">
+    <p>Die Anmeldung am Dashboard läuft mit Passwort und TOTP-Code — ein Browser-Zertifikat ist nicht mehr nötig. Für einen neuen Rechner genügt: die Plattform-Wurzel installieren (<a href="http://ca.{{.Data.Domain}}/root.cer">http://ca.{{.Data.Domain}}/root.cer</a>) und sich anmelden.</p>
+    <p>Die Client-Zertifikate unten gehören zu den Agent-Maschinen und den angebundenen Servern (mTLS zwischen den Maschinen bleibt unverändert). Eine Agent-Maschine richtet ihr Zertifikat mit <code>aiploy mtls enroll --enroll-token-file &lt;datei&gt;</code> ein — der Installer erledigt das mit dem Enrollment-Token von der Token-Seite.</p>
+  </div>
+</section>
+
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Client-Zertifikate</h2>
+  </header>
+  <div class="card-body">
+    {{if not .Data.Disabled}}
+    <div class="table-scroll" tabindex="0" role="region" aria-label="Client-Zertifikate">
+    <table>
+      <caption>Client-Zertifikate</caption>
+      <thead>
+        <tr><th scope="col">Seriennummer</th><th scope="col">Label</th><th scope="col">Fingerprint</th><th scope="col">Ausgestellt</th><th scope="col">Läuft ab</th><th scope="col">Status</th><th scope="col">Aktion</th></tr>
+      </thead>
+      <tbody>
+        {{$csrf := $.CSRF}}{{$host := $.HostID}}
+        {{range .Data.Certs}}
+        <tr>
+          <td><code>{{.Serial}}</code></td>
+          <td>{{.Label}}</td>
+          <td><code>{{.Fingerprint}}</code></td>
+          <td>{{.Issued}}</td>
+          <td>{{.Expires}}</td>
+          <td>{{if .Revoked}}widerrufen{{else}}aktiv{{end}}</td>
+          <td>
+            {{if not .Revoked}}
+            <details class="menu">
+              <summary class="menu-trigger" aria-label="Aktionen für das Zertifikat {{.Label}}">⋯</summary>
+              <div class="menu-items">
+                <button type="button" class="danger" data-dialog-open="revoke-cert-{{.Serial}}">Widerrufen</button>
+              </div>
+            </details>
+            <dialog class="dialog" id="revoke-cert-{{.Serial}}">
+              <form method="post" action="/hosts/{{$host}}/mtls/revoke-cert">
+                <input type="hidden" name="_csrf" value="{{$csrf}}">
+                <input type="hidden" name="serial" value="{{.Serial}}">
+                <div class="dialog-header">
+                  <h3 class="dialog-title">Zertifikat {{.Label}} widerrufen</h3>
+                </div>
+                <div class="dialog-body">
+                  <p>Das Zertifikat {{.Serial}} wird widerrufen und kann danach nicht mehr benutzt werden.</p>
+                </div>
+                <div class="dialog-footer">
+                  <button type="button" class="outline" data-dialog-close>Abbrechen</button>
+                  <button type="submit" class="danger">Widerrufen</button>
+                </div>
+              </form>
+            </dialog>
+            <noscript>
+              <form method="post" action="/hosts/{{$host}}/mtls/revoke-cert" class="inline">
+                <input type="hidden" name="_csrf" value="{{$csrf}}">
+                <input type="hidden" name="serial" value="{{.Serial}}">
+                <button type="submit" class="danger">Widerrufen</button>
+              </form>
+            </noscript>
+            {{end}}
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+    </div>
+    {{end}}
+  </div>
 </section>
 {{end}}
