@@ -14,7 +14,7 @@
 | [`plan/verifikation.md`](plan/verifikation.md) | Evidence for feasibility, security and operations |
 | [`plan/fehlende-features.md`](plan/fehlende-features.md) | Plan of still missing features (priorities P0–P3, acceptance criteria) |
 | [`plan/phaseC.md`](plan/phaseC.md) | Phase C: hardening, validator in Go, mTLS — spikes, decisions, results |
-| [`plan/phaseD.md`](plan/phaseD.md) | Phase D: dashboard, production, settings, attached hosts — spikes, decisions, passes, results (2026-12-22) |
+| [`plan/phaseD.md`](plan/phaseD.md) | Phase D: dashboard, production, settings, attached hosts — spikes, decisions, passes, results (2026-12-22, browser setup 2026-12-23) |
 | [`intent/dashboard.md`](intent/dashboard.md) | Confirmed intent of 2026-12-22: operable operator panel under `ai-ploy.<domain>` (interview) |
 | [`spec/07-dashboard.md`](spec/07-dashboard.md) | Dashboard and operator API: login, pages, settings and guarded switch, production, logs, metrics, attached hosts (implemented 2026-12-22; manifest registration open, S-D1) |
 | [`adr/0002-rootless-docker.md`](adr/0002-rootless-docker.md) | Decision: rootless Docker evaluated, not adopted |

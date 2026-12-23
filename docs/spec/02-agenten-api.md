@@ -190,6 +190,15 @@ Operator only (agent: `403 forbidden`). Hosts: hostname with optional port, no s
 | `POST` | `/mtls/renew` | Certificate **and** token required. Body: `{"csr": …, "label": …}` → new certificate |
 | `GET` | `/mtls/certs` | Operator only. Newest 100: serial, token id, label, fingerprint, issued_at, not_after, revoked_at |
 | `DELETE` | `/mtls/certs/{serial}` | Operator only. Immediate effect at the API layer (404 unknown, idempotent 200) |
+| `GET` | `/mtls/browser-certs` | Operator only (2026-12-23). The certificates of the operator's browsers: `{"token_id", "certificates": [{serial, label, fingerprint, issued_at, not_after, revoked_at}]}` |
+| `POST` | `/mtls/browser-certs` | Operator only. Body `{"label": "1–64 Zeichen", "password": "4–256 Zeichen"}` → `201 application/x-pkcs12` (key generated on the host, certificate bound to the dedicated operator token `browser`, one year; audit `mtls.browser_cert`) |
+| `POST` | `/mtls/browser-enroll-tokens` | Operator only. Body `{"label"?, "ttl_minutes"?}` (default 60, max 1440) → `201 {"token": "enr_…", "expires_at", "token_id"}`, shown once (audit `mtls.browser_enroll_token`); for the first device, which enrolls over `https://enroll.<domain>/` (form: token, device name, import password → PKCS#12) |
+
+The platform root is served in two forms: `http://ca.<domain>/root.crt` (PEM — agent
+installer, attach, `aiploy`) and `http://ca.<domain>/root.cer` (DER — the form iOS,
+iPadOS, Android and Windows install as a trusted root). `POST /projects/{p}/github/check`
+is operator only like `PUT`/`DELETE` of the same resource; agents get the automatic
+resolution at creation, verify and deployment.
 
 The certificate is bound to the token of its enrollment credential; with `mtls_mode: required` a request without a valid bound certificate is rejected (`401 client_certificate_required` / `client_certificate_invalid`). With `mtls_mode: off` all five endpoints answer `409 mtls_disabled`. Audit: `mtls.enroll_token.create`, `mtls.enroll`, `mtls.renew`, `mtls.revoke`, `mtls.evict`.
 
@@ -203,7 +212,7 @@ The certificate is bound to the token of its enrollment credential; with `mtls_m
 | `PUT` | `/projects/{p}/github` | `operator` | Body `{"installation_id": 456}`; without it the installation is resolved via the App JWT (github.com URLs only, App required) |
 | `GET` | `/projects/{p}/github` | `operator`; `agent` for its own project | `{"installation_id": 456|null, "app_configured": bool}` |
 | `DELETE` | `/projects/{p}/github` | `operator` | Removes the installation |
-| `POST` | `/projects/{p}/github/check` | `operator`; `agent` for its own project | Resolves a missing installation on demand (audit `github_installation.auto` when it resolves) and reports `{"installed", "installation_id", "repo_url_is_github", "app_configured", "error"}` — never credentials |
+| `POST` | `/projects/{p}/github/check` | `operator` | Resolves a missing installation on demand (audit `github_installation.auto` when it resolves) and reports `{"installed", "installation_id", "repo_url_is_github", "app_configured", "error"}` — never credentials |
 
 **Automatic resolution.** For `https://github.com/…` URLs the installation is resolved
 automatically at project creation and again when a verification or a deployment finds

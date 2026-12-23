@@ -1,7 +1,75 @@
 # Phase 1 — Progress and Handover State
 
-Last updated: 2026-12-19, ~19:30 UTC (20:30 Berlin). This file is continuously
-updated so that work can continue seamlessly on a new session or an API error.
+Last updated: 2026-12-23, ~05:45 UTC (operator's live tests on the iPhone). This file is
+continuously updated so that work can continue seamlessly on a new session or an API error.
+
+## Handover for the next session (2026-12-23)
+
+**State.** Phase D (dashboard, production, live settings with the guarded switch, logs,
+audit, metrics, attached hosts) is implemented through all five passes, the final oracle
+gate over Pass 3/4 is repaired, and the command-free browser setup (OPS-14, operator
+requirement of 2026-12-23) is in. The working tree is clean; `go vet ./...` and
+`go test ./...` exit 0 (Go at `/tmp/opencode/go/bin`). **Nothing is published**: no tag,
+no release.
+
+**Live evidence on the final binary (test-03, test-04 attached):**
+`full-function.sh` 90/90 · `guarded-switch.sh` 38/38 · `production.sh` 61/61 ·
+`dashboard.sh` 69/69 · `browser-cert.sh` 30/30. Results per id:
+`docs/plan/verifikation.md`.
+
+**Open items**
+1. **S-D1** (the only operator step of the phase): open
+   `spikes/s-d/sd1-manifest.html` in a browser, create the throwaway App in `ai-dok-test`
+   (and once for the user account), report whether the address ends in
+   `?code=…&state=…`, delete the App. Success decides lane H0
+   (`docs/plan/phaseD.md` §3 Pass 3): the „Registrieren" button over GitHub's manifest
+   flow (FEAS-11). Without it the form for app id and private key stays the way.
+2. **Release decision** (operator): version, tag, publication. The last published release
+   is v0.3.0; Phase D is unreleased since then.
+3. Known, documented limits ("can wait" lists of the gates): ACME/public operation without
+   a real domain, a failed in-place promote (production should run blue-green), metrics
+   label collisions, the polling budget with many tabs, negative cache for the GitHub
+   resolution — see the Change Log entries of 22.12. (Pass 2 gate) and 23.12.
+
+**Live systems** (access data in the gitignored `.secrets/testserver.md`)
+- `test-03` (`test-03.lan`, 10.10.10.31): hosting host with the dashboard at
+  `https://ai-ploy.test-03.lan` (SSH alias `test-03`). Dashboard account `admin`, password
+  in the file. The client certificate for curl and the suites:
+  `/root/.config/aiploy/config.crt` / `config.key`
+  (`AIPLOY_CLIENT_CERT`/`AIPLOY_CLIENT_KEY`).
+- `test-04` (`test-04.lan`, 10.10.10.32): since 22.12. also an attached hosting host
+  (`ssh -i ~/.ssh/id_ed25519_test03 root@10.10.10.32`), attached to test-03 as host
+  `test-04`; its bootstrap operator token is revoked, the operator token `ops-local` is in
+  the file; the agent client on test-04 still points to test-03.
+- State backups before every upgrade: `/root/state-backup-pre-phaseD-*` on test-03.
+
+**How a change is verified (in this order)**
+1. `go vet ./... && go test ./...`.
+2. Build `dist/aiployd`; on test-03 `aiployd backup-state /root/state-backup-…`, copy the
+   binary to `/root/aiployd.new`, `install` it to `/usr/local/bin/aiployd`, restart the
+   service.
+3. Suites on test-03 in this order (never in parallel with an installer run):
+   `full-function.sh`, `guarded-switch.sh` (60 s without HTTPS by design), `production.sh`,
+   `dashboard.sh` (needs `AIPLOY_DASHBOARD_PASSWORD_FILE=/root/.dash-pw`; it changes the
+   password and writes the new one to the OUT file — afterwards `aiployd operator set
+   --user admin --password-file …` restores a known one and `.secrets/testserver.md` is
+   updated), `browser-cert.sh`.
+
+**Lessons — do not repeat**
+- A newer binary's subcommand migrates the live database (and a `VACUUM INTO` copy): upgrade
+  the daemon first, never run `aiployd …` of a newer build against a running older daemon
+  (`settings show` is read-only since Pass 1, but the rule stands).
+- Suites that drive the HTTP layer with curl set `Origin`, cookies and client certificates
+  themselves and miss what a real browser does. Two production defects came from that on
+  23.12.: `Referrer-Policy: no-referrer` made browsers send `Origin: null` on form posts
+  (nobody could log in), and Chrome/Brave on iOS present no client certificate. After a
+  change to the dashboard pipeline, try it once in a real browser (Safari on iPhone/iPad).
+- An installer re-run rewrites `/etc/aiploy/config.yaml` and restarts services: not while
+  a suite runs; runtime settings belong in the database.
+- A leaked secret in chat is revoked afterwards, not kept (the `.p12` of 23.12.).
+
+The sections below are the log of the earlier phases and of Phase D in order of the
+events; the Change Log at the end carries every live result.
 
 ## Starting Point
 

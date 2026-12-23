@@ -125,6 +125,10 @@ aiployd operator set --user ops --password-file secret.pw   # non-interactive ac
 aiployd operator revoke-sessions                            # end every session
 ```
 
+The published release **v0.3.0 predates Phase D** — the dashboard, production, settings
+and attached hosts need a build of the current `main` until the next release is
+published.
+
 The panel covers projects and environments (deploy, rollback, secrets, logs,
 backups), production (promote a stable tag, rollback, backups), settings with
 the guarded switch for TLS/exposure/mTLS (confirmation through the switched
@@ -136,7 +140,9 @@ three steps: install the platform root (`http://ca.<domain>/root.cer`), get
 the browser certificate as a ready PKCS#12 download from the platform (first
 device over `https://enroll.<domain>/` with the one-time enrollment token the
 installer printed, further devices directly on the „Token & mTLS" page), and
-open the dashboard — no command on your own machine. Further hosting hosts
+open the dashboard — no command on your own machine. On iPhone/iPad use Safari: Chrome
+and Brave for iOS do not present client certificates
+(`ERR_SSL_CLIENT_CERT_AUTH_NEEDED`). Further hosting hosts
 are **attached** as independent installations via the host line the installer
 prints (`aiploy-host: domain=… api=… fingerprint=… operator=…`); at most 32.
 Agents keep working over MCP, CLI and API only — they have no access to

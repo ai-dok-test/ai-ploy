@@ -20,11 +20,11 @@ with `go vet ./...` and `go test ./...` exit 0, a live check where the pass touc
 platform, an oracle gate, a commit and a line in `docs/plan/phase1-fortschritt.md`. No
 release is published without the operator's go-ahead.
 
-**Start of a new session:** §1 — the spikes S-D2 to S-D4 on test-03, S-D1 together with
-the operator in the browser — then the design review, then Pass 1 with the lanes A and
-B. Before the first upgrade on test-03: a state backup (`aiployd backup-state`), as
-before every upgrade. Toolchain and access data: `docs/plan/phase1-fortschritt.md` (Go)
-and the gitignored `.secrets/testserver.md` (SSH aliases, organization App).
+**Start of a new session:** read the handover at the top of
+`docs/plan/phase1-fortschritt.md`. This phase is implemented through Pass 5 (the
+regression suite has 90 checks since the DER root was added, `full-function.sh`). Open:
+the spike S-D1 with the operator in the browser — its result decides lane H0 (Pass 3,
+„Registrieren" over GitHub's manifest flow, FEAS-11) — and the release decision.
 
 ## 0. Scope
 
@@ -78,6 +78,11 @@ with the same potential.
 
 ## 2. Decisions (details and limits in spec 07)
 
+- **No commands on the operator's machine** (operator requirement of 2026-12-23,
+  OPS-14). Apart from the host one-liner everything happens in the browser: the root is
+  served as DER, the platform issues the browser certificate as a PKCS#12 download, the
+  account is set up with the printed setup code. The CLI stays for agent machines and
+  for emergencies.
 - **API first.** Every capability is a REST endpoint first, with Go tests, before any
   page exists. The dashboard is a client: for the local host it dispatches in-process
   on the API multiplexer (marked in the request context), for attached hosts over
@@ -259,6 +264,7 @@ Results go to `docs/plan/verifikation.md` as the ids are verified.
 | OPS-11 | Runtime settings take effect without restart; an unconfirmed guarded switch reverts by itself; a confirmed switch survives a restart |
 | OPS-12 | Metrics and logs: samples, roll-up, retention and exports are correct; logs are masked and capped |
 | OPS-13 | An attached host is shown and operated from the same dashboard; an unreachable host is only marked; detaching revokes the token on the host |
+| OPS-14 | Browser setup without commands: the platform root is served as DER and the browser certificate is issued by the platform as PKCS#12 (first device over `https://enroll.<domain>/` with a one-time token the installer prints, further devices on the dashboard page) — added on the operator requirement of 2026-12-23 |
 
 ## 5. External steps (operator)
 
@@ -312,7 +318,10 @@ Why this order:
 - **The primary host holds operator tokens of every attached host** (shown on the
   attach page); with production on an attached host this weakens the separation that
   A1 originally wanted.
-- **The browser certificate for public operation is imported by hand.**
+- **The browser certificate is issued by the platform** (PKCS#12 download, one year,
+  revocable) since the operator requirement of 2026-12-23; the import itself is a
+  click in the browser or key store. On iPhone/iPad only Safari presents it — Chrome and
+  Brave for iOS answer `ERR_SSL_CLIENT_CERT_AUTH_NEEDED`.
 - `GET /v1/overview` answers `null` for an empty store today; the pages handle it, and
   lane H may return `[]` instead.
 - **Residual (final gate):** the generation marker of a pending switch can be forged by a

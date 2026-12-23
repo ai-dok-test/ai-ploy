@@ -490,7 +490,7 @@ Lockout and the dashboard's own rate limit answer `429 rate_limited`.
 | Threat | Measure |
 |---|---|
 | Session theft | `HttpOnly`, `Secure`, `SameSite=Lax`, `__Host-` prefix; only the SHA-256 of the session id is stored; idle and absolute timeout; "log out everywhere" |
-| CSRF | Token per session for every state-changing request plus `Origin` check; JSON endpoints accept `POST` only with the header |
+| CSRF | Token per session for every state-changing request plus `Origin` check (`Origin: null` is a foreign Origin); a `Referer` of exactly this origin is accepted when a browser sends no `Origin` at all; `Referrer-Policy: same-origin` — never `no-referrer`: by the Fetch Standard a browser then sends `Origin: null` on every form POST, which locked real browsers out of the login (operator report of 2026-12-23) |
 | XSS through logs or names | `html/template` auto-escaping everywhere; log output only in `<pre>`; `Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://github.com`; no inline script or style |
 | Clickjacking | `frame-ancestors 'none'` and `X-Frame-Options: DENY` |
 | Brute force | argon2id, account lockout, per-IP limit on `/login` and `/setup` |
@@ -501,8 +501,8 @@ Lockout and the dashboard's own rate limit answer `429 rate_limited`.
 | Data exfiltration | Downloads are audited (`log.export`, `metrics.export`, `audit.export`); secrets are masked in every log output |
 | Flooding | Request bodies at most 1 MiB; 300 requests per minute and session |
 
-The threat model of spec 06 gets a section T12 "Dashboard" with these measures and the
-residual risks below when this is built.
+The threat model of spec 06 has a section T12 "Dashboard" with these measures and the
+residual risks below.
 
 ### 7.2 Public reachability
 

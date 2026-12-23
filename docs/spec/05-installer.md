@@ -179,11 +179,14 @@ aiploy-host: domain=<domain> api=https://api.<domain> fingerprint=sha256:<hex> o
 
 Whether a setup code is printed is decided with the bootstrap operator token over `GET /v1/health` (field `dashboard.account`). When the bootstrap tokens were rotated, the installer cannot learn it, mints no code blindly and says so — a code is then minted by hand on the host (`aiployd operator setup-code`). With `--operator-user`/`--operator-password-file` the account is set without a code; `--dashboard-reset` always prints a fresh code. The installer never touches settings that the database overrides.
 
+The output also names the root as **DER** (`http://ca.<domain>/root.cer` — the form iOS, iPadOS, Android and Windows install; a PEM file named `.crt` is refused there), the block **„Browser-Einrichtung (ohne Kommandos)"** (1. install the DER root, 2. `https://enroll.<domain>/` with a one-time enrollment token for 24 h that the installer mints over `POST /v1/mtls/browser-enroll-tokens` when `mtls_mode` is `required` — if the call fails the operator gets the hint to mint it on the dashboard page „Token & mTLS", the installation never aborts for it —, 3. open the dashboard) and, separated from it, the recipe for agent machines (their own enrollment token and the agent installer with `--enroll-token-file`).
+
 ### Idempotency, Upgrade, Uninstall
 
 - Every step checks the current state. A repeated run with the same configuration changes nothing.
 - A run with a different domain or different modes aborts as long as `/etc/aiploy/config.yaml` exists, unless `--force` is given.
 - `--upgrade`: back up database, install new binary, run migrations, restart service. Tokens and CA are preserved.
+- A re-run preserves `allow_local_repos: true` from the existing configuration unless `AIPLOY_ALLOW_LOCAL_REPOS` is set explicitly (found live on 2026-12-23: the re-run reset it to `false` and the local test repositories were refused). Runtime settings belong in the database (dashboard „Einstellungen" or `PUT /v1/settings`), which a re-run never touches.
 - `--uninstall`: stop services, remove units, binary, configuration, firewall rules and dnsmasq configuration. `/var/lib/aiploy`, Docker volumes and the CA are preserved, unless `--purge` is given. The off-host state backup units and script are removed as well; `/etc/aiploy/offhost-backup.env` and `/etc/aiploy/restic.env` are kept as configuration and credentials (removed with `--purge`).
 
 ## Agent Machine

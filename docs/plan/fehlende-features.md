@@ -48,8 +48,9 @@ decided (not now, ADR 0002), C6 is verified live against a real GitHub App.
 Open operator step: the signing key for the first signed release. Not yet released;
 nothing of Phase C is pushed.
 
-**Status 2026-12-22: Phase D is implemented** (spikes, design review, Passes 1–4,
-installer, docs; live verified on test-03, test-04 attached) — the dashboard as an
+**Status 2026-12-23: Phase D is implemented** (spikes, design review, Passes 1–5,
+final gate repaired, command-free browser setup OPS-14, installer, docs; live verified on
+test-03, test-04 attached) — the dashboard as an
 operable operator panel, production (A1) as the operator-only fourth environment, the
 ACME/reachability switch (A2) as the guarded switch, settings with live precedence,
 logs/audit/metrics, attached hosts, the installer flags. Open: the GitHub App
@@ -431,7 +432,7 @@ Plan, spikes and decisions: `docs/plan/phaseC.md`; results per id:
 
 ---
 
-## Phase D — Optional (P3); the dashboard is in planning since 22.12.2026
+## Phase D — Dashboard (implemented 22.–23.12.2026; open: the spike S-D1)
 
 Plan: `docs/plan/phaseD.md`; intent: `docs/intent/dashboard.md`;
 contract: `docs/spec/07-dashboard.md`.
@@ -479,8 +480,11 @@ Deferred (not in the active order per operator decision of 20.12.2026): **A2**
 and will only be taken up again on explicit request. **B1 (blue-green) is exempt
 from this and remains active** — it is planned and tested against the local domain with its own CA.
 
-**In planning (22.12.2026):** the dashboard of Phase D with production (A1) and the
+**Implemented (22.–23.12.2026):** the dashboard of Phase D with production (A1) and the
 ACME switch (A2) in changed form — intent `docs/intent/dashboard.md`, order and lanes
-in `docs/plan/phaseD.md`, contract in `docs/spec/07-dashboard.md`.
-**Implemented (22.12.2026):** Phase D Passes 1–5 lane J; open: the manifest
-registration of the GitHub App (S-D1).
+in `docs/plan/phaseD.md`, contract in `docs/spec/07-dashboard.md`; live verified on
+test-03 (suites: full-function 90/90, guarded switch 38/38, production 61/61,
+dashboard 69/69, browser certificate 30/30), test-04 attached. Since 23.12.: the
+browser setup needs no command on the operator's machine (the platform issues the
+browser certificate as PKCS#12, OPS-14). Open: the manifest registration of the GitHub
+App (spike S-D1) and the release decision.
