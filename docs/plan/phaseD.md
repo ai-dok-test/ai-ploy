@@ -170,7 +170,9 @@ each is a rule below, the lane that implements it is in brackets.
   `last_seen_at` is written at most once a minute. A `401` of the inner `auth()` ends
   the session (token revoked), it is never shown as a session expiry. [B; Pass 4 H]
 - *Pages.* The CSP gains `connect-src 'self'` (the pages poll JSON endpoints with
-  `fetch()`); every dashboard response carries `Referrer-Policy: no-referrer`,
+  `fetch()`); every dashboard response carries `Referrer-Policy: same-origin` (not
+  no-referrer: the Fetch Standard makes form POSTs from such a page send `Origin: null`, which
+  locked every real browser out of the login — operator report of 2026-12-23),
   `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`. No GET changes
   state; the only exception is the GitHub return, which needs a session and a `state`
   bound to it. Two `__Host-` cookies (session and CSRF pre-session), rotated on

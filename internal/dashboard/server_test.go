@@ -457,16 +457,19 @@ func TestCSRFAndOriginRejections(t *testing.T) {
 	if st != http.StatusForbidden {
 		t.Fatalf("POST with foreign Referer: %d", st)
 	}
-	// Origin absent, same-origin Referer — NOT accepted outside the
-	// login/setup/logout endpoints → 403.
+	// Origin absent, same-origin Referer — accepted on every endpoint
+	// (2026-12-23: browsers that omit Origin still send the Referer; the
+	// token is the primary defense). The password changes here, so the
+	// check below uses the new one.
 	st, _, _ = env.c.post("/account/password", withCSRF(form, csrf), map[string][]string{"Referer": {testOrigin + "/account"}})
-	if st != http.StatusForbidden {
-		t.Fatalf("POST with Referer fallback on a non-fallback endpoint: %d", st)
+	if st != http.StatusSeeOther {
+		t.Fatalf("POST with same-origin Referer fallback: %d, want 303", st)
 	}
 
-	// Nothing changed: the old password still authenticates.
-	if _, err := env.acc.Login("operator", testPassword, ""); err != nil {
-		t.Fatalf("the password changed despite the refusals: %v", err)
+	// Nothing changed by the refusals; only the accepted Referer request
+	// changed the password.
+	if _, err := env.acc.Login("operator", "a new valid passphrase", ""); err != nil {
+		t.Fatalf("the accepted same-origin request did not change the password: %v", err)
 	}
 
 	// The login endpoint accepts the Referer fallback (no Origin).
@@ -474,7 +477,7 @@ func TestCSRFAndOriginRejections(t *testing.T) {
 	if st, _, _ := c2.get("/login", nil); st != http.StatusOK {
 		t.Fatalf("GET /login: %d", st)
 	}
-	lform := url.Values{"username": {"operator"}, "password": {testPassword}, "_csrf": {c2.cookies[csrfCookie]}}
+	lform := url.Values{"username": {"operator"}, "password": {"a new valid passphrase"}, "_csrf": {c2.cookies[csrfCookie]}}
 	st, _, _ = c2.post("/login", lform, map[string][]string{"Referer": {testOrigin + "/login"}})
 	if st != http.StatusSeeOther {
 		t.Fatalf("login with same-origin Referer: %d", st)
@@ -503,7 +506,7 @@ func TestCSRFAndOriginRejections(t *testing.T) {
 	}
 
 	// The valid request passes (proof that the refusals were the checks).
-	st, hdr, _ := env.c.post("/account/password", withCSRF(form, env.c.sessionCSRF()), map[string][]string{"Origin": {testOrigin}})
+	st, hdr, _ := env.c.post("/account/password", withCSRF(url.Values{"old_password": {"a new valid passphrase"}, "new_password": {testPassword}}, env.c.sessionCSRF()), map[string][]string{"Origin": {testOrigin}})
 	if st != http.StatusSeeOther {
 		t.Fatalf("valid password change: %d", st)
 	}

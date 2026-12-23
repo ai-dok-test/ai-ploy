@@ -425,7 +425,7 @@ func TestBrowserEnrollPageHeadersAndSteps(t *testing.T) {
 	if got := hdr.Get("X-Frame-Options"); got != "DENY" {
 		t.Fatalf("X-Frame-Options = %q", got)
 	}
-	if got := hdr.Get("Referrer-Policy"); got != "no-referrer" {
+	if got := hdr.Get("Referrer-Policy"); got != "same-origin" {
 		t.Fatalf("Referrer-Policy = %q", got)
 	}
 	if got := hdr.Get("Cache-Control"); got != "no-store" {

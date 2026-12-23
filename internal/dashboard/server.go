@@ -218,7 +218,14 @@ func (s *Server) pipeline(next http.Handler) http.Handler {
 		h := w.Header()
 		h.Set("Content-Security-Policy", CSPHeader)
 		h.Set("X-Frame-Options", "DENY")
-		h.Set("Referrer-Policy", "no-referrer")
+		// same-origin, NOT no-referrer: the Fetch Standard makes a page
+		// with no-referrer send "Origin: null" on every HTML form POST
+		// (navigate mode) — the login form of a real browser then fails the
+		// Origin check below with "Fremder Origin" (operator report of
+		// 2026-12-23; the curl-based suites always set Origin themselves and
+		// never saw it). same-origin sends the real Origin to this host and
+		// no Referer to anyone else.
+		h.Set("Referrer-Policy", "same-origin")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Cache-Control", "no-store")
 
@@ -348,11 +355,13 @@ func (s *Server) preState(w http.ResponseWriter, r *http.Request, sess Session, 
 // platform origin itself.
 //
 // Rule: Origin must be exactly https://ai-ploy.<domain> (all values — a
-// mixed Origin list fails). Only for the three pre-session endpoints
-// (login, setup, logout) a Referer of that origin is accepted when the
-// browser sent no Origin at all (older browsers omit Origin on same-site
-// form posts; behind Caddy every modern browser sends it). A request with
-// neither header is treated as an attack and answered 403.
+// mixed Origin list fails). "Origin: null" is a foreign Origin: it is what
+// a sandboxed frame or a page under Referrer-Policy: no-referrer sends. When
+// the browser sent no Origin at all, a Referer of exactly this origin
+// (scheme and host) is accepted for every state-changing request — browsers
+// that omit Origin on same-site form posts still send the Referer under
+// same-origin, and the session-bound CSRF token is the primary defense. A
+// request with neither header is treated as an attack and answered 403.
 func (s *Server) checkOrigin(w http.ResponseWriter, r *http.Request) bool {
 	want := s.origin()
 	ok := false
@@ -370,11 +379,9 @@ func (s *Server) checkOrigin(w http.ResponseWriter, r *http.Request) bool {
 		s.plainError(w, 403, "Zugriff verweigert", "Fremder Origin.")
 		return false
 	}
-	if authFormPath(r.URL.Path) || r.URL.Path == "/logout" {
-		if ref := r.Header.Get("Referer"); ref != "" {
-			if u, err := url.Parse(ref); err == nil && u.Scheme == "https" && u.Host == "ai-ploy."+s.cfg.Domain {
-				return true
-			}
+	if ref := r.Header.Get("Referer"); ref != "" {
+		if u, err := url.Parse(ref); err == nil && u.Scheme == "https" && u.Host == "ai-ploy."+s.cfg.Domain {
+			return true
 		}
 	}
 	s.plainError(w, 403, "Zugriff verweigert", "Origin fehlt oder ist fremd.")

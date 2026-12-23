@@ -56,6 +56,13 @@ form(){ # form URL key=value … -> posts the form with the CSRF token and the r
 page(){ # page URL -> stores the body in $D/page, prints the code
   req -o "$D/page" -w '%{http_code}' "$1"
 }
+login_referer(){ # like login, but without an Origin header and with the same-origin Referer
+  req -o /dev/null "$BASE/login"
+  : > "$D/page"
+  local c; c=$(awk '$6=="__Host-aiploy_csrf"{print $7}' "$J")
+  req -o /dev/null -w '%{http_code} %{redirect_url}' -X POST -H "Referer: $BASE/login" --data-urlencode "_csrf=$c" \
+    --data-urlencode "username=$USER_NAME" --data-urlencode "password=$1" "$BASE/login"
+}
 logout(){ # ends the session (needs a rendered page for the session's CSRF token)
   page "$BASE/account" >/dev/null
   form "$BASE/logout" >/dev/null
@@ -79,7 +86,7 @@ C=$(req -D "$D/h" -o "$D/page" -w '%{http_code}' "$BASE/login"); expect "$C" 200
 CSP_EXPECTED="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://github.com; connect-src 'self'"
 CSP_GOT=$(grep -i '^content-security-policy:' "$D/h" | head -1 | sed -E 's/^[^:]*: //; s/\r$//')
 [ "$CSP_GOT" = "$CSP_EXPECTED" ] && ok "CSP exact (with connect-src)" || bad "CSP header differs: $CSP_GOT"
-for h in "x-frame-options: DENY" "referrer-policy: no-referrer" "x-content-type-options: nosniff" "cache-control: no-store"; do
+for h in "x-frame-options: DENY" "referrer-policy: same-origin" "x-content-type-options: nosniff" "cache-control: no-store"; do
   grep -qi "^$h" "$D/h" && ok "header ${h%%:*}" || bad "header missing: $h"
 done
 grep -qi '^set-cookie: __Host-aiploy_csrf=.*; Path=/; HttpOnly; Secure; SameSite=Lax' "$D/h" && ok "pre-session cookie __Host-aiploy_csrf (Secure, HttpOnly, Lax, Path=/, no Domain)" || bad "pre-session cookie flags"
@@ -91,6 +98,10 @@ C=$(req -o /dev/null -w '%{http_code} %{redirect_url}' "$BASE/hosts/local"); exp
 echo "== Login: CSRF, Origin, generische Meldung"
 C=$(req -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BASE" --data-urlencode "username=$USER_NAME" --data-urlencode "password=$(cat "$PWFILE")" "$BASE/login"); expect "$C" 403 "login without CSRF token refused"
 C=$(req -o /dev/null -w '%{http_code}' -X POST -H "Origin: https://evil.example" --data-urlencode "_csrf=$(csrf)" --data-urlencode "username=$USER_NAME" --data-urlencode "password=x" "$BASE/login"); expect "$C" 403 "login with a foreign Origin refused"
+# What a real browser sends from a page under Referrer-Policy: no-referrer
+# (Fetch Standard: form POSTs get "Origin: null") — the header above is
+# same-origin since the operator report of 2026-12-23; null stays refused.
+C=$(req -o /dev/null -w '%{http_code}' -X POST -H "Origin: null" --data-urlencode "_csrf=$(csrf)" --data-urlencode "username=$USER_NAME" --data-urlencode "password=$(cat "$PWFILE")" "$BASE/login"); expect "$C" 403 "login with Origin: null refused"
 C=$(login "definitely-wrong-password"); expect "$C" "200 " "wrong password stays on the login page"
 grep -q "Anmeldung fehlgeschlagen" "$D/page" && ok "generic failure message" || bad "no generic failure message"
 C=$(login "$(cat "$PWFILE")"); expect "$C" "303 $BASE/hosts/local" "login with the correct password"
@@ -161,6 +172,8 @@ C=$(form "$BASE/account/password" "old_password=$(cat "$PWFILE")" "new_password=
 if [ -n "$OUTFILE" ]; then umask 077; printf '%s\n' "$NEWPW" > "$OUTFILE"; fi
 logout
 C=$(login "$NEWPW"); expect "$C" "303 $BASE/hosts/local" "login with the new password"
+logout
+C=$(login_referer "$NEWPW"); expect "$C" "303 $BASE/hosts/local" "login without Origin, with the same-origin Referer"
 page "$BASE/account" >/dev/null
 C=$(form "$BASE/account/logout-all"); expect "$C" "303 $BASE/login" "logout everywhere"
 C=$(req -o /dev/null -w '%{http_code} %{redirect_url}' "$BASE/account"); expect "$C" "303 $BASE/login" "session ended after logout everywhere"

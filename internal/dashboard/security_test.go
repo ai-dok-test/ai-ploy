@@ -42,8 +42,10 @@ func TestSecurityHeadersEverywhere(t *testing.T) {
 		if got := hdr.Get("X-Frame-Options"); got != "DENY" {
 			t.Errorf("%s (%d): X-Frame-Options = %q", rq.label, st, got)
 		}
-		if got := hdr.Get("Referrer-Policy"); got != "no-referrer" {
-			t.Errorf("%s (%d): Referrer-Policy = %q", rq.label, st, got)
+		// same-origin, never no-referrer: under no-referrer a real browser
+		// sends "Origin: null" on every form POST and nobody could log in.
+		if got := hdr.Get("Referrer-Policy"); got != "same-origin" {
+			t.Errorf("%s (%d): Referrer-Policy = %q, want same-origin", rq.label, st, got)
 		}
 		if got := hdr.Get("X-Content-Type-Options"); got != "nosniff" {
 			t.Errorf("%s (%d): X-Content-Type-Options = %q", rq.label, st, got)
@@ -291,5 +293,45 @@ func TestSourceAddressGuards(t *testing.T) {
 	st, _, _ = env.c.get("/login", map[string][]string{"X-Real-IP": {"10.0.0.1"}})
 	if st != http.StatusOK {
 		t.Fatalf("single X-Real-IP: %d", st)
+	}
+}
+
+// TestOriginNullIsForeignAndRefererFallbackEverywhere: the two facts of the
+// operator report of 2026-12-23. A page under Referrer-Policy: no-referrer
+// makes a browser send "Origin: null" on form posts — that must be refused
+// (it is also what a sandboxed frame sends). A browser that sends no Origin
+// at all is accepted with a Referer of exactly this origin on EVERY
+// state-changing endpoint (not only login/setup/logout).
+func TestOriginNullIsForeignAndRefererFallbackEverywhere(t *testing.T) {
+	env := newTestEnv(t, nil).start()
+	env.seedAndLogin()
+	csrf := env.c.sessionCSRF()
+	form := url.Values{"old_password": {testPassword}, "new_password": {"a new valid passphrase"}}
+	// Origin: null — login and an authenticated action.
+	st, _, _ := env.c.post("/account/password", withCSRF(form, csrf), map[string][]string{"Origin": {"null"}})
+	if st != http.StatusForbidden {
+		t.Fatalf("Origin: null on an action: %d, want 403", st)
+	}
+	c2 := newTestClient(t, env.base)
+	c2.get("/login", nil)
+	lform := url.Values{"username": {"operator"}, "password": {testPassword}, "_csrf": {c2.cookies[csrfCookie]}}
+	if st, _, _ := c2.post("/login", lform, map[string][]string{"Origin": {"null"}}); st != http.StatusForbidden {
+		t.Fatalf("Origin: null on login: %d, want 403", st)
+	}
+	// No Origin, exact same-origin Referer — accepted on an authenticated
+	// action; the token check still runs.
+	st, _, _ = env.c.post("/account/password", withCSRF(form, csrf), map[string][]string{"Referer": {testOrigin + "/account"}})
+	if st != http.StatusSeeOther {
+		t.Fatalf("same-origin Referer without Origin on an action: %d, want 303", st)
+	}
+	// ... but never without the CSRF token.
+	st, _, _ = env.c.post("/account/logout-all", url.Values{}, map[string][]string{"Referer": {testOrigin + "/account"}})
+	if st != http.StatusForbidden {
+		t.Fatalf("Referer fallback without a token: %d, want 403", st)
+	}
+	// A foreign Referer stays refused.
+	st, _, _ = env.c.post("/account/logout-all", withCSRF(url.Values{}, csrf), map[string][]string{"Referer": {"https://evil.example/account"}})
+	if st != http.StatusForbidden {
+		t.Fatalf("foreign Referer: %d, want 403", st)
 	}
 }
