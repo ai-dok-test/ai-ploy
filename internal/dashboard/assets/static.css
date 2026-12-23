@@ -330,6 +330,11 @@ pre {
   font-size: .85rem;
 }
 
+/* Log output: the wrapper scrolls sideways (app.js turns it into a
+   focusable region while it overflows); the <pre> itself stays <pre>. */
+.log-scroll { overflow-x: auto; }
+.log-scroll > pre { overflow-x: visible; }
+
 code {
   background: var(--surface-2);
   padding: .05rem .25rem;

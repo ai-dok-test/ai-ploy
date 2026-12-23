@@ -188,6 +188,30 @@ func TestSettingsInputsAndScrollRegions(t *testing.T) {
 	}
 }
 
+// TestLogOutputScrollWrapper: the log output keeps its plain <pre> (pinned
+// by the page tests) inside a wrapper that scrolls; app.js turns every
+// overflowing wrapper into a focusable region.
+func TestLogOutputScrollWrapper(t *testing.T) {
+	for _, path := range []string{"templates/logs.html", "templates/environment.html"} {
+		raw, err := fs.ReadFile(templatesFS, path)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		if !strings.Contains(string(raw), `<div class="log-scroll"><pre>`) {
+			t.Errorf("%s: the log output is not wrapped in .log-scroll", path)
+		}
+	}
+	js, err := fs.ReadFile(assetsFS, "assets/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"setupScrollRegions", "scrollWidth", `".table-scroll, .log-scroll"`} {
+		if !strings.Contains(string(js), want) {
+			t.Errorf("app.js misses %s", want)
+		}
+	}
+}
+
 // TestCrumbsForPaths: the breadcrumb trail of the layout — hosts, host,
 // project and environment by name, sections by their navigation label, the
 // last entry current.

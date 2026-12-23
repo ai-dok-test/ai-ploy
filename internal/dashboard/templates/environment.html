@@ -72,7 +72,7 @@
   </form>
   <p><a href="{{.Data.Logs.DownloadURL}}">Herunterladen</a></p>
   {{if .Data.Logs.Note}}<p class="flash info">{{.Data.Logs.Note}}</p>{{end}}
-  <pre>{{.Data.Logs.Text}}</pre>
+  <div class="log-scroll"><pre>{{.Data.Logs.Text}}</pre></div>
 </section>
 
 <section>

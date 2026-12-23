@@ -11,7 +11,8 @@
    Menu: on narrow viewports the navigation collapses behind a button
    (setupMenu). The button is hidden in the markup and the navigation is
    open, so without JavaScript everything stays reachable; the script only
-   toggles attributes, it never writes markup. */
+   toggles attributes, it never writes markup. The same holds for the
+   scroll regions (setupScrollRegions). */
 
 (function () {
   "use strict";
@@ -94,10 +95,42 @@
     apply();
   }
 
+  // Scroll regions: a wrapper that really overflows becomes a focusable
+  // region (keyboard access) and loses that again when it fits. Wrappers
+  // that are regions by markup are left alone.
+  function setupScrollRegions() {
+    var wraps = document.querySelectorAll(".table-scroll, .log-scroll");
+    if (!wraps.length || !window.addEventListener) return;
+
+    function refresh() {
+      for (var i = 0; i < wraps.length; i++) {
+        var w = wraps[i];
+        var own = w.getAttribute("data-scroll-region") === "1";
+        if (!own && w.hasAttribute("role")) continue; // a region by markup
+        if (w.scrollWidth > w.clientWidth + 1) {
+          var cap = w.querySelector("caption");
+          w.setAttribute("tabindex", "0");
+          w.setAttribute("role", "region");
+          w.setAttribute("aria-label", cap ? cap.textContent.replace(/\s+/g, " ").trim() : "Log-Ausgabe");
+          w.setAttribute("data-scroll-region", "1");
+        } else if (w.getAttribute("data-scroll-region") === "1") {
+          w.removeAttribute("tabindex");
+          w.removeAttribute("role");
+          w.removeAttribute("aria-label");
+          w.removeAttribute("data-scroll-region");
+        }
+      }
+    }
+
+    window.addEventListener("resize", refresh);
+    refresh();
+  }
+
   function start() {
     pollAll();
     setInterval(pollAll, INTERVAL_MS);
     setupMenu();
+    setupScrollRegions();
   }
 
   if (document.readyState === "loading") {
