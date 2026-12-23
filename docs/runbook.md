@@ -456,6 +456,16 @@ and revokes the dedicated token remotely (best effort). Settings of attached
 hosts are read-only in the dashboard; GitHub registration and the operator
 account exist only on the local host.
 
+### Runtime settings belong in the database
+
+Since Phase D the runtime settings (monitoring, volumes, egress, GitHub URL,
+`allow_local_repos`, intervals, backup) live in the database: dashboard
+„Einstellungen" or `PUT /v1/settings`; precedence `AIPLOY_*` > database > file >
+default. The installer writes only the config file and never touches the
+database — a value set over the API survives every re-run. A value set by hand in
+the file can be lost on a re-run (the installer preserves `allow_local_repos:
+true` and the keys it knows; other manual keys are not preserved, spec 05).
+
 ### Trusting the platform root in a browser or on a device
 
 After the host one-liner everything happens in the browser; the installer

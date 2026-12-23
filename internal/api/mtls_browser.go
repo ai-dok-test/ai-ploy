@@ -313,7 +313,7 @@ const browserEnrollPageSrc = `<!DOCTYPE html>
 <h1>ai-ploy — Browser-Zertifikat einrichten</h1>
 <ol>
 <li><strong>Plattform-Wurzel installieren:</strong> Laden Sie das Wurzelzertifikat der Plattform herunter und installieren Sie es als vertrauenswürdige Zertifizierungsstelle: <a href="http://ca.{{.Domain}}/root.cer">http://ca.{{.Domain}}/root.cer</a></li>
-<li><strong>Zertifikat beantragen:</strong> Füllen Sie dieses Formular mit dem Einrichtungs-Token, dem Namen des Geräts und einem Import-Passwort (mindestens 4 Zeichen) aus. Sie erhalten eine PKCS#12-Datei, die Sie in den Browser bzw. die Schlüsselverwaltung importieren.</li>
+<li><strong>Zertifikat beantragen:</strong> Füllen Sie das Formular auf dieser Seite (<code>https://enroll.{{.Domain}}/</code>) mit dem Einrichtungs-Token, dem Namen des Geräts und einem Import-Passwort (mindestens 4 Zeichen) aus. Sie erhalten eine PKCS#12-Datei, die Sie in den Browser bzw. die Schlüsselverwaltung importieren.</li>
 <li><strong>Dashboard öffnen:</strong> Rufen Sie danach <a href="https://ai-ploy.{{.Domain}}/">https://ai-ploy.{{.Domain}}/</a> auf.</li>
 </ol>
 {{if .Error}}<p class="error">{{.Error}}</p>{{end}}

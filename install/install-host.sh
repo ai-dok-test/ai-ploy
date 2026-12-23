@@ -959,7 +959,21 @@ EOF
   if [ -n "$RESTIC_ENV_FILE" ]; then
     printf 'backup_restic_env_file: /etc/aiploy/restic.env\n' >> /etc/aiploy/config.yaml
   fi
-  printf 'allow_local_repos: %s\n' "${AIPLOY_ALLOW_LOCAL_REPOS:-false}" >> /etc/aiploy/config.yaml
+  # allow_local_repos is a runtime setting (dashboard „Einstellungen", or
+  # PUT /v1/settings — the database wins over the file). A re-run must not
+  # silently switch a host back to false (found live on test-03: the
+  # suite's local test repositories were refused after an upgrade run):
+  # an explicit AIPLOY_ALLOW_LOCAL_REPOS wins, otherwise an existing true
+  # is preserved.
+  ALLOW_LOCAL_CFG="${AIPLOY_ALLOW_LOCAL_REPOS:-}"
+  if [ -z "$ALLOW_LOCAL_CFG" ] && [ -f "$OLD_CFG_FILE" ]; then
+    v=$(aiploy_cfg_get allow_local_repos "$OLD_CFG_FILE")
+    if [ "$v" = true ]; then
+      ALLOW_LOCAL_CFG=true
+      echo "preserved from the existing configuration: allow_local_repos = true"
+    fi
+  fi
+  printf 'allow_local_repos: %s\n' "${ALLOW_LOCAL_CFG:-false}" >> /etc/aiploy/config.yaml
   # (c) Consistency self-check on the RESULTING file: aiployd refuses to
   # start when mtls_mode is required with exposure public and no enrollment
   # CIDRs — abort here, before any service is restarted.

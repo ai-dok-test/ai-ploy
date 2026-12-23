@@ -187,11 +187,14 @@ logout(){
 }
 LC=$(login)
 case "$LC" in "303 "*) ok "dashboard session established" ;; *) bad "login failed: $LC" ;; esac
+# The session's CSRF token comes from a rendered page (the pre-session
+# cookie is gone after the login).
+req -o "$D/page" -w '' "$DASH/hosts/local/mtls"
 DASH_PW="e2e-dashboard-import-pw-2"
 DC=$(req -D "$D/dash-h" -o "$D/browser-e2e.p12" -w '%{http_code}' -X POST -H "Origin: $DASH" \
   --data-urlencode "_csrf=$(csrf)" --data-urlencode "label=browser-e2e" \
   --data-urlencode "password=$DASH_PW" "$DASH/hosts/local/mtls/browser-cert")
-expect "$DC" 200 "dashboard create form answers 200"
+expect "$DC" 201 "dashboard create form answers 201 with the bundle"
 grep -qi '^content-type: application/x-pkcs12' "$D/dash-h" && ok "dashboard download carries application/x-pkcs12" || bad "dashboard download Content-Type wrong"
 openssl pkcs12 -info -in "$D/browser-e2e.p12" -passin "pass:$DASH_PW" -nokeys -nocerts >/dev/null 2>&1 \
   && ok "the dashboard .p12 parses with the password" || bad "the dashboard .p12 does not parse"
@@ -209,11 +212,14 @@ for s in "$E2E_SERIAL" "$DASH_SERIAL"; do
   [ "$C" = 200 ] || { bad "revoke of $s answered $C"; RC=1; }
 done
 [ "$RC" = 0 ] && ok "both certificates revoked over DELETE /v1/mtls/certs/{serial}" || true
-REV=$(curl -sS -H "Authorization: Bearer $OPER" "$API/mtls/browser-certs" | python3 -c "
-import json,sys
+# Exactly the two certificates of THIS run must be revoked (earlier runs
+# may have left revoked rows with the same labels).
+REV=$(curl -sS -H "Authorization: Bearer $OPER" "$API/mtls/browser-certs" | E2E="$E2E_SERIAL" DASH="$DASH_SERIAL" python3 -c "
+import json,os,sys
 d=json.load(sys.stdin)
-print(sum(1 for c in d['certificates'] if c['label'] in ('e2e-laptop','browser-e2e') and c['revoked_at']))")
-expect "$REV" 2 "the list shows both certificates revoked"
+want={os.environ['E2E'],os.environ['DASH']} - {''}
+print(sum(1 for c in d['certificates'] if c['serial'] in want and c['revoked_at']))")
+expect "$REV" 2 "the list shows both certificates of this run revoked"
 
 echo
 echo "BROWSER-CERT: $PASS passed, $FAIL failed"
