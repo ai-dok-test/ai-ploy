@@ -20,13 +20,13 @@
   <p class="note">Die Registrierung aus dem Dashboard (Manifest-Flow) ist in dieser Version nicht enthalten — bitte hier manuell eintragen.</p>
   <form method="post" action="/hosts/local/github-app/save">
     <label>App-ID (numerisch)
-      <input name="app_id" value="{{.Data.AppID}}" required maxlength="20">
+      <input name="app_id" value="{{$.Val "app_id" .Data.AppID}}" required maxlength="20">
     </label>
     <label>Private Key (PEM, PKCS#1 oder PKCS#8)
       <textarea name="private_key" rows="10" required></textarea>
     </label>
     <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit">Speichern</button>
+    <button type="submit" class="primary">Speichern</button>
   </form>
 </section>
 
@@ -42,7 +42,7 @@
   <p>Entfernt App-ID und Private Key. Projekte fallen auf den Deploy-Key-Pfad zurück.</p>
   <form method="post" action="/hosts/local/github-app/remove">
     <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit">Entfernen</button>
+    <button type="submit" class="danger">Entfernen</button>
   </form>
 </section>
 {{end}}

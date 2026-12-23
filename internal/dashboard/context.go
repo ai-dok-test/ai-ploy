@@ -375,12 +375,12 @@ func (d *dispatchRecorder) WriteHeader(code int) {
 func (s *Server) contextOf(w http.ResponseWriter, r *http.Request, route string) (*Context, bool) {
 	sess, ok := sessionFrom(r)
 	if !ok {
-		s.plainError(w, http.StatusForbidden, "Zugriff verweigert", "Keine Sitzung.")
+		s.plainError(w, r, http.StatusForbidden, "Zugriff verweigert", "Keine Sitzung.")
 		return nil, false
 	}
 	params, ok := paramsOf(r, route)
 	if !ok {
-		s.plainError(w, http.StatusBadRequest, "Ungültige Anfrage", "Der Pfad enthält ungültige Zeichen.")
+		s.plainError(w, r, http.StatusBadRequest, "Ungültige Anfrage", "Der Pfad enthält ungültige Zeichen.")
 		return nil, false
 	}
 	cx := &Context{W: w, R: r, Session: sess, Params: params, srv: s}
@@ -403,7 +403,7 @@ func (s *Server) wrapPage(route, view string, fn PageFunc) http.HandlerFunc {
 			return
 		}
 		if cx.tokenRevoked {
-			s.renderSetupRequired(w)
+			s.renderSetupRequired(w, r)
 			return
 		}
 		s.renderPage(cx, view, data)
@@ -421,14 +421,14 @@ func (s *Server) wrapAction(route string, fn ActionFunc) http.HandlerFunc {
 			if cx.tokenRevoked {
 				// The token died during the action: show the setup hint
 				// instead of a redirect that would loop.
-				s.renderSetupRequired(w)
+				s.renderSetupRequired(w, r)
 				return
 			}
 			var ce *certError
 			if errors.As(err, &ce) {
 				// The browser certificate is missing or invalid: the
 				// session stays, the page asks for a new certificate.
-				s.renderCertRequired(w, ce.code, ce.message)
+				s.renderCertRequired(w, r, ce.code, ce.message)
 				return
 			}
 			message := "Aktion fehlgeschlagen."
@@ -440,6 +440,9 @@ func (s *Server) wrapAction(route string, fn ActionFunc) http.HandlerFunc {
 			if target == "" {
 				target = s.actionFallback(r, cx.HostID())
 			}
+			// The typed (non-secret) inputs survive on the server and are
+			// shown once on the redirect target (form.go).
+			s.saveForm(cx.Session.ID, target, cx.R.PostForm)
 			http.Redirect(w, r, target, http.StatusSeeOther)
 			return
 		}
@@ -499,17 +502,17 @@ func writeJSONBody(w http.ResponseWriter, status int, v any) {
 func (s *Server) renderHandlerError(cx *Context, err error) {
 	var fe *failError
 	if errors.As(err, &fe) {
-		s.plainError(cx.W, fe.status, "Fehler", fe.message)
+		s.plainError(cx.W, cx.R, fe.status, "Fehler", fe.message)
 		return
 	}
 	var ce *certError
 	if errors.As(err, &ce) {
-		s.renderCertRequired(cx.W, ce.code, ce.message)
+		s.renderCertRequired(cx.W, cx.R, ce.code, ce.message)
 		return
 	}
 	if errors.Is(err, errNoDashboardToken) {
-		s.renderSetupRequired(cx.W)
+		s.renderSetupRequired(cx.W, cx.R)
 		return
 	}
-	s.plainError(cx.W, http.StatusInternalServerError, "Interner Fehler", "Bitte erneut versuchen.")
+	s.plainError(cx.W, cx.R, http.StatusInternalServerError, "Interner Fehler", "Bitte erneut versuchen.")
 }

@@ -15,7 +15,7 @@
   <label>Bis (RFC 3339)
     <input name="to" value="{{.Data.To}}" maxlength="40">
   </label>
-  <button type="submit">Filtern</button>
+  <button type="submit" class="primary">Filtern</button>
 </form>
 
 {{if .Data.FormErr}}<p class="formerror">{{.Data.FormErr}}</p>{{end}}
@@ -25,20 +25,27 @@
   <a href="/hosts/{{.HostID}}/audit/download.csv?{{.Data.DownloadQuery}}">CSV</a> ·
   <a href="/hosts/{{.HostID}}/audit/download.json?{{.Data.DownloadQuery}}">JSON</a>
 </p>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Audit-Einträge">
 <table>
-  <tr><th>ID</th><th>Zeit</th><th>Token-ID</th><th>Action</th><th>Resource</th><th>Status</th><th>IP</th></tr>
-  {{range .Data.Rows}}
-  <tr>
-    <td>{{.ID}}</td>
-    <td>{{.TS}}</td>
-    <td><code>{{.TokenID}}</code></td>
-    <td>{{.Action}}</td>
-    <td>{{.Resource}}</td>
-    <td>{{.Status}}</td>
-    <td>{{.IP}}</td>
-  </tr>
-  {{end}}
+  <caption>Audit-Einträge</caption>
+  <thead>
+    <tr><th scope="col">ID</th><th scope="col">Zeit</th><th scope="col">Token-ID</th><th scope="col">Action</th><th scope="col">Resource</th><th scope="col">Status</th><th scope="col">IP</th></tr>
+  </thead>
+  <tbody>
+    {{range .Data.Rows}}
+    <tr>
+      <td>{{.ID}}</td>
+      <td>{{.TS}}</td>
+      <td><code>{{.TokenID}}</code></td>
+      <td>{{.Action}}</td>
+      <td>{{.Resource}}</td>
+      <td>{{.Status}}</td>
+      <td>{{.IP}}</td>
+    </tr>
+    {{end}}
+  </tbody>
 </table>
+</div>
 {{if .Data.NextAfter}}
 <p><a href="{{.Data.OlderLink}}">Ältere</a></p>
 {{end}}

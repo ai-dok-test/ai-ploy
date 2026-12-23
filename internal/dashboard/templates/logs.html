@@ -17,7 +17,7 @@
   <label>Zeilen (max. 5000)
     <input name="tail" inputmode="numeric" value="{{.Data.Tail}}" maxlength="6">
   </label>
-  <button type="submit">Anzeigen</button>
+  <button type="submit" class="primary">Anzeigen</button>
 </form>
 
 {{if .Data.FormErr}}<p class="formerror">{{.Data.FormErr}}</p>{{end}}

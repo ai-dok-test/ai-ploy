@@ -5,34 +5,41 @@
 <section>
   <h2>API-Tokens</h2>
   {{if .Data.Err}}<p class="formerror">{{.Data.Err}}</p>{{end}}
-  <table>
-    <tr><th>Name</th><th>Rolle</th><th>Scope</th><th>Status</th><th>Aktion</th></tr>
-    {{$csrf := $.CSRF}}{{$host := $.HostID}}
-    {{range .Data.Tokens}}
-    <tr>
-      <td>{{.Name}}</td>
-      <td>{{.Role}}</td>
-      <td>{{.Scope}}</td>
-      <td>{{if .Revoked}}widerrufen{{else}}aktiv{{end}}</td>
-      <td>
-        {{if .Active}}
-        {{if .Dashboard}}<p class="note">Achtung: das Widerrufen des Tokens „dashboard” stoppt jede Dashboard-Aktion, bis über <code>/setup</code> ein neuer Token eingerichtet ist.</p>{{end}}
-        <form method="post" action="/hosts/{{$host}}/tokens/revoke" class="inline">
-          <input type="hidden" name="_csrf" value="{{$csrf}}">
-          <input type="hidden" name="id" value="{{.ID}}">
-          <button type="submit">Widerrufen</button>
-        </form>
-        {{end}}
-      </td>
-    </tr>
-    {{end}}
+  <div class="table-scroll">
+  <table class="cards">
+    <caption>API-Tokens</caption>
+    <thead>
+      <tr><th scope="col">Name</th><th scope="col">Rolle</th><th scope="col">Scope</th><th scope="col">Status</th><th scope="col">Aktion</th></tr>
+    </thead>
+    <tbody>
+      {{$csrf := $.CSRF}}{{$host := $.HostID}}
+      {{range .Data.Tokens}}
+      <tr>
+        <td data-label="Name">{{.Name}}</td>
+        <td data-label="Rolle">{{.Role}}</td>
+        <td data-label="Scope">{{.Scope}}</td>
+        <td data-label="Status">{{if .Revoked}}widerrufen{{else}}aktiv{{end}}</td>
+        <td>
+          {{if .Active}}
+          {{if .Dashboard}}<p class="note">Achtung: das Widerrufen des Tokens „dashboard” stoppt jede Dashboard-Aktion, bis über <code>/setup</code> ein neuer Token eingerichtet ist.</p>{{end}}
+          <form method="post" action="/hosts/{{$host}}/tokens/revoke" class="inline">
+            <input type="hidden" name="_csrf" value="{{$csrf}}">
+            <input type="hidden" name="id" value="{{.ID}}">
+            <button type="submit" class="danger">Widerrufen</button>
+          </form>
+          {{end}}
+        </td>
+      </tr>
+      {{end}}
+    </tbody>
   </table>
+  </div>
 
   <h3>Token erstellen</h3>
   <p>Das neue Token-Secret wird genau einmal angezeigt (Hinweis auf der nächsten Seite) und danach nie wieder.</p>
   <form method="post" action="/hosts/{{.HostID}}/tokens/create">
     <label>Name
-      <input name="name" required maxlength="128">
+      <input name="name" value="{{$.Val "name" ""}}" required maxlength="128">
     </label>
     <label>Rolle
       <select name="role">
@@ -41,10 +48,10 @@
       </select>
     </label>
     <label>Scope (Projekt, nur für agent)
-      <input name="scope_project" maxlength="128">
+      <input name="scope_project" value="{{$.Val "scope_project" ""}}" maxlength="128">
     </label>
     <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit">Erstellen</button>
+    <button type="submit" class="primary">Erstellen</button>
   </form>
 </section>
 
@@ -61,13 +68,13 @@
       </select>
     </label>
     <label>Label
-      <input name="label" maxlength="200">
+      <input name="label" value="{{$.Val "label" ""}}" maxlength="200">
     </label>
     <label>TTL (Minuten)
-      <input name="ttl_minutes" inputmode="numeric" value="60">
+      <input name="ttl_minutes" inputmode="numeric" value="{{$.Val "ttl_minutes" "60"}}">
     </label>
     <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit">Ausstellen</button>
+    <button type="submit" class="primary">Ausstellen</button>
   </form>
   <p>Einsatz auf dem Rechner des Operators: <code>aiploy mtls enroll --enroll-token-file &lt;datei&gt;</code></p>
   {{else if not .Data.Err}}

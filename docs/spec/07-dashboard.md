@@ -118,6 +118,24 @@ for the local host only.
 - Technology: server-rendered HTML from Go (`html/template`, assets embedded in the
   binary) and a small amount of vanilla JavaScript; no external assets, no CDN, no build
   step (§7).
+- Colour scheme: the operator switches between light, dark and the system setting. The
+  choice is the cookie `__Host-aiploy_theme` (`Secure`, `HttpOnly`, `SameSite=Lax`,
+  `Path=/`, one year), set by `POST /theme` (CSRF token and Origin check like every
+  action, 303 back to the page of origin). The pages render it as `data-theme` on
+  `<html>`; without a cookie the stylesheet follows `prefers-color-scheme`. Every colour
+  is a token — one light and one dark block in `static.css`, nowhere else a literal.
+- Structure of the pages: skip link to the content, landmarks with names, the current
+  navigation entry as `aria-current="page"`, every table with caption, `<thead>` and
+  `<th scope="col">` inside a wrapper that scrolls sideways; on narrow viewports the
+  navigation collapses behind a menu button (without JavaScript it stays open).
+- Narrow viewports (below 48rem): the action tables stack as labelled cards, fields
+  and buttons grow to finger-sized targets (44px) at 1rem font size, and long content
+  wraps instead of scrolling the page; from tablet width up the header is sticky.
+- After a refused action the non-secret inputs are preserved on the server (shown
+  once on the redirect target) so a correction does not start from an empty form;
+  passwords and tokens are never preserved. The layout shows a breadcrumb trail, the
+  polled status is announced as a live region, and long instructions sit in a
+  collapsible `<details>` block.
 
 ## 4. API additions
 

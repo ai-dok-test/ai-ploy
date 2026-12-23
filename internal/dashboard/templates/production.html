@@ -15,7 +15,7 @@
       </select>
     </label>
     <label>Passwort (leer: es wird erzeugt und einmal angezeigt) <input type="password" name="access_password" autocomplete="new-password"></label>
-    <button type="submit">Anlegen</button>
+    <button type="submit" class="primary">Anlegen</button>
   </form>
 </section>
 {{else}}
@@ -37,7 +37,7 @@
       </select>
     </label>
     <label>Backup vorher <input type="checkbox" name="backup" checked></label>
-    <button type="submit">Promoten</button>
+    <button type="submit" class="primary">Promoten</button>
   </form>
 </section>
 
@@ -52,44 +52,58 @@
         {{range .Data.Deployments}}<option value="{{.ID}}">{{.ID}} · {{.Ref}} · {{.SHA}}</option>{{end}}
       </select>
     </label>
-    <button type="submit">Zurücksetzen</button>
+    <button type="submit" class="primary">Zurücksetzen</button>
   </form>
 </section>
 
 <section>
   <h2>Stabile Tags</h2>
+  <div class="table-scroll">
   <table>
-    <tr><th>Tag</th><th>SHA</th><th>Erstellt</th></tr>
-    {{range .Data.Releases}}
-    <tr><td><code>{{.Tag}}</code></td><td><code>{{.SHA}}</code></td><td>{{.CreatedAt}}</td></tr>
-    {{else}}<tr><td colspan="3">Keine stabilen Tags gefunden (nicht jedes Repository hat welche — der Aufruf wird übergangen).</td></tr>{{end}}
+    <caption>Stabile Tags</caption>
+    <thead>
+      <tr><th scope="col">Tag</th><th scope="col">SHA</th><th scope="col">Erstellt</th></tr>
+    </thead>
+    <tbody>
+      {{range .Data.Releases}}
+      <tr><td><code>{{.Tag}}</code></td><td><code>{{.SHA}}</code></td><td>{{.CreatedAt}}</td></tr>
+      {{else}}<tr><td colspan="3">Keine stabilen Tags gefunden (nicht jedes Repository hat welche — der Aufruf wird übergangen).</td></tr>{{end}}
+    </tbody>
   </table>
+  </div>
 </section>
 
 <section>
   <h2>Backups</h2>
-  <table>
-    <tr><th>ID</th><th>Volume</th><th>Erstellt</th><th>Größe</th><th></th></tr>
-    {{range .Data.Backups}}
-    <tr>
-      <td><code>{{.ID}}</code></td>
-      <td>{{.Volume}}</td>
-      <td>{{.CreatedAt}}</td>
-      <td>{{.Size}}</td>
-      <td>
-        <form class="inline" method="post" action="{{$.Data.Path}}/backup/restore">
-          <input type="hidden" name="_csrf" value="{{$.CSRF}}">
-          <input type="hidden" name="id" value="{{.ID}}">
-          <label>bestätigen <input type="checkbox" name="confirm"></label>
-          <button type="submit">Wiederherstellen</button>
-        </form>
-      </td>
-    </tr>
-    {{else}}<tr><td colspan="5">Keine Backups.</td></tr>{{end}}
+  <div class="table-scroll">
+  <table class="cards">
+    <caption>Backups der Produktionsumgebung</caption>
+    <thead>
+      <tr><th scope="col">ID</th><th scope="col">Volume</th><th scope="col">Erstellt</th><th scope="col">Größe</th><th scope="col"></th></tr>
+    </thead>
+    <tbody>
+      {{range .Data.Backups}}
+      <tr>
+        <td data-label="ID"><code>{{.ID}}</code></td>
+        <td data-label="Volume">{{.Volume}}</td>
+        <td data-label="Erstellt">{{.CreatedAt}}</td>
+        <td data-label="Größe">{{.Size}}</td>
+        <td>
+          <form class="inline" method="post" action="{{$.Data.Path}}/backup/restore">
+            <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+            <input type="hidden" name="id" value="{{.ID}}">
+            <label>bestätigen <input type="checkbox" name="confirm"></label>
+            <button type="submit" class="danger">Wiederherstellen</button>
+          </form>
+        </td>
+      </tr>
+      {{else}}<tr><td colspan="5">Keine Backups.</td></tr>{{end}}
+    </tbody>
   </table>
+  </div>
   <form method="post" action="{{.Data.Path}}/backup">
     <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit">Backup erstellen</button>
+    <button type="submit" class="primary">Backup erstellen</button>
   </form>
 </section>
 {{end}}

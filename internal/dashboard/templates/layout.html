@@ -1,21 +1,30 @@
 <!DOCTYPE html>
-<html lang="de">
+<html lang="de" data-theme="{{.Theme}}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{template "page-title" .}} – ai-ploy</title>
-<link rel="stylesheet" href="/static/static.css">
-  <link rel="stylesheet" href="/static/pages-a.css">
-  <link rel="stylesheet" href="/static/pages-b.css">
-<script src="/static/app.js" defer></script>
+<link rel="stylesheet" href="{{asset "static.css"}}">
+  <link rel="stylesheet" href="{{asset "pages-a.css"}}">
+  <link rel="stylesheet" href="{{asset "pages-b.css"}}">
+<script src="{{asset "app.js"}}" defer></script>
 </head>
 <body>
+<a class="skip" href="#main">Zum Inhalt</a>
 <header class="top">
   <p class="brand">ai-ploy</p>
   {{template "hostswitcher" .}}
+  <form method="post" action="/theme" class="theme" role="group" aria-label="Farbschema">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <input type="hidden" name="return_to" value="{{.ReturnTo}}">
+    <button type="submit" name="theme" value="light" aria-pressed="{{if eq .Theme "light"}}true{{else}}false{{end}}">Hell</button>
+    <button type="submit" name="theme" value="dark" aria-pressed="{{if eq .Theme "dark"}}true{{else}}false{{end}}">Dunkel</button>
+    <button type="submit" name="theme" value="system" aria-pressed="{{if eq .Theme "system"}}true{{else}}false{{end}}">System</button>
+  </form>
+  <button type="button" class="menu-toggle" aria-expanded="false" aria-controls="main-nav" hidden>Menü</button>
 </header>
-<nav class="main">
-  {{range .Nav}}<a href="{{.Path}}">{{.Label}}</a>{{end}}
+<nav class="main" id="main-nav" aria-label="Hauptnavigation">
+  {{range .Nav}}<a href="{{.Path}}"{{if .Current}} aria-current="page"{{end}}>{{.Label}}</a>{{end}}
   {{if .Auth}}
   <form method="post" action="/logout" class="inline">
     <input type="hidden" name="_csrf" value="{{.CSRF}}">
@@ -23,6 +32,10 @@
   </form>
   {{end}}
 </nav>
+{{if .Breadcrumb}}<nav class="crumbs" aria-label="Pfad">
+<ol>{{range .Breadcrumb}}<li>{{if .Current}}<span aria-current="location">{{.Label}}</span>{{else}}<a href="{{.Path}}">{{.Label}}</a>{{end}}</li>{{end}}</ol>
+</nav>
+{{end}}
 {{template "pending-banner" .}}
 {{template "flash" .}}
 {{with .OneShot}}
@@ -32,7 +45,7 @@
   <pre class="oneshot">{{.Value}}</pre>
 </section>
 {{end}}
-<main>
+<main id="main" tabindex="-1">
 {{template "content" .}}
 </main>
 <footer class="foot">

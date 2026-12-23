@@ -57,12 +57,14 @@ const (
 
 // Cookie names (spec 07 §2.2). __Host- prefixes: Secure, Path=/, no Domain —
 // the browser refuses such a cookie without them. The flash cookie (one
-// message shown once on the next rendered page) carries no secrets and uses
-// the same prefix for the same hardening.
+// message shown once on the next rendered page) and the theme cookie (the
+// colour scheme of the browser) carry no secrets and use the same prefix for
+// the same hardening.
 const (
 	sessionCookie = "__Host-aiploy_session"
 	csrfCookie    = "__Host-aiploy_csrf"
 	flashCookie   = "__Host-aiploy_flash"
+	themeCookie   = "__Host-aiploy_theme"
 )
 
 // ErrSkipRender is returned by a Page handler that wrote its own response
@@ -130,6 +132,9 @@ type Server struct {
 	// the session): a new token or a generated password is shown exactly
 	// once — never through a cookie.
 	oneShots *oneShotStore
+	// forms keeps the non-secret inputs of the last failed submission per
+	// session (server-side, shown once on the redirect target, form.go).
+	forms *formStore
 	// handler wraps the mux with the security pipeline, built once —
 	// Page/Action/JSON register before Handler() is called.
 	handler     http.Handler
@@ -159,6 +164,7 @@ func NewServer(cfg Config) (*Server, error) {
 		tmpl:        sets,
 		static:      loadStatic(),
 		oneShots:    newOneShotStore(),
+		forms:       newFormStore(),
 		sessionRate: newRateLimiter(perSessionLimit, rateWindow, rateMaxKeys),
 		loginRate:   newRateLimiter(loginIPLimit, rateWindow, rateMaxKeys),
 	}
@@ -168,6 +174,7 @@ func NewServer(cfg Config) (*Server, error) {
 		s.hosts = cfg.Hosts
 	}
 	s.registerAuthPages()
+	s.registerTheme()
 	// The pages of spec 07 §3 (Pass 4): every group registers its routes
 	// here, before Handler() builds the pipeline.
 	RegisterHostPages(s)
@@ -239,7 +246,7 @@ func (s *Server) pipeline(next http.Handler) http.Handler {
 		// values (or a folded list) would forge audit addresses and the
 		// per-IP login limit — refused before anything else runs.
 		if _, err := sourceIP(r); err != nil {
-			s.plainError(w, 400, "Ungültige Anfrage", "Es darf nur eine X-Real-IP-Adresse gesetzt sein.")
+			s.plainError(w, r, 400, "Ungültige Anfrage", "Es darf nur eine X-Real-IP-Adresse gesetzt sein.")
 			return
 		}
 		// Every body is capped; handlers that read it answer 400 on overflow.
@@ -264,7 +271,7 @@ func (s *Server) pipeline(next http.Handler) http.Handler {
 			case errors.Is(err, ErrNoAccount):
 				// The account vanished (purge); treat as unauthenticated.
 			default:
-				s.plainError(w, 500, "Interner Fehler", "Bitte erneut versuchen.")
+				s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
 				return
 			}
 		}
@@ -272,7 +279,7 @@ func (s *Server) pipeline(next http.Handler) http.Handler {
 		if hasSession {
 			// Dashboard's own rate limit (spec 07 §10): 300/min per session.
 			if !s.sessionRate.allow(sess.ID, time.Now()) {
-				s.plainError(w, 429, "Zu viele Anfragen", "Bitte eine Minute warten.")
+				s.plainError(w, r, 429, "Zu viele Anfragen", "Bitte eine Minute warten.")
 				return
 			}
 			r = r.WithContext(withSession(r.Context(), sess))
@@ -316,9 +323,9 @@ func (s *Server) preState(w http.ResponseWriter, r *http.Request, sess Session, 
 	if err := r.ParseForm(); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			s.plainError(w, 400, "Anfrage zu groß", "Der Anfragekörper darf 1 MiB nicht überschreiten.")
+			s.plainError(w, r, 400, "Anfrage zu groß", "Der Anfragekörper darf 1 MiB nicht überschreiten.")
 		} else {
-			s.plainError(w, 400, "Ungültige Anfrage", "Der Anfragekörper konnte nicht gelesen werden.")
+			s.plainError(w, r, 400, "Ungültige Anfrage", "Der Anfragekörper konnte nicht gelesen werden.")
 		}
 		return false
 	}
@@ -328,7 +335,7 @@ func (s *Server) preState(w http.ResponseWriter, r *http.Request, sess Session, 
 	if authFormPath(r.URL.Path) {
 		c, err := r.Cookie(csrfCookie)
 		if err != nil || c.Value == "" {
-			s.plainError(w, 403, "Zugriff verweigert", "CSRF-Token fehlt.")
+			s.plainError(w, r, 403, "Zugriff verweigert", "CSRF-Token fehlt.")
 			return false
 		}
 		want = c.Value
@@ -345,7 +352,7 @@ func (s *Server) preState(w http.ResponseWriter, r *http.Request, sess Session, 
 		got = r.Header.Get("X-CSRF-Token")
 	}
 	if got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
-		s.plainError(w, 403, "Zugriff verweigert", "CSRF-Token ungültig.")
+		s.plainError(w, r, 403, "Zugriff verweigert", "CSRF-Token ungültig.")
 		return false
 	}
 	return s.checkOrigin(w, r)
@@ -376,7 +383,7 @@ func (s *Server) checkOrigin(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	if len(r.Header.Values("Origin")) > 0 {
-		s.plainError(w, 403, "Zugriff verweigert", "Fremder Origin.")
+		s.plainError(w, r, 403, "Zugriff verweigert", "Fremder Origin.")
 		return false
 	}
 	if ref := r.Header.Get("Referer"); ref != "" {
@@ -384,7 +391,7 @@ func (s *Server) checkOrigin(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 	}
-	s.plainError(w, 403, "Zugriff verweigert", "Origin fehlt oder ist fremd.")
+	s.plainError(w, r, 403, "Zugriff verweigert", "Origin fehlt oder ist fremd.")
 	return false
 }
 
@@ -529,7 +536,7 @@ func (s *Server) takeFlash(w http.ResponseWriter, r *http.Request) *FlashMsg {
 // plainError renders the standalone error page (used for 400, 403, 404,
 // 429, 500 and the setup hint). Security headers are already set by the
 // pipeline; the page carries no state.
-func (s *Server) plainError(w http.ResponseWriter, status int, title, message string) {
+func (s *Server) plainError(w http.ResponseWriter, r *http.Request, status int, title, message string) {
 	if status == http.StatusTooManyRequests {
 		w.Header().Set("Retry-After", "60")
 	}
@@ -539,25 +546,25 @@ func (s *Server) plainError(w http.ResponseWriter, status int, title, message st
 	if set == nil {
 		return
 	}
-	_ = set.ExecuteTemplate(w, "error.html", errorPageData{Status: status, Title: title, Message: message})
+	_ = set.ExecuteTemplate(w, "error.html", errorPageData{Status: status, Title: title, Message: message, Theme: themeOf(r)})
 }
 
 func (s *Server) notFound(w http.ResponseWriter, r *http.Request) {
 	// Unauthenticated requests never reach the mux (the pipeline redirects
 	// them); a 404 here leaks nothing.
-	s.plainError(w, 404, "Seite nicht gefunden", "Dieser Pfad existiert nicht.")
+	s.plainError(w, r, 404, "Seite nicht gefunden", "Dieser Pfad existiert nicht.")
 }
 
 // renderSetupRequired shows the setup instructions (the dashboard token is
 // missing, revoked or roleless) — never a "session expired" message.
-func (s *Server) renderSetupRequired(w http.ResponseWriter) {
-	s.plainError(w, http.StatusOK, "Einrichtung erforderlich", setupHintText)
+func (s *Server) renderSetupRequired(w http.ResponseWriter, r *http.Request) {
+	s.plainError(w, r, http.StatusOK, "Einrichtung erforderlich", setupHintText)
 }
 
 // renderCertRequired shows the dedicated page for a missing or invalid
 // browser certificate: the session stays (the certificate belongs to the
 // operator's browser, not to the dashboard token).
-func (s *Server) renderCertRequired(w http.ResponseWriter, code, message string) {
+func (s *Server) renderCertRequired(w http.ResponseWriter, r *http.Request, code, message string) {
 	title := "Client-Zertifikat erforderlich"
 	if code == "client_certificate_invalid" {
 		title = "Client-Zertifikat ungültig"
@@ -568,12 +575,14 @@ func (s *Server) renderCertRequired(w http.ResponseWriter, code, message string)
 	if set == nil {
 		return
 	}
-	_ = set.ExecuteTemplate(w, "cert.html", certPageData{Title: title, Message: message})
+	_ = set.ExecuteTemplate(w, "cert.html", certPageData{Title: title, Message: message, Theme: themeOf(r)})
 }
 
 // certPageData is the model of cert.html.
 type certPageData struct {
-	Title, Message string
+	Title   string
+	Message string
+	Theme   string
 }
 
 // setupHintText tells the operator how to get a working dashboard token
@@ -584,6 +593,7 @@ type errorPageData struct {
 	Status  int
 	Title   string
 	Message string
+	Theme   string
 }
 
 // templates.
@@ -598,7 +608,7 @@ func (s *Server) templateSet(view string) *template.Template {
 // setTemplate parses an additional view from text (tests register their
 // example pages this way; nothing ships in the binary).
 func (s *Server) setTemplate(name, text string) error {
-	t := template.New("layout.html")
+	t := template.New("layout.html").Funcs(templateFuncs)
 	var err error
 	if _, err = t.ParseFS(templateRoot, "layout.html", "partials/*.html"); err != nil {
 		return err
@@ -624,7 +634,7 @@ func loadTemplates() (map[string]*template.Template, error) {
 		if name == "layout.html" {
 			continue // the base is parsed together with every page
 		}
-		t := template.New("layout.html")
+		t := template.New("layout.html").Funcs(templateFuncs)
 		if _, err := t.ParseFS(templateRoot, "layout.html", "partials/*.html", name); err != nil {
 			return nil, err
 		}
@@ -661,7 +671,7 @@ func (s *Server) staticHandler(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	a, ok := s.static[name]
 	if !ok {
-		s.plainError(w, 404, "Nicht gefunden", "Unbekannte Datei.")
+		s.plainError(w, r, 404, "Nicht gefunden", "Unbekannte Datei.")
 		return
 	}
 	// The pipeline set Cache-Control: no-store; the two assets may cache.

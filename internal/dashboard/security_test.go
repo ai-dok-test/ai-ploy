@@ -164,7 +164,10 @@ func TestNoInlineScriptOrStyle(t *testing.T) {
 		if inlineEvent.MatchString(o.body) {
 			t.Errorf("%s: rendered output contains an event handler attribute: %q", o.label, inlineEvent.FindString(o.body))
 		}
-		if strings.Contains(o.body, "<script") && !strings.Contains(o.body, `<script src="/static/app.js"`) {
+		// The only script is the shared app.js from this origin. Its URL may
+		// carry the ?v= version of the asset — hence no closing quote in
+		// the needle; an inline or foreign script still does not match.
+		if strings.Contains(o.body, "<script") && !strings.Contains(o.body, `<script src="/static/app.js`) {
 			t.Errorf("%s: rendered output contains a script without the app.js src", o.label)
 		}
 	}

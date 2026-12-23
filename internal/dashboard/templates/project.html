@@ -8,17 +8,17 @@
   <p>Name: <strong>{{.Data.Name}}</strong> <span class="muted">(kann nicht geändert werden)</span> · Status <span class="badge {{.Data.StateClass}}">{{.Data.State}}</span></p>
   <form method="post" action="{{.Data.Path}}/save">
     <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <label>Repository <input type="text" name="repo_url" value="{{.Data.RepoURL}}"></label>
-    <label>Standard-Branch <input type="text" name="default_branch" value="{{.Data.DefaultBranch}}"></label>
-    <label>Compose-Pfad <input type="text" name="compose_path" value="{{.Data.ComposePath}}"></label>
-    <button type="submit">Speichern</button>
+    <label>Repository <input type="text" name="repo_url" value="{{$.Val "repo_url" .Data.RepoURL}}"></label>
+    <label>Standard-Branch <input type="text" name="default_branch" value="{{$.Val "default_branch" .Data.DefaultBranch}}"></label>
+    <label>Compose-Pfad <input type="text" name="compose_path" value="{{$.Val "compose_path" .Data.ComposePath}}"></label>
+    <button type="submit" class="primary">Speichern</button>
   </form>
 </section>
 
 <section>
   <h2>Deploy-Key</h2>
   {{if .Data.DeployKey}}
-  <pre>{{.Data.DeployKey}}</pre>
+  <pre tabindex="0" role="region" aria-label="Deploy-Key">{{.Data.DeployKey}}</pre>
   <p class="muted">Diesen öffentlichen Schlüssel als Deploy-Key mit nur Lesezugriff im Repository registrieren.</p>
   {{else}}<p class="muted">Noch kein Deploy-Key vorhanden.</p>{{end}}
 </section>
@@ -35,53 +35,67 @@
 
 <section>
   <h2>Registry-Zugänge</h2>
-  <table>
-    <tr><th>Registry</th><th>Benutzer</th><th></th></tr>
-    {{range .Data.Registries}}
-    <tr>
-      <td>{{.Host}}</td><td>{{.Username}}</td>
-      <td>
-        <form class="inline" method="post" action="{{$.Data.Path}}/registry/delete">
-          <input type="hidden" name="_csrf" value="{{$.CSRF}}">
-          <input type="hidden" name="host" value="{{.Host}}">
-          <button type="submit">Löschen</button>
-        </form>
-      </td>
-    </tr>
-    {{else}}<tr><td colspan="3">Keine Registry-Zugänge.</td></tr>{{end}}
+  <div class="table-scroll">
+  <table class="cards">
+    <caption>Registry-Zugänge</caption>
+    <thead>
+      <tr><th scope="col">Registry</th><th scope="col">Benutzer</th><th scope="col"></th></tr>
+    </thead>
+    <tbody>
+      {{range .Data.Registries}}
+      <tr>
+        <td data-label="Registry">{{.Host}}</td><td data-label="Benutzer">{{.Username}}</td>
+        <td>
+          <form class="inline" method="post" action="{{$.Data.Path}}/registry/delete">
+            <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+            <input type="hidden" name="host" value="{{.Host}}">
+            <button type="submit" class="danger">Löschen</button>
+          </form>
+        </td>
+      </tr>
+      {{else}}<tr><td colspan="3">Keine Registry-Zugänge.</td></tr>{{end}}
+    </tbody>
   </table>
+  </div>
   <form method="post" action="{{.Data.Path}}/registry">
     <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <label>Registry-Host <input type="text" name="host" placeholder="registry.example.com:5000"></label>
-    <label>Benutzer <input type="text" name="username"></label>
+    <label>Registry-Host <input type="text" name="host" value="{{$.Val "host" ""}}" placeholder="registry.example.com:5000"></label>
+    <label>Benutzer <input type="text" name="username" value="{{$.Val "username" ""}}"></label>
     <label>Passwort <input type="password" name="password" autocomplete="new-password"></label>
-    <button type="submit">Speichern</button>
+    <button type="submit" class="primary">Speichern</button>
   </form>
   <p class="muted">Das Passwort wird nach dem Speichern nie wieder angezeigt.</p>
 </section>
 
 <section>
   <h2>Build-Secrets</h2>
-  <table>
-    <tr><th>Name</th><th></th></tr>
-    {{range .Data.BuildSecrets}}
-    <tr>
-      <td><code>{{.}}</code></td>
-      <td>
-        <form class="inline" method="post" action="{{$.Data.Path}}/build-secrets/delete">
-          <input type="hidden" name="_csrf" value="{{$.CSRF}}">
-          <input type="hidden" name="name" value="{{.}}">
-          <button type="submit">Löschen</button>
-        </form>
-      </td>
-    </tr>
-    {{else}}<tr><td colspan="2">Keine Build-Secrets.</td></tr>{{end}}
+  <div class="table-scroll">
+  <table class="cards">
+    <caption>Build-Secrets</caption>
+    <thead>
+      <tr><th scope="col">Name</th><th scope="col"></th></tr>
+    </thead>
+    <tbody>
+      {{range .Data.BuildSecrets}}
+      <tr>
+        <td data-label="Name"><code>{{.}}</code></td>
+        <td>
+          <form class="inline" method="post" action="{{$.Data.Path}}/build-secrets/delete">
+            <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+            <input type="hidden" name="name" value="{{.}}">
+            <button type="submit" class="danger">Löschen</button>
+          </form>
+        </td>
+      </tr>
+      {{else}}<tr><td colspan="2">Keine Build-Secrets.</td></tr>{{end}}
+    </tbody>
   </table>
+  </div>
   <form method="post" action="{{.Data.Path}}/build-secrets">
     <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <label>Name <input type="text" name="name" placeholder="NPM_TOKEN"></label>
+    <label>Name <input type="text" name="name" value="{{$.Val "name" ""}}" placeholder="NPM_TOKEN"></label>
     <label>Wert <input type="password" name="value" autocomplete="new-password"></label>
-    <button type="submit">Speichern</button>
+    <button type="submit" class="primary">Speichern</button>
   </form>
   <p class="muted">Der Wert wird nach dem Speichern nie wieder angezeigt (nur die Namen stehen in der Tabelle).</p>
 </section>
@@ -92,7 +106,7 @@
   <form method="post" action="{{.Data.Path}}/delete">
     <input type="hidden" name="_csrf" value="{{.CSRF}}">
     <label>Namen bestätigen <input type="text" name="confirm"></label>
-    <button type="submit">Projekt löschen</button>
+    <button type="submit" class="danger">Projekt löschen</button>
   </form>
 </section>
 {{end}}

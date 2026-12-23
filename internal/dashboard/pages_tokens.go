@@ -66,12 +66,12 @@ func (s *Server) wrapStreamAction(route string, fn PageFunc) http.HandlerFunc {
 			return // the handler wrote its own response (the download)
 		}
 		if cx.tokenRevoked {
-			s.renderSetupRequired(w)
+			s.renderSetupRequired(w, r)
 			return
 		}
 		var ce *certError
 		if errors.As(err, &ce) {
-			s.renderCertRequired(w, ce.code, ce.message)
+			s.renderCertRequired(w, r, ce.code, ce.message)
 			return
 		}
 		message := "Aktion fehlgeschlagen."

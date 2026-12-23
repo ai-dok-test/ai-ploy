@@ -137,6 +137,9 @@ func (s *Server) takeOneShot(sessionID, path string) *OneShotData {
 
 // dropOneShots forgets the pending one-time values of a session (it ended).
 func (s *Server) dropOneShots(sessionID, username string) {
+	if s.forms != nil {
+		s.forms.drop(sessionID)
+	}
 	s.oneShots.drop(sessionID)
 	if username != "" {
 		s.oneShots.dropUser(username)

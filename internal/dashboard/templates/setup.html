@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="de">
+<html lang="de" data-theme="{{.Theme}}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Einrichtung – ai-ploy</title>
-<link rel="stylesheet" href="/static/static.css">
+<link rel="stylesheet" href="{{asset "static.css"}}">
 </head>
 <body class="narrow">
 <h1>ai-ploy</h1>
@@ -22,7 +22,7 @@
   </label>
   <input type="hidden" name="username" value="{{.Username}}">
   <input type="hidden" name="_csrf" value="{{.CSRF}}">
-  <button type="submit">Passwort setzen</button>
+  <button type="submit" class="primary">Passwort setzen</button>
 </form>
 {{else}}
 <h2>Ersteinrichtung</h2>
@@ -38,7 +38,7 @@
     <input type="password" name="password" autocomplete="new-password" minlength="12" required>
   </label>
   <input type="hidden" name="_csrf" value="{{.CSRF}}">
-  <button type="submit">Einrichten</button>
+  <button type="submit" class="primary">Einrichten</button>
 </form>
 {{end}}
 </body>

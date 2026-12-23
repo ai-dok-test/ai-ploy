@@ -4,9 +4,13 @@
 package dashboard
 
 import (
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
+	"html/template"
 	"io/fs"
 	"net/http"
+	"strings"
 )
 
 //go:embed templates
@@ -21,11 +25,59 @@ var templateRoot, _ = fs.Sub(templatesFS, "templates")
 // assetsRoot likewise for the static files.
 var assetsRoot, _ = fs.Sub(assetsFS, "assets")
 
-// NavItem is one navigation entry of the layout.
-type NavItem struct{ Label, Path string }
+// assetVersions is the content hash of every embedded asset (the first
+// eight hex digits of its SHA-256). The templates append it as ?v= so a
+// changed file gets a new URL: the hour-long cache of /static/ can then
+// never serve a stale stylesheet next to fresh markup.
+var assetVersions = func() map[string]string {
+	out := map[string]string{}
+	entries, err := fs.ReadDir(assetsRoot, ".")
+	if err != nil {
+		return out
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		body, err := fs.ReadFile(assetsRoot, e.Name())
+		if err != nil {
+			continue
+		}
+		sum := sha256.Sum256(body)
+		out[e.Name()] = hex.EncodeToString(sum[:4])
+	}
+	return out
+}()
+
+// assetURL is the template function {{asset "static.css"}}: the path of an
+// embedded asset with its version.
+func assetURL(name string) string {
+	if v, ok := assetVersions[name]; ok {
+		return "/static/" + name + "?v=" + v
+	}
+	return "/static/" + name
+}
+
+// templateFuncs are the functions every template may call (registered
+// before the templates are parsed).
+var templateFuncs = template.FuncMap{"asset": assetURL}
+
+// NavItem is one navigation entry of the layout. Current marks the entry
+// of the page that is shown (the layout renders aria-current="page").
+type NavItem struct {
+	Label, Path string
+	Current     bool
+}
 
 // HostLink is one entry of the host switcher.
 type HostLink struct{ ID, Name string }
+
+// Crumb is one entry of the breadcrumb trail of the layout (the last entry
+// is the current page: Current, rendered without a link).
+type Crumb struct {
+	Label, Path string
+	Current     bool
+}
 
 // PageData is everything a rendered page receives (the page's own value is
 // Data). No secret value is ever part of it.
@@ -51,19 +103,43 @@ type PageData struct {
 	// generated access password) that is shown exactly once, in the page of
 	// the redirect target. It never travels through a cookie.
 	OneShot *OneShotData
+	// Theme is the colour scheme of this browser: "light", "dark" or
+	// "system" (the stylesheet then follows prefers-color-scheme).
+	Theme string
+	// ReturnTo is the path (with query) of the current page: the theme
+	// switch posts it to come back to the same page.
+	ReturnTo string
+	// Breadcrumb is the trail from the host overview to this page (the
+	// layout renders it as a named navigation; nil on pages without one).
+	Breadcrumb []Crumb
+	// Form holds the non-secret inputs of the last failed submission of
+	// this session, shown once on the redirect target (form.go). The
+	// templates read them through Val.
+	Form map[string]string
 	// Data is the page-specific value the handler returned.
 	Data any
+}
+
+// Val returns the preserved input of the named field of the last failed
+// submission, or the fallback (the value the page data carries) when there
+// is none. Templates use it to refill a form after an error without losing
+// what the operator typed.
+func (pd PageData) Val(name, fallback string) string {
+	if v, ok := pd.Form[name]; ok {
+		return v
+	}
+	return fallback
 }
 
 // renderPage renders a view (layout + the page's content block).
 func (s *Server) renderPage(cx *Context, view string, data any) {
 	if cx.tokenRevoked {
-		s.renderSetupRequired(cx.W)
+		s.renderSetupRequired(cx.W, cx.R)
 		return
 	}
 	set := s.templateSet(view)
 	if set == nil {
-		s.plainError(cx.W, 500, "Interner Fehler", "Unbekannte Seite.")
+		s.plainError(cx.W, cx.R, 500, "Interner Fehler", "Unbekannte Seite.")
 		return
 	}
 	pd := PageData{
@@ -71,15 +147,19 @@ func (s *Server) renderPage(cx *Context, view string, data any) {
 		Username: cx.Session.Username,
 		CSRF:     cx.Session.CSRF,
 		Auth:     true,
-		Nav:      navFor(cx.HostID()),
+		Nav:      navFor(cx.HostID(), cx.R.URL.Path),
 		Hosts:    s.hostLinks(),
 		Flash:    s.takeFlash(cx.W, cx.R),
 		Pending:  s.pending(),
 		// The one-time value of this session belongs to the page that was
 		// the redirect target: it is consumed by the first render of that
 		// page and never shown again.
-		OneShot: s.takeOneShot(cx.Session.ID, cx.R.URL.Path),
-		Data:    data,
+		OneShot:    s.takeOneShot(cx.Session.ID, cx.R.URL.Path),
+		Theme:      themeOf(cx.R),
+		ReturnTo:   cx.R.URL.RequestURI(),
+		Breadcrumb: crumbsFor(cx.R.URL.Path),
+		Form:       s.takeForm(cx.Session.ID, cx.R.URL.Path),
+		Data:       data,
 	}
 	cx.W.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := set.ExecuteTemplate(cx.W, "layout.html", pd); err != nil {
@@ -96,13 +176,16 @@ type authPageData struct {
 	Flash    *FlashMsg
 	Reset    bool
 	Username string
+	// Theme is the colour scheme of this browser ("light", "dark" or
+	// "system"), as on every page.
+	Theme string
 }
 
 // renderStandalone renders a full-document template (login, setup, error).
 func (s *Server) renderStandalone(w http.ResponseWriter, view string, status int, data authPageData) {
 	set := s.templateSet(view)
 	if set == nil {
-		s.plainError(w, 500, "Interner Fehler", "Unbekannte Seite.")
+		s.plainError(w, nil, 500, "Interner Fehler", "Unbekannte Seite.")
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -112,10 +195,11 @@ func (s *Server) renderStandalone(w http.ResponseWriter, view string, status int
 
 // navFor builds the navigation of the layout for the current host (the
 // labels are the ones the design pins; GitHub-App and settings exist only
-// on the local host and always link there).
-func navFor(host string) []NavItem {
+// on the local host and always link there). current is the path of the
+// request: it marks the entry of the page that is shown.
+func navFor(host, current string) []NavItem {
 	h := host
-	return []NavItem{
+	items := []NavItem{
 		{Label: "Hosts", Path: "/hosts"},
 		{Label: "Projekte", Path: "/hosts/" + h},
 		{Label: "Token & mTLS", Path: "/hosts/" + h + "/tokens"},
@@ -126,4 +210,91 @@ func navFor(host string) []NavItem {
 		{Label: "Metriken", Path: "/hosts/" + h + "/metrics"},
 		{Label: "Konto", Path: "/account"},
 	}
+	// The entry of the page shown (at most one): the project pages belong
+	// to "Projekte", the mTLS page to "Token & mTLS"; "Hosts" is the
+	// overview of all hosts alone.
+	active := ""
+	switch {
+	case current == "/hosts":
+		active = "/hosts"
+	case current == "/hosts/"+h, pathUnder(current, "/hosts/"+h+"/projects"):
+		active = "/hosts/" + h
+	case pathUnder(current, "/hosts/"+h+"/tokens"), pathUnder(current, "/hosts/"+h+"/mtls"):
+		active = "/hosts/" + h + "/tokens"
+	case pathUnder(current, "/hosts/local/github-app"):
+		active = "/hosts/local/github-app"
+	case pathUnder(current, "/hosts/local/settings"):
+		active = "/hosts/local/settings"
+	case pathUnder(current, "/hosts/"+h+"/logs"):
+		active = "/hosts/" + h + "/logs"
+	case pathUnder(current, "/hosts/"+h+"/audit"):
+		active = "/hosts/" + h + "/audit"
+	case pathUnder(current, "/hosts/"+h+"/metrics"):
+		active = "/hosts/" + h + "/metrics"
+	case pathUnder(current, "/account"):
+		active = "/account"
+	}
+	for i := range items {
+		items[i].Current = items[i].Path == active
+	}
+	return items
+}
+
+// pathUnder reports whether path is prefix itself or a path below it (at
+// a segment boundary).
+func pathUnder(path, prefix string) bool {
+	return path == prefix || strings.HasPrefix(path, prefix+"/")
+}
+
+// crumbsFor builds the breadcrumb trail of a page path: the host overview,
+// the host, then project and environment by their names and the section by
+// its navigation label. The static segments "projects" and "environments"
+// carry no label of their own. Pages without a trail (login, setup, the
+// JSON and static routes) return nil.
+func crumbsFor(path string) []Crumb {
+	if path == "/account" {
+		return []Crumb{{Label: "Konto", Current: true}}
+	}
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) == 0 || parts[0] != "hosts" {
+		return nil
+	}
+	label := func(seg string) string {
+		switch seg {
+		case "tokens", "mtls":
+			return "Token & mTLS"
+		case "github-app":
+			return "GitHub-App"
+		case "settings":
+			return "Einstellungen"
+		case "logs":
+			return "Logs"
+		case "audit":
+			return "Audit"
+		case "metrics":
+			return "Metriken"
+		case "production":
+			return "Produktion"
+		case "pending":
+			return "Bestätigen"
+		default:
+			return seg
+		}
+	}
+	out := []Crumb{{Label: "Hosts", Path: "/hosts", Current: len(parts) == 1}}
+	if len(parts) == 1 {
+		return out
+	}
+	id := parts[1]
+	out = append(out, Crumb{Label: id, Path: "/hosts/" + id, Current: len(parts) == 2})
+	cum := "/hosts/" + id
+	for i := 2; i < len(parts); i++ {
+		seg := parts[i]
+		cum += "/" + seg
+		if seg == "projects" || seg == "environments" {
+			continue
+		}
+		out = append(out, Crumb{Label: label(seg), Path: cum, Current: i == len(parts)-1})
+	}
+	return out
 }

@@ -472,20 +472,19 @@ const (
 	svgMaxPoints    = 180
 )
 
-// Line colours (literal hex — presentation attributes cannot use CSS
-// variables).
+// Line classes: the stylesheet maps them to the theme's chart colours
+// (presentation attributes cannot use CSS variables).
 const (
-	svgColorCPU  = "#17521b"
-	svgColorMem  = "#1c3d6e"
-	svgColorDisk = "#6b4e00"
-	svgColorLoad = "#7a1c1c"
-	svgColorGrid = "#d8d8d8"
+	svgClassCPU  = "cpu"
+	svgClassMem  = "mem"
+	svgClassDisk = "disk"
+	svgClassLoad = "load"
 )
 
 // svgLine is one polyline of the chart with its legend label (name and
 // scale) at a precomputed position.
 type svgLine struct {
-	Name, Color, Points, Scale string
+	Name, Class, Points, Scale string
 	LegendY                    int
 }
 
@@ -501,7 +500,7 @@ type svgChart struct {
 // svgSeries is one input series of the builder.
 type svgSeries struct {
 	Name   string
-	Color  string
+	Class  string
 	Unit   string  // " %", "" (bytes), " (Load)"
 	Scale  string  // rendered byte scale ("0–3,4 GiB") when set
 	Max    float64 // upper bound of the scale (<= 0: use the data max)
@@ -583,7 +582,7 @@ func buildChart(title string, series []svgSeries) *svgChart {
 		}
 		c.Lines = append(c.Lines, svgLine{
 			Name:    s.Name,
-			Color:   s.Color,
+			Class:   s.Class,
 			Points:  polylinePoints(s.Values, maxV),
 			Scale:   scaleLabel(s, maxV),
 			LegendY: svgTop + 10 + i*11,
@@ -609,8 +608,8 @@ func buildEnvChart(rows []envSeriesPoint) *svgChart {
 		}
 	}
 	return buildChart("CPU & Arbeitsspeicher", []svgSeries{
-		{Name: "CPU", Color: svgColorCPU, Unit: " %", Max: 100, Values: cpu},
-		{Name: "RAM", Color: svgColorMem, Unit: "", Max: memMax,
+		{Name: "CPU", Class: svgClassCPU, Unit: " %", Max: 100, Values: cpu},
+		{Name: "RAM", Class: svgClassMem, Unit: "", Max: memMax,
 			Scale: humanBytes(memMax), Values: mem},
 	})
 }
@@ -630,9 +629,9 @@ func buildHostChart(rows []hostSeriesPoint) *svgChart {
 		loadMax = maxF(loadMax, r.Load1)
 	}
 	return buildChart("Host: Festplatte, RAM, Load", []svgSeries{
-		{Name: "Disk", Color: svgColorDisk, Unit: "", Max: diskMax, Scale: humanBytes(diskMax), Values: disk},
-		{Name: "RAM", Color: svgColorMem, Unit: "", Max: memMax, Scale: humanBytes(memMax), Values: mem},
-		{Name: "Load", Color: svgColorLoad, Unit: " (Load)", Max: loadMax, Values: load},
+		{Name: "Disk", Class: svgClassDisk, Unit: "", Max: diskMax, Scale: humanBytes(diskMax), Values: disk},
+		{Name: "RAM", Class: svgClassMem, Unit: "", Max: memMax, Scale: humanBytes(memMax), Values: mem},
+		{Name: "Load", Class: svgClassLoad, Unit: " (Load)", Max: loadMax, Values: load},
 	})
 }
 

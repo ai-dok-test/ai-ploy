@@ -1,26 +1,134 @@
 /* Dashboard stylesheet (phase D, spec 07 §3): plain, compact, one column.
-   No inline styles anywhere — this file is the only styling, CSP: style-src 'self'. */
+   No inline styles anywhere — this file is the only styling, CSP: style-src 'self'.
+
+   Colours: every value is a token. The semantic tokens are defined three
+   times — light, dark (explicit choice of the operator) and dark (system
+   setting) — and nowhere else may a colour literal stand (a test enforces
+   it). data-theme on <html> carries the choice: "light", "dark" or
+   "system" (the default: the stylesheet follows prefers-color-scheme). */
 
 :root {
-  --fg: #1c1c1c;
-  --muted: #5a5a5a;
-  --bg: #fafafa;
-  --line: #d8d8d8;
+  color-scheme: light;
+  --radius: .5rem;
+
+  /* Surfaces */
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-2: #eef0f3;
+  --surface-3: #e1e5ea;
+  --border: #d9dde3;
+  --border-strong: #7f8791;
+
+  /* Text */
+  --text: #1b1f24;
+  --text-muted: #5b6570;
+
+  /* Accent: links, the primary action, the focus ring */
+  --accent: #0b5fd9;
+  --accent-hover: #0a4fb5;
+  --accent-fg: #ffffff;
+  --focus-ring: #0b5fd9;
+
+  /* Status: text and border on the tinted surface */
   --ok-bg: #e6f4e6;
   --ok-fg: #17521b;
+  --warn-bg: #fff4d6;
+  --warn-fg: #6b4e00;
   --err-bg: #fbe9e9;
   --err-fg: #7a1c1c;
   --info-bg: #e8f0fb;
   --info-fg: #1c3d6e;
-  --warn-bg: #fff4d6;
-  --warn-fg: #6b4e00;
+
+  /* Log output (a dark terminal in both themes) */
+  --pre-bg: #14171b;
+  --pre-fg: #dfe3e8;
+
+  /* Chart series */
+  --chart-cpu: #17521b;
+  --chart-mem: #1c3d6e;
+  --chart-disk: #6b4e00;
+  --chart-load: #7a1c1c;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #0e1013;
+  --surface: #16191e;
+  --surface-2: #1f2329;
+  --surface-3: #2a2f37;
+  --border: #2a2f37;
+  --border-strong: #68717d;
+
+  --text: #e6e9ee;
+  --text-muted: #9aa4b0;
+
+  --accent: #5aa2ff;
+  --accent-hover: #7db6ff;
+  --accent-fg: #06121f;
+  --focus-ring: #5aa2ff;
+
+  --ok-bg: #14261a;
+  --ok-fg: #7fd68a;
+  --warn-bg: #2a2210;
+  --warn-fg: #f0c060;
+  --err-bg: #2c1516;
+  --err-fg: #ff8f8f;
+  --info-bg: #122238;
+  --info-fg: #8cc0ff;
+
+  --pre-bg: #0a0c0e;
+  --pre-fg: #dfe3e8;
+
+  --chart-cpu: #7fd68a;
+  --chart-mem: #8cc0ff;
+  --chart-disk: #f0c060;
+  --chart-load: #ff8f8f;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+
+    --bg: #0e1013;
+    --surface: #16191e;
+    --surface-2: #1f2329;
+    --surface-3: #2a2f37;
+    --border: #2a2f37;
+    --border-strong: #68717d;
+
+    --text: #e6e9ee;
+    --text-muted: #9aa4b0;
+
+    --accent: #5aa2ff;
+    --accent-hover: #7db6ff;
+    --accent-fg: #06121f;
+    --focus-ring: #5aa2ff;
+
+    --ok-bg: #14261a;
+    --ok-fg: #7fd68a;
+    --warn-bg: #2a2210;
+    --warn-fg: #f0c060;
+    --err-bg: #2c1516;
+    --err-fg: #ff8f8f;
+    --info-bg: #122238;
+    --info-fg: #8cc0ff;
+
+    --pre-bg: #0a0c0e;
+    --pre-fg: #dfe3e8;
+
+    --chart-cpu: #7fd68a;
+    --chart-mem: #8cc0ff;
+    --chart-disk: #f0c060;
+    --chart-load: #ff8f8f;
+  }
 }
 
 * { box-sizing: border-box; }
 
 body {
   font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
-  color: var(--fg);
+  color: var(--text);
   background: var(--bg);
   margin: 0 auto;
   max-width: 64rem;
@@ -29,53 +137,175 @@ body {
 
 body.narrow { max-width: 30rem; padding-top: 3rem; }
 
+/* Skip link: off-screen until it has the focus. */
+.skip {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.skip:focus {
+  position: fixed;
+  top: .5rem;
+  left: .5rem;
+  z-index: 10;
+  width: auto;
+  height: auto;
+  margin: 0;
+  overflow: visible;
+  clip-path: none;
+  padding: .35rem .8rem;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  color: var(--accent);
+}
+
+/* Focus: a visible ring for every focusable element — never removed. */
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
 h1 { font-size: 1.4rem; margin: 1rem 0 .5rem; }
 h2 { font-size: 1.1rem; margin: 1.25rem 0 .5rem; }
 
 header.top {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 1rem;
-  border-bottom: 1px solid var(--line);
+  gap: .5rem 1rem;
+  border-bottom: 1px solid var(--border);
   padding: .75rem 0 .5rem;
+}
+
+/* From tablet width up the header stays visible while scrolling; the
+   scroll margin keeps focused content out from under it. */
+@media (min-width: 48rem) {
+  header.top { position: sticky; top: 0; z-index: 10; background: var(--bg); }
+  main, h1, h2, h3, .table-scroll[tabindex="0"] { scroll-margin-top: 4.5rem; }
 }
 
 p.brand { font-weight: 700; margin: 0; letter-spacing: .03em; }
 
-nav.main { padding: .5rem 0; border-bottom: 1px solid var(--line); }
-nav.main a, nav.hosts a { margin-right: .9rem; color: var(--info-fg); }
+nav.main { padding: .5rem 0; border-bottom: 1px solid var(--border); }
+nav.main a, nav.hosts a { margin-right: .9rem; color: var(--accent); }
 nav.hosts { display: inline; }
 
-footer.foot { color: var(--muted); font-size: .85rem; margin-top: 2rem; }
+nav.main a[aria-current="page"] {
+  color: var(--text);
+  font-weight: 600;
+  text-decoration-thickness: 2px;
+  text-underline-offset: .2em;
+}
+
+/* Breadcrumb trail under the main navigation. */
+nav.crumbs { padding: .5rem 0 0; font-size: .9rem; color: var(--text-muted); }
+nav.crumbs ol {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .25rem .5rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+nav.crumbs li + li::before { content: "›"; margin-right: .5rem; }
+nav.crumbs [aria-current="location"] { color: var(--text); font-weight: 600; }
+
+/* Collapsible guidance (stage 4): native disclosure, open by default. */
+details.instructions { margin: .5rem 0 1rem; }
+details.instructions summary { font-weight: 600; cursor: pointer; padding: .35rem 0; }
+
+/* The menu button of narrow viewports: app.js shows it and collapses the
+   navigation; without JavaScript it stays hidden and the navigation open. */
+.menu-toggle { margin-left: auto; }
+
+@media (max-width: 63.99rem) {
+  form.theme { margin: 0; }
+  nav.main a { display: block; padding: .5rem 0; }
+  nav.main form.inline { display: block; margin: .5rem 0; }
+}
+
+footer.foot { color: var(--text-muted); font-size: .85rem; margin-top: 2rem; }
 
 form { margin: .5rem 0; max-width: 28rem; }
 form.inline { display: inline; max-width: none; }
 form.inline button { padding: 0; }
+
+/* Theme switch (Hell/Dunkel/System): three submit buttons, the chosen one
+   is pressed. */
+form.theme { display: inline-flex; gap: .25rem; margin: 0 0 0 auto; max-width: none; }
+form.theme button[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
 
 label { display: block; margin: .5rem 0; }
 label input {
   display: block;
   width: 100%;
   padding: .35rem .5rem;
-  border: 1px solid var(--line);
-  background: #fff;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+label select, label textarea {
+  display: block;
+  width: 100%;
+  padding: .35rem .5rem;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
   font: inherit;
 }
 
 button, .linklike {
   font: inherit;
   padding: .35rem .8rem;
-  border: 1px solid var(--line);
-  background: #efefef;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
   cursor: pointer;
 }
-button:hover { background: #e2e2e2; }
+button:hover { background: var(--surface-3); }
+
+/* Variants: the main action of a form (primary) and destructive actions
+   (danger). */
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+button.primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+button.danger { border-color: var(--err-fg); color: var(--err-fg); }
+button.danger:hover { background: var(--err-bg); }
 
 button.linklike {
   border: none;
   background: none;
-  color: var(--info-fg);
+  color: var(--accent);
   text-decoration: underline;
+}
+
+/* Wide tables scroll sideways inside their wrapper; the caption names the
+   table for assistive technology (the heading above says the same). */
+.table-scroll { overflow-x: auto; }
+caption {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 table {
@@ -86,27 +316,27 @@ table {
 }
 th, td {
   text-align: left;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--border);
   padding: .35rem .5rem;
   vertical-align: top;
 }
-th { color: var(--muted); font-weight: 600; }
+th { color: var(--text-muted); font-weight: 600; }
 
 pre {
-  background: #111;
-  color: #ddd;
+  background: var(--pre-bg);
+  color: var(--pre-fg);
   padding: .75rem;
   overflow-x: auto;
   font-size: .85rem;
 }
 
 code {
-  background: #efefef;
+  background: var(--surface-2);
   padding: .05rem .25rem;
   font-size: .9em;
 }
 
-.flash { padding: .5rem .75rem; margin: .75rem 0; border: 1px solid var(--line); }
+.flash { padding: .5rem .75rem; margin: .75rem 0; border: 1px solid var(--border); }
 .flash.ok { background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-fg); }
 .flash.error { background: var(--err-bg); color: var(--err-fg); border-color: var(--err-fg); }
 .flash.info { background: var(--info-bg); color: var(--info-fg); border-color: var(--info-fg); }
@@ -124,8 +354,8 @@ code {
   display: inline-block;
   font-size: .78rem;
   padding: .1rem .45rem;
-  border: 1px solid var(--muted);
-  color: var(--muted);
+  border: 1px solid var(--text-muted);
+  color: var(--text-muted);
 }
 
 /* A one-time secret (a new token, an enrollment token, a generated access
@@ -139,11 +369,87 @@ section.oneshot {
 }
 section.oneshot h2 { margin: 0 0 .3rem; font-size: 1rem; }
 pre.oneshot {
-  background: #fff;
-  color: var(--fg);
+  background: var(--surface);
+  color: var(--text);
   border: 1px solid var(--warn-fg);
   padding: .5rem;
   overflow-x: auto;
   white-space: pre-wrap;
   word-break: break-all;
+}
+
+/* Narrow viewports (stage 3): forms and controls in full width with
+   finger-sized targets (44 px), action tables as labelled cards, and long
+   content wrapping instead of scrolling the page sideways. The 1rem font
+   size of the fields stops mobile browsers from zooming on focus. */
+@media (max-width: 47.99rem) {
+  body { padding: 0 .75rem 3rem; }
+
+  form { max-width: none; }
+  form.inline { display: block; margin: .45rem 0; }
+  form.inline label { display: block; margin: .35rem 0; }
+  form.inline label input { display: block; width: 100%; }
+
+  input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]),
+  select, textarea {
+    min-height: 2.75rem;
+    padding: .45rem .6rem;
+    font-size: 1rem;
+  }
+  label input[type="checkbox"], label input[type="radio"] {
+    width: 1.25rem;
+    height: 1.25rem;
+    min-height: 0;
+  }
+  button { min-height: 2.75rem; padding: .5rem 1rem; }
+
+  nav.main a { padding: .7rem .25rem; }
+  nav.hosts a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 2.75rem;
+    padding: 0 .25rem;
+  }
+
+  table.cards td { overflow-wrap: anywhere; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+  /* Action tables (class "cards") stack as labelled cards; the header row
+     is hidden visually (the caption stays the accessible name). */
+  table.cards thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  table.cards, table.cards tbody, table.cards tr, table.cards td {
+    display: block;
+    width: 100%;
+  }
+  table.cards tr {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: .6rem .9rem;
+    margin: 0 0 1rem;
+  }
+  table.cards td { border-bottom: none; padding: .45rem 0; }
+  table.cards td::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--text-muted);
+    font-weight: 600;
+    font-size: .85rem;
+    margin-bottom: .1rem;
+  }
+  table.cards td:last-child {
+    border-top: 1px solid var(--border);
+    padding-top: .7rem;
+    margin-top: .3rem;
+  }
+  table.cards td:not([data-label])::before { content: none; }
+  table.cards td input:not([type="hidden"]) { width: 100%; }
 }

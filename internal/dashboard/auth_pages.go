@@ -37,11 +37,11 @@ func (s *Server) loginForm(w http.ResponseWriter, r *http.Request) {
 	}
 	tok, err := randomToken()
 	if err != nil {
-		s.plainError(w, 500, "Interner Fehler", "Bitte erneut versuchen.")
+		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
 		return
 	}
 	setPreSessionCSRF(w, tok)
-	s.renderStandalone(w, "login.html", http.StatusOK, authPageData{CSRF: tok, Flash: s.takeFlash(w, r)})
+	s.renderStandalone(w, "login.html", http.StatusOK, authPageData{CSRF: tok, Flash: s.takeFlash(w, r), Theme: themeOf(r)})
 }
 
 // loginSubmit verifies the credentials. The per-IP limit (checked in the
@@ -49,7 +49,7 @@ func (s *Server) loginForm(w http.ResponseWriter, r *http.Request) {
 func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 	ip, _ := sourceIP(r)
 	if !s.loginRate.allow(ip, timeNow()) {
-		s.plainError(w, 429, "Zu viele Versuche", "Bitte kurz warten und es erneut versuchen.")
+		s.plainError(w, r, 429, "Zu viele Versuche", "Bitte kurz warten und es erneut versuchen.")
 		return
 	}
 	username := r.PostForm.Get("username")
@@ -70,7 +70,7 @@ func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 		s.audit("dashboard.login_failed", http.StatusUnauthorized, ip)
 		s.retryLoginForm(w, r, loginFailedMessage)
 	default:
-		s.plainError(w, 500, "Interner Fehler", "Bitte erneut versuchen.")
+		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
 	}
 }
 
@@ -78,11 +78,11 @@ func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 func (s *Server) retryLoginForm(w http.ResponseWriter, r *http.Request, message string) {
 	tok, err := randomToken()
 	if err != nil {
-		s.plainError(w, 500, "Interner Fehler", "Bitte erneut versuchen.")
+		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
 		return
 	}
 	setPreSessionCSRF(w, tok)
-	s.renderStandalone(w, "login.html", http.StatusOK, authPageData{CSRF: tok, Message: message})
+	s.renderStandalone(w, "login.html", http.StatusOK, authPageData{CSRF: tok, Message: message, Theme: themeOf(r)})
 }
 
 // setupForm renders the first-run form (no account) or the reset form
@@ -90,16 +90,16 @@ func (s *Server) retryLoginForm(w http.ResponseWriter, r *http.Request, message 
 func (s *Server) setupForm(w http.ResponseWriter, r *http.Request) {
 	exists, err := s.accounts().Exists()
 	if err != nil {
-		s.plainError(w, 500, "Interner Fehler", "Bitte erneut versuchen.")
+		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
 		return
 	}
 	tok, err := randomToken()
 	if err != nil {
-		s.plainError(w, 500, "Interner Fehler", "Bitte erneut versuchen.")
+		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
 		return
 	}
 	setPreSessionCSRF(w, tok)
-	data := authPageData{CSRF: tok, Flash: s.takeFlash(w, r), Reset: exists}
+	data := authPageData{CSRF: tok, Flash: s.takeFlash(w, r), Reset: exists, Theme: themeOf(r)}
 	if exists {
 		// The reset keeps the username; the form shows it and submits it.
 		if row, ok, err := s.accounts().st.DashboardOperator(); err == nil && ok {
@@ -115,7 +115,7 @@ func (s *Server) setupForm(w http.ResponseWriter, r *http.Request) {
 func (s *Server) setupSubmit(w http.ResponseWriter, r *http.Request) {
 	ip, _ := sourceIP(r)
 	if !s.loginRate.allow(ip, timeNow()) {
-		s.plainError(w, 429, "Zu viele Versuche", "Bitte kurz warten und es erneut versuchen.")
+		s.plainError(w, r, 429, "Zu viele Versuche", "Bitte kurz warten und es erneut versuchen.")
 		return
 	}
 	code := r.PostForm.Get("code")
@@ -134,11 +134,11 @@ func (s *Server) setupSubmit(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, ErrPasswordPolicy):
 		s.retrySetupForm(w, r, http.StatusBadRequest, "Das Passwort muss 12–256 Zeichen lang sein.")
 	case errors.Is(err, ErrBusy):
-		s.plainError(w, 429, "Zu viele Versuche", "zu viele Versuche, kurz warten")
+		s.plainError(w, r, 429, "Zu viele Versuche", "zu viele Versuche, kurz warten")
 	case errors.Is(err, ErrConcurrentReset):
 		s.retrySetupForm(w, r, http.StatusConflict, "Der Account wurde zwischenzeitlich geändert — bitte erneut versuchen.")
 	default:
-		s.plainError(w, 500, "Interner Fehler", "Bitte erneut versuchen.")
+		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
 	}
 }
 
@@ -146,16 +146,16 @@ func (s *Server) setupSubmit(w http.ResponseWriter, r *http.Request) {
 func (s *Server) retrySetupForm(w http.ResponseWriter, r *http.Request, status int, message string) {
 	exists, err := s.accounts().Exists()
 	if err != nil {
-		s.plainError(w, 500, "Interner Fehler", "Bitte erneut versuchen.")
+		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
 		return
 	}
 	tok, err := randomToken()
 	if err != nil {
-		s.plainError(w, 500, "Interner Fehler", "Bitte erneut versuchen.")
+		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
 		return
 	}
 	setPreSessionCSRF(w, tok)
-	data := authPageData{CSRF: tok, Message: message, Reset: exists}
+	data := authPageData{CSRF: tok, Message: message, Reset: exists, Theme: themeOf(r)}
 	if exists {
 		if row, ok, err := s.accounts().st.DashboardOperator(); err == nil && ok {
 			data.Username = row.Username

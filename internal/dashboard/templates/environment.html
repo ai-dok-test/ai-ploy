@@ -7,7 +7,7 @@
 <section>
   <h2>Status</h2>
   <p>
-    Zustand: <span class="badge {{.Data.StateClass}}" data-poll="{{.Data.PollPath}}" data-poll-text="state">{{.Data.State}}</span>
+    Zustand: <span class="badge {{.Data.StateClass}}" data-poll="{{.Data.PollPath}}" data-poll-text="state" aria-live="polite">{{.Data.State}}</span>
     Phase: <span data-poll="{{.Data.PollPath}}" data-poll-text="phase">{{.Data.CurrentPhase}}</span>
     {{if .Data.Slot}}· Slot {{.Data.Slot}}{{end}}
     {{if .Data.Pinned}}· <span class="badge warn">gepinnt</span>{{end}}
@@ -17,7 +17,7 @@
   {{if .Data.LastErrorCode}}<p>Fehler: <code data-poll="{{.Data.PollPath}}" data-poll-text="error_code">{{.Data.LastErrorCode}}</code> <span data-poll="{{.Data.PollPath}}" data-poll-text="error_message">{{.Data.LastErrorMessage}}</span></p>{{end}}
   <form class="inline" method="post" action="{{.Data.Path}}/deploy">
     <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    {{if .Data.IsDev}}<label>Ref <input type="text" name="ref"></label>{{end}}
+    {{if .Data.IsDev}}<label>Ref <input type="text" name="ref" value="{{$.Val "ref" ""}}"></label>{{end}}
     <button type="submit">Deployen</button>
   </form>
   <form class="inline" method="post" action="{{.Data.Path}}/rollback">
@@ -34,26 +34,33 @@
   <form class="inline" method="post" action="{{.Data.Path}}/destroy">
     <input type="hidden" name="_csrf" value="{{.CSRF}}">
     {{if .Data.DestroyConfirm}}<label>Namen bestätigen <input type="text" name="confirm"></label>{{end}}
-    <button type="submit">Zerstören</button>
+    <button type="submit" class="danger">Zerstören</button>
   </form>
 </section>
 
 <section>
   <h2>Deployments</h2>
+  <div class="table-scroll" tabindex="0" role="region" aria-label="Deployments der Umgebung">
   <table>
-    <tr><th>ID</th><th>State</th><th>Phase</th><th>Ref</th><th>SHA</th><th>Gestartet</th><th>Fehler</th></tr>
-    {{range .Data.Deployments}}
-    <tr>
-      <td><code>{{.ID}}</code></td>
-      <td><span class="badge {{.StateClass}}">{{.State}}</span></td>
-      <td>{{.Phase}}</td>
-      <td>{{.Ref}}</td>
-      <td><code>{{.SHA}}</code></td>
-      <td>{{.StartedAt}}</td>
-      <td>{{if .Error}}<code>{{.Error}}</code>{{end}}</td>
-    </tr>
-    {{else}}<tr><td colspan="7">Keine Deployments.</td></tr>{{end}}
+    <caption>Deployments der Umgebung</caption>
+    <thead>
+      <tr><th scope="col">ID</th><th scope="col">State</th><th scope="col">Phase</th><th scope="col">Ref</th><th scope="col">SHA</th><th scope="col">Gestartet</th><th scope="col">Fehler</th></tr>
+    </thead>
+    <tbody>
+      {{range .Data.Deployments}}
+      <tr>
+        <td><code>{{.ID}}</code></td>
+        <td><span class="badge {{.StateClass}}">{{.State}}</span></td>
+        <td>{{.Phase}}</td>
+        <td>{{.Ref}}</td>
+        <td><code>{{.SHA}}</code></td>
+        <td>{{.StartedAt}}</td>
+        <td>{{if .Error}}<code>{{.Error}}</code>{{end}}</td>
+      </tr>
+      {{else}}<tr><td colspan="7">Keine Deployments.</td></tr>{{end}}
+    </tbody>
   </table>
+  </div>
 </section>
 
 <section>
@@ -70,26 +77,33 @@
 
 <section>
   <h2>Secrets</h2>
+  <div class="table-scroll">
   <table>
-    <tr><th>Name</th><th></th></tr>
-    {{range .Data.Secrets}}
-    <tr>
-      <td><code>{{.}}</code></td>
-      <td>
-        <form class="inline" method="post" action="{{$.Data.Path}}/secrets/delete">
-          <input type="hidden" name="_csrf" value="{{$.CSRF}}">
-          <input type="hidden" name="key" value="{{.}}">
-          <button type="submit">Löschen</button>
-        </form>
-      </td>
-    </tr>
-    {{else}}<tr><td colspan="2">Keine Secrets.</td></tr>{{end}}
+    <caption>Secrets der Umgebung</caption>
+    <thead>
+      <tr><th scope="col">Name</th><th scope="col"></th></tr>
+    </thead>
+    <tbody>
+      {{range .Data.Secrets}}
+      <tr>
+        <td><code>{{.}}</code></td>
+        <td>
+          <form class="inline" method="post" action="{{$.Data.Path}}/secrets/delete">
+            <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+            <input type="hidden" name="key" value="{{.}}">
+            <button type="submit" class="danger">Löschen</button>
+          </form>
+        </td>
+      </tr>
+      {{else}}<tr><td colspan="2">Keine Secrets.</td></tr>{{end}}
+    </tbody>
   </table>
+  </div>
   <form method="post" action="{{.Data.Path}}/secrets">
     <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <label>Schlüssel (GROSSER_NAME) <input type="text" name="key"></label>
+    <label>Schlüssel (GROSSER_NAME) <input type="text" name="key" value="{{$.Val "key" ""}}"></label>
     <label>Wert <input type="password" name="value" autocomplete="new-password"></label>
-    <button type="submit">Speichern</button>
+    <button type="submit" class="primary">Speichern</button>
   </form>
   <p class="muted">Die Werte werden nach dem Speichern nie wieder angezeigt (nur die Namen stehen in der Tabelle).</p>
 </section>
@@ -106,35 +120,42 @@
       </select>
     </label>
     <label>Passwort (leer: es wird erzeugt und einmal angezeigt) <input type="password" name="access_password" autocomplete="new-password"></label>
-    <button type="submit">Setzen</button>
+    <button type="submit" class="primary">Setzen</button>
   </form>
 </section>
 
 {{if .Data.BackupsAvailable}}
 <section>
   <h2>Backups</h2>
-  <table>
-    <tr><th>ID</th><th>Volume</th><th>Erstellt</th><th>Größe</th><th></th></tr>
-    {{range .Data.Backups}}
-    <tr>
-      <td><code>{{.ID}}</code></td>
-      <td>{{.Volume}}</td>
-      <td>{{.CreatedAt}}</td>
-      <td>{{.Size}}</td>
-      <td>
-        <form class="inline" method="post" action="{{$.Data.Path}}/backup/restore">
-          <input type="hidden" name="_csrf" value="{{$.CSRF}}">
-          <input type="hidden" name="id" value="{{.ID}}">
-          <label>bestätigen <input type="checkbox" name="confirm"></label>
-          <button type="submit">Wiederherstellen</button>
-        </form>
-      </td>
-    </tr>
-    {{else}}<tr><td colspan="5">Keine Backups.</td></tr>{{end}}
+  <div class="table-scroll">
+  <table class="cards">
+    <caption>Backups der Umgebung</caption>
+    <thead>
+      <tr><th scope="col">ID</th><th scope="col">Volume</th><th scope="col">Erstellt</th><th scope="col">Größe</th><th scope="col"></th></tr>
+    </thead>
+    <tbody>
+      {{range .Data.Backups}}
+      <tr>
+        <td data-label="ID"><code>{{.ID}}</code></td>
+        <td data-label="Volume">{{.Volume}}</td>
+        <td data-label="Erstellt">{{.CreatedAt}}</td>
+        <td data-label="Größe">{{.Size}}</td>
+        <td>
+          <form class="inline" method="post" action="{{$.Data.Path}}/backup/restore">
+            <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+            <input type="hidden" name="id" value="{{.ID}}">
+            <label>bestätigen <input type="checkbox" name="confirm"></label>
+            <button type="submit" class="danger">Wiederherstellen</button>
+          </form>
+        </td>
+      </tr>
+      {{else}}<tr><td colspan="5">Keine Backups.</td></tr>{{end}}
+    </tbody>
   </table>
+  </div>
   <form method="post" action="{{.Data.Path}}/backup">
     <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit">Backup erstellen</button>
+    <button type="submit" class="primary">Backup erstellen</button>
   </form>
 </section>
 {{end}}
@@ -151,7 +172,7 @@
       </select>
     </label>
     <label>Branch (nur dev, optional) <input type="text" name="branch"></label>
-    <button type="submit">Anlegen</button>
+    <button type="submit" class="primary">Anlegen</button>
   </form>
   <p class="muted">Produktion wird über die <a href="{{.Data.Base}}/projects/{{.Data.Project}}/production">Produktionsseite</a> angelegt.</p>
 </section>

@@ -1,1 +1,1 @@
-{{define "flash"}}{{with .Flash}}<p class="flash {{.Level}}">{{.Message}}</p>{{end}}{{end}}
+{{define "flash"}}{{with .Flash}}<p class="flash {{.Level}}" role="{{if eq .Level "error"}}alert{{else}}status{{end}}">{{.Message}}</p>{{end}}{{end}}

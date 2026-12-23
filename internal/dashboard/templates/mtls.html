@@ -16,24 +16,27 @@
   <h2>Browser-Zertifikat</h2>
   {{if .Data.Local}}
   <p>Für einen neuen Rechner des Operators — ganz ohne Kommandos auf dem eigenen Gerät, alles im Browser:</p>
-  <ol>
-    <li><strong>Wurzel installieren:</strong> <a href="http://ca.{{$d}}/root.cer">http://ca.{{$d}}/root.cer</a> öffnen, installieren und dabei den Fingerabdruck mit der Installer-Ausgabe vergleichen.
-      <ul>
-        <li>iOS/iPadOS: Datei öffnen, dann Einstellungen → Allgemein → VPN &amp; Geräteverwaltung → Profil installieren, danach unter „Zertifikatsvertrauen“ aktivieren.</li>
-        <li>Android: Einstellungen → Sicherheit → Verschlüsselung &amp; Anmeldeinformationen → Zertifikat installieren → CA-Zertifikat.</li>
-        <li>Windows/macOS/Linux: in den Systemvertrauensspeicher importieren.</li>
-      </ul>
-    </li>
-    <li><strong>Zertifikat:</strong> auf dieser Seite („Browser-Zertifikat erstellen“) — oder, für das allererste Gerät, auf <a href="https://enroll.{{$d}}/">https://enroll.{{$d}}/</a> mit einem Einrichtungs-Token (Knopf unten). Das PKCS#12-Bündel importieren:
-      <ul>
-        <li>macOS/iOS/iPadOS: Datei öffnen, dann Einstellungen → Profil geladen → Installieren.</li>
-        <li>Windows: Doppelklick → im persönlichen Zertifikatsspeicher installieren; Chrome und Edge nutzen ihn.</li>
-        <li>Firefox: Einstellungen → Datenschutz &amp; Sicherheit → Zertifikate → Zertifikate anzeigen → Importieren.</li>
-        <li>Linux/Chrome: Einstellungen → Datenschutz und Sicherheit → Sicherheit → Zertifikate verwalten → Importieren.</li>
-      </ul>
-    </li>
-    <li><strong>Dashboard öffnen:</strong> <a href="https://ai-ploy.{{$d}}/">https://ai-ploy.{{$d}}/</a></li>
-  </ol>
+  <details class="instructions" open>
+    <summary>Schritt-für-Schritt-Anleitung</summary>
+    <ol>
+      <li><strong>Wurzel installieren:</strong> <a href="http://ca.{{$d}}/root.cer">http://ca.{{$d}}/root.cer</a> öffnen, installieren und dabei den Fingerabdruck mit der Installer-Ausgabe vergleichen.
+        <ul>
+          <li>iOS/iPadOS: Datei öffnen, dann Einstellungen → Allgemein → VPN &amp; Geräteverwaltung → Profil installieren, danach unter „Zertifikatsvertrauen“ aktivieren.</li>
+          <li>Android: Einstellungen → Sicherheit → Verschlüsselung &amp; Anmeldeinformationen → Zertifikat installieren → CA-Zertifikat.</li>
+          <li>Windows/macOS/Linux: in den Systemvertrauensspeicher importieren.</li>
+        </ul>
+      </li>
+      <li><strong>Zertifikat:</strong> auf dieser Seite („Browser-Zertifikat erstellen“) — oder, für das allererste Gerät, auf <a href="https://enroll.{{$d}}/">https://enroll.{{$d}}/</a> mit einem Einrichtungs-Token (Knopf unten). Das PKCS#12-Bündel importieren:
+        <ul>
+          <li>macOS/iOS/iPadOS: Datei öffnen, dann Einstellungen → Profil geladen → Installieren.</li>
+          <li>Windows: Doppelklick → im persönlichen Zertifikatsspeicher installieren; Chrome und Edge nutzen ihn.</li>
+          <li>Firefox: Einstellungen → Datenschutz &amp; Sicherheit → Zertifikate → Zertifikate anzeigen → Importieren.</li>
+          <li>Linux/Chrome: Einstellungen → Datenschutz und Sicherheit → Sicherheit → Zertifikate verwalten → Importieren.</li>
+        </ul>
+      </li>
+      <li><strong>Dashboard öffnen:</strong> <a href="https://ai-ploy.{{$d}}/">https://ai-ploy.{{$d}}/</a></li>
+    </ol>
+  </details>
 
   <h3>Browser-Zertifikat erstellen</h3>
   {{if .Data.Disabled}}
@@ -42,41 +45,48 @@
   <p>Das Import-Passwort wird nur für diesen einen Download benutzt und niemals gespeichert.</p>
   <form method="post" action="/hosts/local/mtls/browser-cert">
     <label>Gerätename
-      <input name="label" required maxlength="64" placeholder="z. B. ops-laptop">
+      <input name="label" value="{{$.Val "label" ""}}" required maxlength="64" placeholder="z. B. ops-laptop">
     </label>
     <label>Import-Passwort (4–256 Zeichen)
       <input name="password" type="password" required minlength="4" maxlength="256" autocomplete="new-password">
     </label>
     <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit">Erstellen und .p12 herunterladen</button>
+    <button type="submit" class="primary">Erstellen und .p12 herunterladen</button>
   </form>
   {{end}}
 
   <h3>Ausgestellte Browser-Zertifikate</h3>
   {{if .Data.BrowserErr}}<p class="formerror">{{.Data.BrowserErr}}</p>{{end}}
   {{if .Data.BrowserCerts}}
-  <table>
-    <tr><th>Gerätename</th><th>Seriennummer</th><th>Ausgestellt</th><th>Gültig bis</th><th>Status</th><th>Aktion</th></tr>
-    {{$csrf := $.CSRF}}
-    {{range .Data.BrowserCerts}}
-    <tr>
-      <td>{{.Label}}</td>
-      <td><code>{{.Serial}}</code></td>
-      <td>{{.Issued}}</td>
-      <td>{{.Expires}}</td>
-      <td>{{if .Revoked}}widerrufen{{else}}aktiv{{end}}</td>
-      <td>
-        {{if not .Revoked}}
-        <form method="post" action="/hosts/local/mtls/revoke-cert" class="inline">
-          <input type="hidden" name="_csrf" value="{{$csrf}}">
-          <input type="hidden" name="serial" value="{{.Serial}}">
-          <button type="submit">Widerrufen</button>
-        </form>
-        {{end}}
-      </td>
-    </tr>
-    {{end}}
+  <div class="table-scroll">
+  <table class="cards">
+    <caption>Ausgestellte Browser-Zertifikate</caption>
+    <thead>
+      <tr><th scope="col">Gerätename</th><th scope="col">Seriennummer</th><th scope="col">Ausgestellt</th><th scope="col">Gültig bis</th><th scope="col">Status</th><th scope="col">Aktion</th></tr>
+    </thead>
+    <tbody>
+      {{$csrf := $.CSRF}}
+      {{range .Data.BrowserCerts}}
+      <tr>
+        <td data-label="Gerätename">{{.Label}}</td>
+        <td data-label="Seriennummer"><code>{{.Serial}}</code></td>
+        <td data-label="Ausgestellt">{{.Issued}}</td>
+        <td data-label="Gültig bis">{{.Expires}}</td>
+        <td data-label="Status">{{if .Revoked}}widerrufen{{else}}aktiv{{end}}</td>
+        <td>
+          {{if not .Revoked}}
+          <form method="post" action="/hosts/local/mtls/revoke-cert" class="inline">
+            <input type="hidden" name="_csrf" value="{{$csrf}}">
+            <input type="hidden" name="serial" value="{{.Serial}}">
+            <button type="submit" class="danger">Widerrufen</button>
+          </form>
+          {{end}}
+        </td>
+      </tr>
+      {{end}}
+    </tbody>
   </table>
+  </div>
   {{else if not .Data.BrowserErr}}
   <p class="note">Noch keine Browser-Zertifikate ausgestellt.</p>
   {{end}}
@@ -97,29 +107,36 @@
 <section>
   <h2>Client-Zertifikate</h2>
   {{if not .Data.Disabled}}
+  <div class="table-scroll" tabindex="0" role="region" aria-label="Client-Zertifikate">
   <table>
-    <tr><th>Seriennummer</th><th>Label</th><th>Fingerprint</th><th>Ausgestellt</th><th>Läuft ab</th><th>Status</th><th>Aktion</th></tr>
-    {{$csrf := $.CSRF}}{{$host := $.HostID}}
-    {{range .Data.Certs}}
-    <tr>
-      <td><code>{{.Serial}}</code></td>
-      <td>{{.Label}}</td>
-      <td><code>{{.Fingerprint}}</code></td>
-      <td>{{.Issued}}</td>
-      <td>{{.Expires}}</td>
-      <td>{{if .Revoked}}widerrufen{{else}}aktiv{{end}}</td>
-      <td>
-        {{if not .Revoked}}
-        <form method="post" action="/hosts/{{$host}}/mtls/revoke-cert" class="inline">
-          <input type="hidden" name="_csrf" value="{{$csrf}}">
-          <input type="hidden" name="serial" value="{{.Serial}}">
-          <button type="submit">Widerrufen</button>
-        </form>
-        {{end}}
-      </td>
-    </tr>
-    {{end}}
+    <caption>Client-Zertifikate</caption>
+    <thead>
+      <tr><th scope="col">Seriennummer</th><th scope="col">Label</th><th scope="col">Fingerprint</th><th scope="col">Ausgestellt</th><th scope="col">Läuft ab</th><th scope="col">Status</th><th scope="col">Aktion</th></tr>
+    </thead>
+    <tbody>
+      {{$csrf := $.CSRF}}{{$host := $.HostID}}
+      {{range .Data.Certs}}
+      <tr>
+        <td><code>{{.Serial}}</code></td>
+        <td>{{.Label}}</td>
+        <td><code>{{.Fingerprint}}</code></td>
+        <td>{{.Issued}}</td>
+        <td>{{.Expires}}</td>
+        <td>{{if .Revoked}}widerrufen{{else}}aktiv{{end}}</td>
+        <td>
+          {{if not .Revoked}}
+          <form method="post" action="/hosts/{{$host}}/mtls/revoke-cert" class="inline">
+            <input type="hidden" name="_csrf" value="{{$csrf}}">
+            <input type="hidden" name="serial" value="{{.Serial}}">
+            <button type="submit" class="danger">Widerrufen</button>
+          </form>
+          {{end}}
+        </td>
+      </tr>
+      {{end}}
+    </tbody>
   </table>
+  </div>
   {{end}}
 </section>
 {{end}}

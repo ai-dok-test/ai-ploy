@@ -6,7 +6,12 @@
      <p data-poll="/hosts/local/poll/x" data-poll-text="state">…</p>
    Every 3 s the JSON answer is fetched and el.textContent is set from the
    named field. Only textContent is ever written — no page injects markup
-   from data (XSS). On errors the previous content stays unchanged. */
+   from data (XSS). On errors the previous content stays unchanged.
+
+   Menu: on narrow viewports the navigation collapses behind a button
+   (setupMenu). The button is hidden in the markup and the navigation is
+   open, so without JavaScript everything stays reachable; the script only
+   toggles attributes, it never writes markup. */
 
 (function () {
   "use strict";
@@ -42,13 +47,62 @@
     for (var i = 0; i < els.length; i++) pollOnce(els[i]);
   }
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", function () {
-      pollAll();
-      setInterval(pollAll, INTERVAL_MS);
+  // The menu of narrow viewports: shows the button and collapses the
+  // navigation while the viewport is narrow; on wide viewports the button
+  // is hidden and the navigation open. Escape closes the menu.
+  function setupMenu() {
+    var button = document.querySelector(".menu-toggle");
+    var nav = document.getElementById("main-nav");
+    if (!button || !nav || !window.matchMedia) return;
+
+    var narrow = window.matchMedia("(max-width: 63.99rem)");
+
+    function setOpen(open) {
+      button.setAttribute("aria-expanded", open ? "true" : "false");
+      if (open) {
+        nav.removeAttribute("hidden");
+      } else {
+        nav.setAttribute("hidden", "");
+      }
+    }
+
+    function apply() {
+      if (narrow.matches) {
+        button.removeAttribute("hidden");
+        setOpen(false);
+      } else {
+        button.setAttribute("hidden", "");
+        button.setAttribute("aria-expanded", "false");
+        nav.removeAttribute("hidden");
+      }
+    }
+
+    button.addEventListener("click", function () {
+      setOpen(button.getAttribute("aria-expanded") !== "true");
     });
-  } else {
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && button.getAttribute("aria-expanded") === "true") {
+        setOpen(false);
+        button.focus();
+      }
+    });
+    if (narrow.addEventListener) {
+      narrow.addEventListener("change", apply);
+    } else if (narrow.addListener) {
+      narrow.addListener(apply);
+    }
+    apply();
+  }
+
+  function start() {
     pollAll();
     setInterval(pollAll, INTERVAL_MS);
+    setupMenu();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", start);
+  } else {
+    start();
   }
 })();
