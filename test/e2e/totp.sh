@@ -47,7 +47,11 @@ req(){ curl -sS --cacert "$ROOT" --max-time 20 \
   --resolve "ai-ploy.$DOMAIN:443:127.0.0.1" -b "$J" -c "$J" "$@"; }
 req2(){ curl -sS --cacert "$ROOT" --max-time 20 \
   --resolve "ai-ploy.$DOMAIN:443:127.0.0.1" -b "$J2" -c "$J2" "$@"; }
-csrfc(){ awk '$6=="__Host-aiploy_csrf"{print $7}' "$J"; }
+csrfc(){ # the pre-session CSRF token of a form (the cookie holds
+  # "<issued>-<token>"; every form has its own cookie)
+  local n="${1:-__Host-aiploy_csrf_login}" jar="${2:-$J}"
+  awk -v n="$n" '$6==n{print $7}' "$jar" | head -1 | sed 's/^[0-9]*-//'
+}
 totp_code(){ # secret [offset steps]
   python3 - "$1" "${2:-0}" <<'PYEOF'
 import base64, hashlib, hmac, struct, sys, time
@@ -76,7 +80,7 @@ SETUP_CODE=$(printf '%s\n' "$CODE_OUT" | grep -oE 'dsc_[0-9a-f]+_[0-9a-f]+' | he
 PW=$(head -1 "$PWFILE")
 req -o /dev/null "$BASE/setup"
 C=$(req -o "$D/page" -w '%{http_code} %{redirect_url}' -X POST -H "Origin: $BASE" \
-  --data-urlencode "_csrf=$(csrfc)" --data-urlencode "code=$SETUP_CODE" \
+  --data-urlencode "_csrf=$(csrfc __Host-aiploy_csrf_setup)" --data-urlencode "code=$SETUP_CODE" \
   --data-urlencode "username=$USER_NAME" --data-urlencode "password=$PW" "$BASE/setup")
 case "$C" in *"/login/totp-setup"*) ok "setup lands on TOTP enrollment ($C)" ;; *) bad "setup redirect (got $C)" ;; esac
 grep -q "__Host-aiploy_session" "$J" && bad "session cookie issued before TOTP enrollment" || ok "no session before TOTP enrollment"
@@ -86,7 +90,7 @@ SEC=$(sed -n 's/.*Schlüssel (Base32): <strong>\([^<]*\)<\/strong>.*/\1/p' "$D/p
 grep -q "otpauth://totp/aiploy:$USER_NAME" "$D/page" && ok "otpauth URI shown" || bad "otpauth URI missing"
 TOTP_CODE=$(totp_code "$SEC")
 C=$(req -o /dev/null -w '%{http_code} %{redirect_url}' -X POST -H "Origin: $BASE" \
-  --data-urlencode "_csrf=$(csrfc)" --data-urlencode "code=$TOTP_CODE" "$BASE/login/totp-setup")
+  --data-urlencode "_csrf=$(csrfc __Host-aiploy_csrf_totp_setup)" --data-urlencode "code=$TOTP_CODE" "$BASE/login/totp-setup")
 expect "$C" "303 $BASE/hosts/local" "enrollment activates and opens the session"
 grep -q "__Host-aiploy_session" "$J" && ok "session cookie after enrollment" || bad "no session cookie after enrollment"
 C=$(req -o /dev/null -w '%{http_code}' "$BASE/account")
@@ -99,20 +103,20 @@ echo "== 3. Wrong code refused, replay refused, next step works"
 # fresh login (second jar): password ok, wrong code refused
 req2 -o /dev/null "$BASE/login"
 C=$(req2 -o /dev/null -w '%{http_code} %{redirect_url}' -X POST -H "Origin: $BASE" \
-  --data-urlencode "_csrf=$(awk '$6=="__Host-aiploy_csrf"{print $7}' "$J2")" \
+  --data-urlencode "_csrf=$(csrfc __Host-aiploy_csrf_login "$J2")" \
   --data-urlencode "username=$USER_NAME" --data-urlencode "password=$PW" "$BASE/login")
 case "$C" in *"/login/totp"*) ok "password step lands on the code step" ;; *) bad "password step redirect (got $C)" ;; esac
 req2 -o "$D/page2" "$BASE/login/totp"
 WRONG=$(totp_code "$SEC"); [ "$WRONG" = "000000" ] && WRONG="000001"
 C=$(req2 -o "$D/page2" -w '%{http_code}' -X POST -H "Origin: $BASE" \
-  --data-urlencode "_csrf=$(awk '$6=="__Host-aiploy_csrf"{print $7}' "$J2")" \
+  --data-urlencode "_csrf=$(csrfc __Host-aiploy_csrf_totp "$J2")" \
   --data-urlencode "code=$WRONG" "$BASE/login/totp")
 expect "$C" 200 "wrong code stays on the code form (generic message)"
 grep -q "__Host-aiploy_session" "$J2" && bad "session after a wrong code" || ok "no session after a wrong code"
 # correct code of the current/next step opens the session; replaying it right after (second jar already logged in — use a third jar) is refused after logout-free second attempt:
 GOOD=$(totp_code "$SEC" 1)
 C=$(req2 -o /dev/null -w '%{http_code} %{redirect_url}' -X POST -H "Origin: $BASE" \
-  --data-urlencode "_csrf=$(awk '$6=="__Host-aiploy_csrf"{print $7}' "$J2")" \
+  --data-urlencode "_csrf=$(csrfc __Host-aiploy_csrf_totp "$J2")" \
   --data-urlencode "code=$GOOD" "$BASE/login/totp")
 expect "$C" "303 $BASE/hosts/local" "next-step code accepted"
 # replay: same code, fresh password step
@@ -120,11 +124,11 @@ J3=$(mktemp); trap 'rm -rf "$D"; rm -f "$J" "$J2" "$J3"' EXIT
 req3(){ curl -sS --cacert "$ROOT" --max-time 20 --resolve "ai-ploy.$DOMAIN:443:127.0.0.1" -b "$J3" -c "$J3" "$@"; }
 req3 -o /dev/null "$BASE/login"
 C=$(req3 -o /dev/null -w '%{http_code} %{redirect_url}' -X POST -H "Origin: $BASE" \
-  --data-urlencode "_csrf=$(awk '$6=="__Host-aiploy_csrf"{print $7}' "$J3")" \
+  --data-urlencode "_csrf=$(csrfc __Host-aiploy_csrf_login "$J3")" \
   --data-urlencode "username=$USER_NAME" --data-urlencode "password=$PW" "$BASE/login")
 req3 -o /dev/null "$BASE/login/totp"
 C=$(req3 -o "$D/page3" -w '%{http_code}' -X POST -H "Origin: $BASE" \
-  --data-urlencode "_csrf=$(awk '$6=="__Host-aiploy_csrf"{print $7}' "$J3")" \
+  --data-urlencode "_csrf=$(csrfc __Host-aiploy_csrf_totp "$J3")" \
   --data-urlencode "code=$GOOD" "$BASE/login/totp")
 expect "$C" 200 "replayed code refused"
 grep -q "__Host-aiploy_session" "$J3" && bad "session after replay" || ok "no session after replay"
@@ -135,14 +139,14 @@ CODE_OUT=$(/usr/local/bin/aiployd operator setup-code)
 SETUP_CODE2=$(printf '%s\n' "$CODE_OUT" | grep -oE 'dsc_[0-9a-f]+_[0-9a-f]+' | head -1)
 req -o /dev/null "$BASE/setup"
 C=$(req -o /dev/null -w '%{http_code} %{redirect_url}' -X POST -H "Origin: $BASE" \
-  --data-urlencode "_csrf=$(csrfc)" --data-urlencode "code=$SETUP_CODE2" \
+  --data-urlencode "_csrf=$(csrfc __Host-aiploy_csrf_setup)" --data-urlencode "code=$SETUP_CODE2" \
   --data-urlencode "username=$USER_NAME" --data-urlencode "password=$PW" "$BASE/setup")
 case "$C" in *"/login/totp-setup"*) ok "recovery setup enrolls again (old seed cleared)" ;; *) bad "recovery redirect (got $C)" ;; esac
 req -o "$D/page" "$BASE/login/totp-setup"
 SEC2=$(sed -n 's/.*Schlüssel (Base32): <strong>\([^<]*\)<\/strong>.*/\1/p' "$D/page" | head -1)
 [ -n "$SEC2" ] && [ "$SEC2" != "$SEC" ] && ok "new secret after recovery" || bad "secret unchanged after recovery"
 C=$(req -o /dev/null -w '%{http_code} %{redirect_url}' -X POST -H "Origin: $BASE" \
-  --data-urlencode "_csrf=$(csrfc)" --data-urlencode "code=$(totp_code "$SEC2")" "$BASE/login/totp-setup")
+  --data-urlencode "_csrf=$(csrfc __Host-aiploy_csrf_totp_setup)" --data-urlencode "code=$(totp_code "$SEC2")" "$BASE/login/totp-setup")
 expect "$C" "303 $BASE/hosts/local" "recovered login works"
 SEC="$SEC2"
 

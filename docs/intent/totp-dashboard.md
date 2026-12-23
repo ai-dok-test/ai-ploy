@@ -47,7 +47,8 @@ pro Gerät installierten Zertifikats untragbar.
   bleibt ein Zertifikat, das an den Token gebunden ist; ein später gestohlener API-Token
   allein nützt nichts.
 - TOTP muss mit freien Passwortmanagern nutzbar sein: RFC 6238, 6 Stellen, 30 s,
-  Base32-Geheimnis, `otpauth://`-URI. Keine proprietäre App, kein Push-Verfahren.
+  Base32-Geheimnis, `otpauth://`-URI (als QR-Code zum Scannen und als Text). Keine
+  proprietäre App, kein Push-Verfahren.
 - Öffentlich heißt ACME (`exposure: public` verlangt `tls_mode: acme`); dort entfällt die
   Root-CA-Installation, lokal bleibt sie.
 - Dass beide Faktoren im selben Passwortmanager liegen, ist ein akzeptiertes Restrisiko.
@@ -59,8 +60,9 @@ pro Gerät installierten Zertifikats untragbar.
 - Vereinfachung des Server↔Server-Enrollments über das Bündeln hinaus.
 - Passkeys, mehrere Benutzerkonten, automatische Verteilung der Root-CA.
 - Der öffentliche Betrieb selbst (nur die Voraussetzungen dafür).
-- Ein QR-Code für das `otpauth://`-URI (vorerst Text und Base32; keine neue Abhängigkeit
-  im Release).
+- (erledigt 2026-12-23: Der QR-Code für das `otpauth://`-URI ist serverseitig als SVG
+  ergänzt — `rsc.io/qr`, Go-Team, BSD, ohne Abhängigkeiten; kein Skript, keine externe
+  Ressource.)
 - Ein Freigabe-Flow statt Einmal-Geheimnis für Agents (im Interview als Hebel 3
   verworfen: einmaliger Aufwand, kein Wiederholungsbedarf).
 

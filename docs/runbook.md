@@ -492,9 +492,9 @@ No browser certificate is needed any more — on any device and any browser
 TOTP code from an authenticator app (Bitwarden, KeePassXC, Vaultwarden and any
 RFC 6238 app). Per device: install the platform root (above), open
 `https://ai-ploy.<domain>/`, sign in. The account is created with the one-time
-setup code from the host; the first login then shows the TOTP secret (base32
-text and `otpauth://` URI) once — enter it into the authenticator and confirm
-with the first code. Re-enrollment is on the account page (current password
+setup code from the host; the first login then shows the TOTP secret once: as a
+**QR code** (scan it with the authenticator app), as base32 text and as
+`otpauth://` URI — confirm with the first code of the app. Re-enrollment is on the account page (current password
 required). **Lost authenticator:** mint a new setup code on the host
 (`aiployd operator setup-code`) — the reset sets a new password and clears the
 TOTP seed, the next login enrolls afresh. `aiployd operator set` clears the

@@ -39,11 +39,22 @@ J=$(mktemp); D=$(mktemp -d); trap 'rm -f "$J"; rm -rf "$D"' EXIT
 req(){ curl -sS --cacert "$ROOT" --cert "$CERT" --key "$KEY" --max-time 20 \
   --resolve "ai-ploy.$DOMAIN:443:127.0.0.1" -b "$J" -c "$J" "$@"; }
 code(){ req -o /dev/null -w '%{http_code}' "$@"; }
-csrf(){ # the session's CSRF token from the last rendered page (or the pre-session cookie)
+csrfval(){ # the pre-session CSRF token of a form (the cookie holds
+  # "<issued>-<token>" since phase E; every form has its own cookie)
+  awk -v n="${1:-__Host-aiploy_csrf_login}" '$6==n{print $7}' "$J" | head -1 | sed 's/^[0-9]*-//'
+}
+LAST_FORM_PATH=""
+csrf(){ # the session's CSRF token from the last rendered page (or the
+  # pre-session cookie of the form — every form has its own)
   if [ -f "$D/page" ] && grep -q 'name="_csrf"' "$D/page"; then
     sed -n 's/.*name="_csrf" value="\([^"]*\)".*/\1/p' "$D/page" | head -1
   else
-    awk '$6=="__Host-aiploy_csrf"{print $7}' "$J"
+    case "$LAST_FORM_PATH" in
+      /setup*) csrfval __Host-aiploy_csrf_setup ;;
+      /login/totp-setup*) csrfval __Host-aiploy_csrf_totp_setup ;;
+      /login/totp*) csrfval __Host-aiploy_csrf_totp ;;
+      *) csrfval __Host-aiploy_csrf_login ;;
+    esac
   fi
 }
 totp_code(){ # base32 secret -> current 6-digit code (python3, stdlib only)
@@ -63,7 +74,10 @@ finish_totp(){ # $1 = redirect target of the password step -> prints "code redir
   local url=$1 sec="" c code try
   # $url is the absolute redirect_url (https://ai-ploy.<domain>/login/totp...)
   req -o "$D/page" "$url" >/dev/null
-  c=$(awk '$6=="__Host-aiploy_csrf"{print $7}' "$J")
+  case "$url" in
+    *totp-setup*) c=$(csrfval __Host-aiploy_csrf_totp_setup) ;;
+    *) c=$(csrfval __Host-aiploy_csrf_totp) ;;
+  esac
   case "$url" in
     *totp-setup*)
       sec=$(sed -n 's/.*Schlüssel (Base32): <strong>\([^<]*\)<\/strong>.*/\1/p' "$D/page" | head -1)
@@ -80,18 +94,25 @@ finish_totp(){ # $1 = redirect target of the password step -> prints "code redir
       # the step boundary, and an earlier login may already have consumed
       # the next step's code): wait into the step after next and retry.
       local now_s; now_s=$(date +%s); sleep $((62 - (now_s % 30)))
-      c=$(awk '$6=="__Host-aiploy_csrf"{print $7}' "$J")
+      case "$url" in
+        *totp-setup*) c=$(csrfval __Host-aiploy_csrf_totp_setup) ;;
+        *) c=$(csrfval __Host-aiploy_csrf_totp) ;;
+      esac
     fi
     code=$(totp_code "$sec")
     [ "$try" = 1 ] && code=$(python3 -c "import base64,hashlib,hmac,struct,time,sys; k=base64.b32decode(sys.argv[1]); s=int(time.time())//30+1; d=hmac.new(k,struct.pack('>Q',s),hashlib.sha1).digest(); o=d[-1]&15; print('%06d'%((int.from_bytes(d[o:o+4],'big')&0x7fffffff)%1000000))" "$sec")
     local out; out=$(req -o /dev/null -w '%{http_code} %{redirect_url}' -X POST -H "Origin: $BASE" --data-urlencode "_csrf=$c" --data-urlencode "code=$code" "$BASE${url##*ai-ploy.$DOMAIN}")
     case "$out" in *"/hosts/local"*) echo "$out"; return ;; esac
-    c=$(awk '$6=="__Host-aiploy_csrf"{print $7}' "$J")
+    case "$url" in
+      *totp-setup*) c=$(csrfval __Host-aiploy_csrf_totp_setup) ;;
+      *) c=$(csrfval __Host-aiploy_csrf_totp) ;;
+    esac
   done
   echo "$out"
 }
 form(){ # form URL key=value … -> posts the form with the CSRF token and the right Origin
   local url=$1; shift
+  LAST_FORM_PATH="$url"
   local args=(--data-urlencode "_csrf=$(csrf)")
   local kv; for kv in "$@"; do args+=(--data-urlencode "$kv"); done
   # "code redirect_url": a 303 to /login is the unauthenticated redirect,
@@ -104,7 +125,7 @@ page(){ # page URL -> stores the body in $D/page, prints the code
 login_referer(){ # like login, but without an Origin header and with the same-origin Referer
   req -o /dev/null "$BASE/login"
   : > "$D/page"
-  local c; c=$(awk '$6=="__Host-aiploy_csrf"{print $7}' "$J")
+  local c; c=$(csrfval __Host-aiploy_csrf_login)
   local out; out=$(req -o /dev/null -w '%{http_code} %{redirect_url}' -X POST -H "Referer: $BASE/login" --data-urlencode "_csrf=$c" \
     --data-urlencode "username=$USER_NAME" --data-urlencode "password=$1" "$BASE/login")
   case "$out" in *"/login/totp"*) finish_totp "${out#* }" ;; *) echo "$out" ;; esac
@@ -117,7 +138,7 @@ logout(){ # ends the session (needs a rendered page for the session's CSRF token
 login(){ # password -> code (fetches a fresh pre-session token first; the caller must be logged out)
   req -o /dev/null "$BASE/login"
   : > "$D/page"
-  local c; c=$(awk '$6=="__Host-aiploy_csrf"{print $7}' "$J")
+  local c; c=$(csrfval __Host-aiploy_csrf_login)
   local out; out=$(req -o "$D/page" -w '%{http_code} %{redirect_url}' -X POST -H "Origin: $BASE" --data-urlencode "_csrf=$c" \
     --data-urlencode "username=$USER_NAME" --data-urlencode "password=$1" "$BASE/login")
   case "$out" in *"/login/totp"*) finish_totp "${out#* }" ;; *) echo "$out" ;; esac
@@ -151,7 +172,7 @@ CSP_GOT=$(grep -i '^content-security-policy:' "$D/h" | head -1 | sed -E 's/^[^:]
 for h in "x-frame-options: DENY" "referrer-policy: same-origin" "x-content-type-options: nosniff" "cache-control: no-store"; do
   grep -qi "^$h" "$D/h" && ok "header ${h%%:*}" || bad "header missing: $h"
 done
-grep -qi '^set-cookie: __Host-aiploy_csrf=.*; Path=/; HttpOnly; Secure; SameSite=Lax' "$D/h" && ok "pre-session cookie __Host-aiploy_csrf (Secure, HttpOnly, Lax, Path=/, no Domain)" || bad "pre-session cookie flags"
+grep -qi '^set-cookie: __Host-aiploy_csrf_login=.*; Path=/; HttpOnly; Secure; SameSite=Lax' "$D/h" && ok "pre-session cookie __Host-aiploy_csrf_login (Secure, HttpOnly, Lax, Path=/, no Domain)" || bad "pre-session cookie flags"
 grep -i "^set-cookie" "$D/h" | grep -qi "domain=" && bad "a cookie carries a Domain attribute" || ok "no cookie carries a Domain"
 grep -qi '<script>[^<]' "$D/page" && bad "inline script in the login page" || ok "no inline script"
 grep -qi ' style=' "$D/page" && bad "inline style in the login page" || ok "no inline style"
@@ -270,7 +291,7 @@ logout
 sleep 62
 # Single use: the same code is refused with a fresh pre-session token.
 req -o /dev/null "$BASE/login"
-CS=$(awk '$6=="__Host-aiploy_csrf"{print $7}' "$J")
+CS=$(csrfval __Host-aiploy_csrf_setup)
 C=$(req -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BASE" --data-urlencode "_csrf=$CS" --data-urlencode "code=$CODE" --data-urlencode "username=$USER_NAME" --data-urlencode "password=$NEWPW" "$BASE/setup"); expect "$C" 401 "the setup code cannot be used twice"
 
 echo

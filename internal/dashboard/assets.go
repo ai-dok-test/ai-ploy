@@ -179,6 +179,8 @@ type authPageData struct {
 	// TOTP (phase E): shown once during enrollment, never after activation.
 	TOTPSecret string
 	TOTPURI    string
+	// TOTPQR is the QR code of the otpauth:// URI (SVG markup).
+	TOTPQR template.HTML
 	// Theme is the colour scheme of this browser ("light", "dark" or
 	// "system"), as on every page.
 	Theme string

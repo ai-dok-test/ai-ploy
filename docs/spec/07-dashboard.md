@@ -527,9 +527,9 @@ residual risks below.
 The dashboard site carries **no** `client_auth` block — in neither LAN nor public
 operation the daemon refuses to start when the persisted Caddyfile demands a browser
 certificate there. The operator signs in with password plus a TOTP code (RFC 6238,
-HMAC-SHA1, 6 digits, 30 s, ±1 step; secret shown once as base32 text and `otpauth://`
-URI at enrollment, stored encrypted at rest with a replay guard on the last accepted
-step). Enrollment happens at the first login after a setup-code reset and can be
+HMAC-SHA1, 6 digits, 30 s, ±1 step; secret shown once as base32 text, as `otpauth://`
+URI and as a QR code (server-rendered SVG, no script and no external resource), stored
+encrypted at rest with a replay guard on the last accepted step). Enrollment happens at the first login after a setup-code reset and can be
 re-done on the account page with the current password; losing the authenticator is
 recovered with a new setup code from the host, which clears the seed. TOTP failures
 count towards the account lockout and the per-address login limit. The API site
@@ -617,8 +617,8 @@ code for pinned roots, enrollment and renewal moves from `cmd/aiploy` into
 ## 11. Known limitations (planned)
 
 - ACME is HTTP-01 only (no DNS-01, no wildcards) and untested against a real domain.
-- The TOTP secret is shown as text at enrollment (no QR code); a lost
-  authenticator is recovered with a setup code from the host.
+- A lost authenticator is recovered with a setup code from the host (the secret
+  cannot be read back).
 - Metrics are a measurement over Docker's accounting; disk per environment covers named
   volumes and the work directory, not image layers.
 - Logs are tailed, not streamed.

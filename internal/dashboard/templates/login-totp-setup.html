@@ -10,7 +10,8 @@
 <h1>ai-ploy</h1>
 {{template "flash" .}}
 {{if .Message}}<p class="flash error">{{.Message}}</p>{{end}}
-<p>Richten Sie einen Authenticator ein (z.&nbsp;B. Bitwarden, KeePassXC oder Vaultwarden): geben Sie den folgenden Schlüssel manuell ein oder übernehmen Sie die URI. Bewahren Sie den Schlüssel sicher auf — ohne ihn brauchen Sie einen neuen Einrichtungstoken vom Host.</p>
+<p>Richten Sie einen Authenticator ein (z.&nbsp;B. Bitwarden, KeePassXC oder Vaultwarden): scannen Sie den QR-Code oder geben Sie den Schlüssel manuell ein. Bewahren Sie den Schlüssel sicher auf — ohne ihn brauchen Sie einen neuen Einrichtungstoken vom Host.</p>
+{{.TOTPQR}}
 <p>Schlüssel (Base32): <strong>{{.TOTPSecret}}</strong></p>
 <p>URI: <code>{{.TOTPURI}}</code></p>
 <form method="post" action="/login/totp-setup">

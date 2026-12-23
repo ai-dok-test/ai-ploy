@@ -219,7 +219,13 @@ func (s *Server) totpSetupForm(w http.ResponseWriter, r *http.Request) {
 	}
 	tok = setPreSessionCSRF(w, r, csrfCookieFor("/login/totp-setup"), tok)
 	_ = row
-	s.renderStandalone(w, "login-totp-setup.html", http.StatusOK, authPageData{CSRF: tok, Theme: themeOf(r), TOTPSecret: seed, TOTPURI: totpURI(p.username, seed)})
+	uri := totpURI(p.username, seed)
+	qrSVG, qerr := totpQRSVG(uri)
+	if qerr != nil {
+		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
+		return
+	}
+	s.renderStandalone(w, "login-totp-setup.html", http.StatusOK, authPageData{CSRF: tok, Theme: themeOf(r), TOTPSecret: seed, TOTPURI: uri, TOTPQR: qrSVG})
 }
 
 func (s *Server) totpSetupSubmit(w http.ResponseWriter, r *http.Request) {
@@ -247,7 +253,13 @@ func (s *Server) totpSetupSubmit(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			tok = setPreSessionCSRF(w, r, csrfCookieFor("/login/totp-setup"), tok)
-			s.renderStandalone(w, "login-totp-setup.html", http.StatusOK, authPageData{CSRF: tok, Message: loginFailedMessage, Theme: themeOf(r), TOTPSecret: seed, TOTPURI: totpURI(p.username, seed)})
+			uri := totpURI(p.username, seed)
+			qrSVG, qerr := totpQRSVG(uri)
+			if qerr != nil {
+				s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
+				return
+			}
+			s.renderStandalone(w, "login-totp-setup.html", http.StatusOK, authPageData{CSRF: tok, Message: loginFailedMessage, Theme: themeOf(r), TOTPSecret: seed, TOTPURI: uri, TOTPQR: qrSVG})
 			return
 		}
 		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
@@ -289,9 +301,8 @@ func (s *Server) accountTOTPEnroll(cx *Context) (string, error) {
 		return "", err
 	}
 	putCandidate("sess:"+cx.Session.ID, seed)
-	cx.OneShot("/account", "Neuer TOTP-Schlüssel (einmalig)", "Schlüssel (Base32): "+seed+"\nURI: "+totpURI(cx.Session.Username, seed))
-	cx.Flash("info", "Geben Sie den Schlüssel in Ihren Authenticator ein und bestätigen Sie unten den ersten Code.")
-	return "/account", nil
+	cx.Flash("info", "Scannen Sie den QR-Code in Ihren Authenticator und bestätigen Sie dort den ersten Code.")
+	return "/account/totp", nil
 }
 
 func (s *Server) accountTOTPConfirm(cx *Context) (string, error) {

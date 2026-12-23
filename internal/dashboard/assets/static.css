@@ -28,6 +28,8 @@
   --accent-hover: #0a4fb5;
   --accent-fg: #ffffff;
   --focus-ring: #0b5fd9;
+  --qr-bg: #ffffff;
+  --qr-fg: #000000;
 
   /* Status: text and border on the tinted surface */
   --ok-bg: #e6f4e6;
@@ -67,6 +69,8 @@
   --accent-hover: #7db6ff;
   --accent-fg: #06121f;
   --focus-ring: #5aa2ff;
+  --qr-bg: #ffffff;
+  --qr-fg: #000000;
 
   --ok-bg: #14261a;
   --ok-fg: #7fd68a;
@@ -104,6 +108,8 @@
     --accent-hover: #7db6ff;
     --accent-fg: #06121f;
     --focus-ring: #5aa2ff;
+  --qr-bg: #ffffff;
+  --qr-fg: #000000;
 
     --ok-bg: #14261a;
     --ok-fg: #7fd68a;
@@ -464,4 +470,19 @@ pre.oneshot {
   color: var(--text-muted);
   font-size: .9rem;
   margin: .4rem 0;
+}
+
+/* The TOTP QR code (phase E): always dark on light — a scanner needs the
+   contrast, in every theme. The colours are the tokens --qr-fg/--qr-bg. */
+.totp-qr {
+  display: block;
+  width: 12rem;
+  height: 12rem;
+  padding: .5rem;
+  background: var(--qr-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.totp-qr .m {
+  fill: var(--qr-fg);
 }
