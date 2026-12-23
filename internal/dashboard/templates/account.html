@@ -3,6 +3,25 @@
 <h1>Konto</h1>
 <p>Angemeldet als <strong>{{.Username}}</strong>.</p>
 <section>
+  <h2>Zwei-Faktor-Authentifizierung (TOTP)</h2>
+  {{if .Data.TOTPEnrolled}}<p>Status: <strong>aktiv</strong>. Sie werden bei jeder Anmeldung nach einem Code gefragt.</p>{{else}}<p>Status: <strong>nicht eingerichtet</strong>.</p>{{end}}
+  <form method="post" action="/account/totp/enroll">
+    <label>Passwort zur Bestätigung
+      <input type="password" name="totp_password" autocomplete="current-password" required>
+    </label>
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <button type="submit">Neuen Schlüssel erzeugen</button>
+  </form>
+  <form method="post" action="/account/totp/confirm">
+    <label>Erster Code aus dem Authenticator
+      <input name="code" inputmode="numeric" autocomplete="one-time-code" required>
+    </label>
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <button type="submit">TOTP aktivieren</button>
+  </form>
+  <p>Geht der Authenticator verloren, richtet ein neuer Einrichtungstoken vom Host (<code>aiployd operator setup-code</code>) die Anmeldung neu ein.</p>
+</section>
+<section>
   <h2>Passwort ändern</h2>
   <form method="post" action="/account/password">
     <label>Altes Passwort
@@ -19,7 +38,7 @@
   <h2>Sitzungen</h2>
   <form method="post" action="/account/logout-all">
     <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit" class="primary">Überall abmelden</button>
+    <button type="submit">Überall abmelden</button>
   </form>
 </section>
 {{end}}

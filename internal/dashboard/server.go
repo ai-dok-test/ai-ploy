@@ -203,13 +203,16 @@ func (s *Server) origin() string { return "https://ai-ploy." + s.cfg.Domain }
 
 // publicPath reports whether the path is reachable without a session.
 func publicPath(p string) bool {
-	return p == "/login" || p == "/setup" || strings.HasPrefix(p, "/static/")
+	return p == "/login" || p == "/setup" || p == "/login/totp" || p == "/login/totp-setup" || strings.HasPrefix(p, "/static/")
 }
 
 // authFormPath reports whether the path belongs to the pre-session forms
-// (login/setup). For them the CSRF token comes from the pre-session cookie
-// and the Origin check accepts a Referer fallback (see checkOrigin).
-func authFormPath(p string) bool { return p == "/login" || p == "/setup" }
+// (login/setup and the phase-E TOTP steps). For them the CSRF token comes
+// from the pre-session cookie and the Origin check accepts a Referer
+// fallback (see checkOrigin).
+func authFormPath(p string) bool {
+	return p == "/login" || p == "/setup" || p == "/login/totp" || p == "/login/totp-setup"
+}
 
 // stateChanging reports whether the request may change state: everything
 // except GET and HEAD (spec 07 §2.2: no GET changes state).
@@ -463,6 +466,25 @@ func (l *rateLimiter) allow(key string, now time.Time) bool {
 
 // Cookies.
 
+// setPendingCookie carries the id of the server-side pending login
+// (phase E) between the password step and the TOTP step. It holds no
+// secret by itself: the state (and any candidate seed) lives in memory.
+func setPendingCookie(w http.ResponseWriter, value string) {
+	http.SetCookie(w, &http.Cookie{
+		Name: pendingCookie, Value: value, Path: "/",
+		MaxAge: int(pendingTTL.Seconds()),
+		Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func pendingFrom(r *http.Request) string {
+	c, err := r.Cookie(pendingCookie)
+	if err != nil {
+		return ""
+	}
+	return c.Value
+}
+
 func setSessionCookie(w http.ResponseWriter, value string) {
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: value, Path: "/",
@@ -559,30 +581,6 @@ func (s *Server) notFound(w http.ResponseWriter, r *http.Request) {
 // missing, revoked or roleless) — never a "session expired" message.
 func (s *Server) renderSetupRequired(w http.ResponseWriter, r *http.Request) {
 	s.plainError(w, r, http.StatusOK, "Einrichtung erforderlich", setupHintText)
-}
-
-// renderCertRequired shows the dedicated page for a missing or invalid
-// browser certificate: the session stays (the certificate belongs to the
-// operator's browser, not to the dashboard token).
-func (s *Server) renderCertRequired(w http.ResponseWriter, r *http.Request, code, message string) {
-	title := "Client-Zertifikat erforderlich"
-	if code == "client_certificate_invalid" {
-		title = "Client-Zertifikat ungültig"
-	}
-	set := s.templateSet("cert.html")
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusUnauthorized)
-	if set == nil {
-		return
-	}
-	_ = set.ExecuteTemplate(w, "cert.html", certPageData{Title: title, Message: message, Theme: themeOf(r)})
-}
-
-// certPageData is the model of cert.html.
-type certPageData struct {
-	Title   string
-	Message string
-	Theme   string
 }
 
 // setupHintText tells the operator how to get a working dashboard token

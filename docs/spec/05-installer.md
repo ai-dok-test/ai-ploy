@@ -33,7 +33,7 @@ curl -fsSL https://github.com/<org>/ai-ploy/releases/download/<version>/install-
 | `--ca-root-cert`, `--ca-intermediate-cert`, `--ca-intermediate-key` | – | – | offline root CA (phase C1): **all three or none** (otherwise usage error). The host receives only `root.crt`, `intermediate.crt` and `intermediate.key`; the root key is never accepted and never leaves the operator's machine. Preflight (openssl) runs before anything is copied |
 | `--mtls` | – | `required` on a fresh install (no `aiploy.db`), otherwise unchanged | `off`, `optional` (`verify_if_given`, migration mode) or `required` (`require_and_verify`) — the mTLS second factor of phase C2 |
 | `--mtls-enroll-cidrs` | – | – | comma-separated CIDRs that may reach `enroll.<domain>`; mandatory with `--exposure public` and mtls `required` (refused otherwise) |
-| `--mtls-cert-ttl-hours` | – | `168` | validity of issued client certificates (1–8760) |
+| `--mtls-cert-ttl-hours` | – | `8760` | validity of issued client certificates (1–8760) |
 | `--unattended` | – | off | automatic security updates, basic firewall rules |
 | `--operator-user NAME` | – | – | together with `--operator-password-file` (both or none, otherwise usage error): creates or updates the dashboard account non-interactively with `aiployd operator set` (revokes all sessions); no setup code is printed |
 | `--operator-password-file FILE` | – | – | password file for `--operator-user`; must be a regular readable file with mode 0600 or stricter (the password appears in no argument and in no output) |
@@ -179,7 +179,7 @@ aiploy-host: domain=<domain> api=https://api.<domain> fingerprint=sha256:<hex> o
 
 Whether a setup code is printed is decided with the bootstrap operator token over `GET /v1/health` (field `dashboard.account`). When the bootstrap tokens were rotated, the installer cannot learn it, mints no code blindly and says so — a code is then minted by hand on the host (`aiployd operator setup-code`). With `--operator-user`/`--operator-password-file` the account is set without a code; `--dashboard-reset` always prints a fresh code. The installer never touches settings that the database overrides.
 
-The output also names the root as **DER** (`http://ca.<domain>/root.cer` — the form iOS, iPadOS, Android and Windows install; a PEM file named `.crt` is refused there), the block **„Browser-Einrichtung (ohne Kommandos)"** (1. install the DER root, 2. `https://enroll.<domain>/` with a one-time enrollment token for 24 h that the installer mints over `POST /v1/mtls/browser-enroll-tokens` when `mtls_mode` is `required` — if the call fails the operator gets the hint to mint it on the dashboard page „Token & mTLS", the installation never aborts for it —, 3. open the dashboard) and, separated from it, the recipe for agent machines (their own enrollment token and the agent installer with `--enroll-token-file`).
+The output also names the root as **DER** (`http://ca.<domain>/root.cer` — the form iOS, iPadOS, Android and Windows install; a PEM file named `.crt` is refused there) and the block **„Dashboard-Einrichtung“** (1. install the DER root, 2. open `https://ai-ploy.<domain>/`, create the account with the one-time setup code and enroll TOTP at the first login — phase E; no browser certificate) and, separated from it, the recipe for agent machines (the dashboard's bundled agent setup mints token and enrollment token together; the agent installer takes them via `--setup-file`, `--enroll-token-file` or `AIPLOY_ENROLL_TOKEN`).
 
 ### Idempotency, Upgrade, Uninstall
 

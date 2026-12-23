@@ -134,13 +134,6 @@ type failError struct {
 
 func (e *failError) Error() string { return e.code + ": " + e.message }
 
-// certError marks an API answer about the browser certificate (the code
-// client_certificate_required or client_certificate_invalid): the session
-// stays, a dedicated page asks for a new certificate.
-type certError struct{ code, message string }
-
-func (e *certError) Error() string { return e.code + ": " + e.message }
-
 // parseAPIError decodes the API error shape; unknown shapes keep the status
 // and a generic message.
 func parseAPIError(status int, body []byte) APIError {
@@ -251,17 +244,16 @@ func (cx *Context) apiOn(hostID, method, path string, query url.Values, body []b
 //
 // Only the code "unauthorized" means the dashboard token is gone (revoked,
 // expired or without the operator role): the session ends and the setup
-// instructions are shown. The certificate codes mean the browser
-// certificate is missing or invalid — the session stays and a dedicated
-// page asks for a new certificate (an expired browser certificate must
-// not look like a revoked token).
+// instructions are shown. (Phase E: a dispatched request is no longer
+// bound to a browser certificate, so the certificate codes do not reach
+// the dashboard any more.)
 func (cx *Context) handleUnauthorized(status int, body []byte) error {
 	e := parseAPIError(status, body)
 	switch e.Code {
 	case "client_certificate_required":
-		return &certError{code: e.Code, message: "Client-Zertifikat erforderlich — bitte erneut anmelden oder ein neues Zertifikat ausstellen."}
+		return &failError{status: http.StatusUnauthorized, code: e.Code, message: "Client-Zertifikat erforderlich — der angefragte Host verlangt ein Maschinen-Zertifikat."}
 	case "client_certificate_invalid":
-		return &certError{code: e.Code, message: "Client-Zertifikat ungültig — bitte erneut anmelden oder ein neues Zertifikat ausstellen."}
+		return &failError{status: http.StatusUnauthorized, code: e.Code, message: "Client-Zertifikat ungültig — der angefragte Host verlangt ein gültiges Maschinen-Zertifikat."}
 	}
 	// The token is gone: the session ends, the setup hint is shown.
 	cx.endSession()
@@ -424,13 +416,6 @@ func (s *Server) wrapAction(route string, fn ActionFunc) http.HandlerFunc {
 				s.renderSetupRequired(w, r)
 				return
 			}
-			var ce *certError
-			if errors.As(err, &ce) {
-				// The browser certificate is missing or invalid: the
-				// session stays, the page asks for a new certificate.
-				s.renderCertRequired(w, r, ce.code, ce.message)
-				return
-			}
 			message := "Aktion fehlgeschlagen."
 			var fe *failError
 			if errors.As(err, &fe) && fe.message != "" {
@@ -465,15 +450,10 @@ func (s *Server) wrapJSON(route string, fn JSONFunc) http.HandlerFunc {
 		}
 		if err != nil {
 			var fe *failError
-			var ce *certError
 			switch {
 			case errors.As(err, &fe):
 				writeJSONBody(w, fe.status, map[string]any{
 					"error": map[string]any{"code": fe.code, "message": fe.message, "hint": fe.hint},
-				})
-			case errors.As(err, &ce):
-				writeJSONBody(w, http.StatusUnauthorized, map[string]any{
-					"error": map[string]any{"code": ce.code, "message": ce.message, "hint": ""},
 				})
 			case errors.Is(err, errNoDashboardToken):
 				writeJSONBody(w, http.StatusUnauthorized, map[string]any{
@@ -497,17 +477,11 @@ func writeJSONBody(w http.ResponseWriter, status int, v any) {
 }
 
 // renderHandlerError renders a failed page handler: Fail errors with their
-// status and message, a certificate problem with the dedicated page,
-// everything else as a plain 500 (no internals leak).
+// status and message, everything else as a plain 500 (no internals leak).
 func (s *Server) renderHandlerError(cx *Context, err error) {
 	var fe *failError
 	if errors.As(err, &fe) {
 		s.plainError(cx.W, cx.R, fe.status, "Fehler", fe.message)
-		return
-	}
-	var ce *certError
-	if errors.As(err, &ce) {
-		s.renderCertRequired(cx.W, cx.R, ce.code, ce.message)
 		return
 	}
 	if errors.Is(err, errNoDashboardToken) {

@@ -34,7 +34,8 @@ type Config struct {
 	// start-up error.
 	MTLSMode string `yaml:"mtls_mode"`
 	// MTLSCertTTLHours is the validity of an issued client certificate
-	// (1-8760, default 168).
+	// (1-8760, default 8760; phase E: a year, so a long-idle agent
+	// does not need re-enrollment — revocation stays available).
 	MTLSCertTTLHours int `yaml:"mtls_cert_ttl_hours"`
 	// MTLSEnrollCIDRs is a comma-separated list of CIDRs that may reach the
 	// enrollment host. Empty means any source. It is mandatory when
@@ -182,7 +183,7 @@ func Defaults() Config {
 		EnrollListen:     "127.0.0.1:8081",
 		PKIDir:           "/var/lib/aiploy/pki",
 		MTLSMode:         MTLSOff,
-		MTLSCertTTLHours: 168,
+		MTLSCertTTLHours: 8760,
 		Exposure:         "lan",
 		TLSMode:          "internal",
 		BackupRepo:       "/var/lib/aiploy/backups/restic",

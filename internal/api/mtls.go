@@ -19,20 +19,17 @@ import (
 	"aiploy/internal/store"
 )
 
-// EnrollHandler is the mux of the enrollment listener. Besides the JSON
-// enrollment endpoint it serves the browser enrollment page (`/`,
-// `/style.css`, `POST /browser-enroll` — the operator cannot reach the
-// dashboard before having a certificate, so the enroll host, which is
-// reachable without one, hands out the first one). Every other path (and
-// every other method on it) answers 404 — the enroll host must never be a
-// second door to the API.
+// EnrollHandler is the mux of the enrollment listener: only the JSON
+// enrollment endpoint for agent machines (the browser PKCS#12 page is
+// gone since phase E — the dashboard sign-in is password + TOTP). Every
+// other path (and every other method on it) answers 404 — the enroll
+// host must never be a second door to the API.
 func (s *Server) EnrollHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "Not found", "", nil)
 	})
 	mux.HandleFunc("POST /v1/mtls/enroll", s.enroll)
-	s.registerBrowserEnrollRoutes(mux)
 	return mux
 }
 
@@ -82,9 +79,7 @@ func (s *Server) issueClientCert(tokenID string, csr *x509.CertificateRequest, l
 	return s.issueClientCertTTL(tokenID, csr, label, s.Cfg().CertTTL())
 }
 
-// issueClientCertTTL is issueClientCert with an explicit lifetime. The
-// browser certificates (mtls_browser.go) use it with their own TTL — they
-// cannot renew themselves, so they live a year and are revoked instead.
+// issueClientCertTTL is issueClientCert with an explicit lifetime.
 func (s *Server) issueClientCertTTL(tokenID string, csr *x509.CertificateRequest, label string, ttl time.Duration) (store.ClientCert, []byte, []byte, error) {
 	if err := pki.EnsureClientCA(s.cfg.PKIDir); err != nil {
 		return store.ClientCert{}, nil, nil, err

@@ -25,6 +25,11 @@
 #                          (the per-file .sha256 sums come from the same
 #                          untrusted channel)
 #   --preset NAME          OMOS preset (default: openai)
+#   --setup-file F         file (mode 0600) with token= and enroll_token=
+#                          lines, as the dashboard's bundled agent setup
+#                          shows it (phase E). Explicit flags win over this
+#                          file, the file wins over AIPLOY_TOKEN /
+#                          AIPLOY_ENROLL_TOKEN. Unknown keys are an error.
 #   --enroll-token-file F  one-time mTLS enrollment secret (phase C2): after
 #                          the CA trust step the installer runs
 #                          `aiploy mtls enroll` and writes client_cert,
@@ -56,15 +61,16 @@
 #   [{"id":"cred_aiploy_1","integrationID":"opencode","label":"aiploy","active":true,"value":{"type":"key","key":"<API-KEY>"}}]
 set -euo pipefail
 
-API="" TOKEN="${AIPLOY_TOKEN:-}" CA_FP="" BINARY="${AIPLOY_BINARY:-}" RELEASE_URL="${AIPLOY_RELEASE_URL:-}" VERIFY_ONLY=0 ALLOW_UNSIGNED=0 RELEASE_VERSION="" ENROLL_TOKEN_FILE="" TRUST_SYSTEM=0
+API="" TOKEN="${AIPLOY_TOKEN:-}" TOKEN_EXPLICIT=0 CA_FP="" BINARY="${AIPLOY_BINARY:-}" RELEASE_URL="${AIPLOY_RELEASE_URL:-}" VERIFY_ONLY=0 ALLOW_UNSIGNED=0 RELEASE_VERSION="" ENROLL_TOKEN_FILE="" ENROLL_EXPLICIT=0 SETUP_FILE="" ENROLL_TMP="" TRUST_SYSTEM=0
 PRESET="openai" SKIP_OPENCODE=0 SKIP_OMOS=0 INSECURE_CA=0 BIN_DIR="${HOME}/.local/bin"
 PROVIDER_AUTH="${AIPLOY_PROVIDER_AUTH:-}" PROVIDER_AUTH_IMPORTED=0
 PROVIDER_AUTH_EXAMPLE='[{"id":"cred_aiploy_1","integrationID":"opencode","label":"aiploy","active":true,"value":{"type":"key","key":"<API-KEY>"}}]'
 while [ $# -gt 0 ]; do
   case "$1" in
     --api) API="$2"; shift 2 ;;
-    --token) TOKEN="$2"; shift 2 ;;
-    --token-file) TOKEN="$(head -1 "$2")"; shift 2 ;;
+    --token) TOKEN="$2"; TOKEN_EXPLICIT=1; shift 2 ;;
+    --token-file) TOKEN="$(head -1 "$2")"; TOKEN_EXPLICIT=1; shift 2 ;;
+    --setup-file) SETUP_FILE="$2"; shift 2 ;;
     --ca-fingerprint) CA_FP="$2"; shift 2 ;;
     --binary) BINARY="$2"; shift 2 ;;
     --release) RELEASE_URL="$2"; shift 2 ;;
@@ -72,7 +78,7 @@ while [ $# -gt 0 ]; do
     --verify-only) VERIFY_ONLY=1; shift ;;
     --allow-unsigned) ALLOW_UNSIGNED=1; shift ;;
     --preset) PRESET="$2"; shift 2 ;;
-    --enroll-token-file) ENROLL_TOKEN_FILE="$2"; shift 2 ;;
+    --enroll-token-file) ENROLL_TOKEN_FILE="$2"; ENROLL_EXPLICIT=1; shift 2 ;;
     --trust-system) TRUST_SYSTEM=1; shift ;;
     --provider-auth) PROVIDER_AUTH="$2"; shift 2 ;;
     --skip-opencode) SKIP_OPENCODE=1; shift ;;
@@ -102,6 +108,7 @@ aiploy_workdir() {
   fi
 }
 aiploy_cleanup() {
+  if [ -n "${ENROLL_TMP:-}" ]; then rm -f "$ENROLL_TMP"; fi
   if [ -n "${AIPLOY_WORK_DIR:-}" ]; then rm -rf "$AIPLOY_WORK_DIR"; fi
   if [ -n "${AIPLOY_VERIFY_DIR:-}" ]; then rm -rf "$AIPLOY_VERIFY_DIR"; fi
 }
@@ -266,6 +273,32 @@ if [ "$VERIFY_ONLY" = 1 ]; then
   aiploy_verify_only
   echo "OK: all release assets at $RELEASE_URL verified (--verify-only changed nothing)."
   exit 0
+fi
+
+# --- Setup file (phase E): token= / enroll_token= lines, mode 0600 ---
+if [ -n "$SETUP_FILE" ]; then
+  [ -f "$SETUP_FILE" ] || { echo "--setup-file not found: $SETUP_FILE" >&2; exit 2; }
+  SETUP_MODE=$(stat -c %a "$SETUP_FILE")
+  if [ $((8#$SETUP_MODE & 077)) -ne 0 ]; then
+    echo "--setup-file must be mode 0600 or stricter (found $SETUP_MODE): it carries secrets" >&2; exit 2
+  fi
+  FILE_TOKEN="" FILE_ENROLL=""
+  while IFS='=' read -r SKEY SVAL || [ -n "${SKEY:-}" ]; do
+    SVAL=$(printf '%s' "${SVAL:-}" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    case "$SKEY" in
+      token) FILE_TOKEN="$SVAL" ;;
+      enroll_token) FILE_ENROLL="$SVAL" ;;
+      ''|'#'*) ;;
+      *) echo "--setup-file: unknown key '$SKEY' (want token= or enroll_token=)" >&2; exit 2 ;;
+    esac
+  done < "$SETUP_FILE"
+  if [ "$TOKEN_EXPLICIT" = 0 ] && [ -n "$FILE_TOKEN" ]; then TOKEN="$FILE_TOKEN"; fi
+  if [ "$ENROLL_EXPLICIT" = 0 ] && [ -n "$FILE_ENROLL" ]; then
+    ENROLL_TMP=$(mktemp "${TMPDIR:-/tmp}/aiploy-enroll.XXXXXX") || die "cannot create a private enrollment token file"
+    chmod 600 "$ENROLL_TMP"
+    printf '%s\n' "$FILE_ENROLL" > "$ENROLL_TMP"
+    ENROLL_TOKEN_FILE="$ENROLL_TMP"
+  fi
 fi
 
 [ -n "$API" ] || { echo "--api is required" >&2; exit 2; }
@@ -472,9 +505,15 @@ aiploy_write_config
 log "mTLS enrollment"
 CFG_CERT="$CFG_DIR/config.crt"
 CFG_KEY="$CFG_DIR/config.key"
-if [ -n "$ENROLL_TOKEN_FILE" ]; then
-  [ -f "$ENROLL_TOKEN_FILE" ] || die "enrollment token file not found: $ENROLL_TOKEN_FILE"
-  ENROLL_ARGS=(mtls enroll --enroll-token-file "$ENROLL_TOKEN_FILE" --label "$(hostname)")
+if [ -n "$ENROLL_TOKEN_FILE" ] || [ -n "${AIPLOY_ENROLL_TOKEN:-}" ]; then
+  if [ -n "$ENROLL_TOKEN_FILE" ]; then
+    [ -f "$ENROLL_TOKEN_FILE" ] || die "enrollment token file not found: $ENROLL_TOKEN_FILE"
+    ENROLL_ARGS=(mtls enroll --enroll-token-file "$ENROLL_TOKEN_FILE" --label "$(hostname)")
+  else
+    # AIPLOY_ENROLL_TOKEN carries the one-time secret (phase E); the CLI
+    # reads it from the environment — never from argv.
+    ENROLL_ARGS=(mtls enroll --label "$(hostname)")
+  fi
   # The derived default only applies to the api.<domain> scheme; any other
   # API host must provide the URL via the config (written above) or
   # AIPLOY_ENROLL_URL — the CLI's --enroll-url overrides both.
@@ -496,7 +535,7 @@ elif [ -f "$CFG_CERT" ] \
 elif [ -f "$CFG_CERT" ] || [ -f "$CFG_KEY" ]; then
   echo "WARNING: $CFG_CERT and $CFG_KEY exist but are not a valid certificate/key pair — remove both or re-run with --enroll-token-file; the client runs token-only for now." >&2
 else
-  info "no --enroll-token-file and no client certificate — the client stays token-only (enroll later with --enroll-token-file)"
+  info "no enrollment token and no client certificate — the client stays token-only (enroll later with --enroll-token-file or AIPLOY_ENROLL_TOKEN)"
 fi
 # The enrollment writes config.crt/config.key next to the config; only
 # reference them when a valid pair exists (a failed enrollment leaves a

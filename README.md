@@ -136,13 +136,12 @@ configuration, automatic revert), platform logs, audit with filters and
 exports, metrics, and the GitHub App registration (registration over the
 manifest flow is pending the spike S-D1 — the form for app id and private key
 works). After the host one-liner everything else happens in the browser, in
-three steps: install the platform root (`http://ca.<domain>/root.cer`), get
-the browser certificate as a ready PKCS#12 download from the platform (first
-device over `https://enroll.<domain>/` with the one-time enrollment token the
-installer printed, further devices directly on the „Token & mTLS" page), and
-open the dashboard — no command on your own machine. On iPhone/iPad use Safari: Chrome
-and Brave for iOS do not present client certificates
-(`ERR_SSL_CLIENT_CERT_AUTH_NEEDED`). Further hosting hosts
+three steps: install the platform root (`http://ca.<domain>/root.cer`), open
+the dashboard and create the account with the one-time setup code the
+installer printed, then confirm the TOTP enrollment the first login offers
+(password + authenticator code — Bitwarden, KeePassXC and any RFC 6238 app
+work; no certificate import on any device, iPhone/iPad included). Further
+devices just sign in the same way. Further hosting hosts
 are **attached** as independent installations via the host line the installer
 prints (`aiploy-host: domain=… api=… fingerprint=… operator=…`); at most 32.
 Agents keep working over MCP, CLI and API only — they have no access to

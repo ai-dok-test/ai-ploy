@@ -9,18 +9,26 @@ import (
 	"errors"
 	"net/http"
 	"time"
+
+	"aiploy/internal/store"
 )
 
 // registerAuthPages wires the fixed routes. Called from NewServer.
 func (s *Server) registerAuthPages() {
 	s.mux.HandleFunc("GET /login", s.loginForm)
 	s.mux.HandleFunc("POST /login", s.loginSubmit)
+	s.mux.HandleFunc("GET /login/totp", s.totpForm)
+	s.mux.HandleFunc("POST /login/totp", s.totpSubmit)
+	s.mux.HandleFunc("GET /login/totp-setup", s.totpSetupForm)
+	s.mux.HandleFunc("POST /login/totp-setup", s.totpSetupSubmit)
 	s.mux.HandleFunc("GET /setup", s.setupForm)
 	s.mux.HandleFunc("POST /setup", s.setupSubmit)
 	s.mux.HandleFunc("POST /logout", s.logoutSubmit)
 	s.Page("/account", "account.html", s.accountPage)
 	s.Action("/account/password", s.accountPassword)
 	s.Action("/account/logout-all", s.accountLogoutAll)
+	s.Action("/account/totp/enroll", s.accountTOTPEnroll)
+	s.Action("/account/totp/confirm", s.accountTOTPConfirm)
 }
 
 // Messages of the login form: exactly ONE generic message — unknown name,
@@ -44,8 +52,10 @@ func (s *Server) loginForm(w http.ResponseWriter, r *http.Request) {
 	s.renderStandalone(w, "login.html", http.StatusOK, authPageData{CSRF: tok, Flash: s.takeFlash(w, r), Theme: themeOf(r)})
 }
 
-// loginSubmit verifies the credentials. The per-IP limit (checked in the
-// accounts service too) runs here BEFORE any password hash.
+// loginSubmit verifies the password (step 1 of phase E). It creates NO
+// session: with an enrolled seed it hands over to /login/totp, without
+// one to /login/totp-setup (enrollment). The per-IP limit runs BEFORE any
+// password hash.
 func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 	ip, _ := sourceIP(r)
 	if !s.loginRate.allow(ip, timeNow()) {
@@ -54,24 +64,236 @@ func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	username := r.PostForm.Get("username")
 	password := r.PostForm.Get("password")
-	sess, err := s.accounts().Login(username, password, ip)
+	row, err := s.accounts().VerifyCredentials(username, password, ip)
 	switch {
 	case err == nil:
-		s.audit("dashboard.login", http.StatusOK, ip)
-		deleteCookie(w, csrfCookie) // the pre-session token is consumed
-		setSessionCookie(w, sess.ID)
-		http.Redirect(w, r, "/hosts/local", http.StatusSeeOther)
+		target, perr := s.startPending(w, row, ip)
+		if perr != nil {
+			s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
+			return
+		}
+		http.Redirect(w, r, target, http.StatusSeeOther)
 	case errors.Is(err, ErrNoAccount):
-		// No account exists: to the setup form (public knowledge anyway).
 		http.Redirect(w, r, "/setup", http.StatusSeeOther)
 	case errors.Is(err, ErrInvalidCredentials), errors.Is(err, ErrAccountLocked), errors.Is(err, ErrBusy):
-		// One generic message for unknown, wrong, locked and busy — the
-		// status stays 200, nothing is enumerable.
 		s.audit("dashboard.login_failed", http.StatusUnauthorized, ip)
 		s.retryLoginForm(w, r, loginFailedMessage)
 	default:
 		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
 	}
+}
+
+// startPending opens the server-side pending login (phase E) and sets its
+// cookie. Without an enrolled seed it also mints the candidate seed the
+// enrollment step will prove and persist.
+func (s *Server) startPending(w http.ResponseWriter, row store.DashboardOperatorRow, ip string) (string, error) {
+	enrolled, err := s.accounts().TOTPEnrolled()
+	if err != nil {
+		return "", err
+	}
+	id, err := putPending(pendingLogin{
+		username:     row.Username,
+		ip:           ip,
+		enrolled:     enrolled,
+		passwordHash: row.PasswordHash,
+		expires:      time.Now().Add(pendingTTL),
+	})
+	if err != nil {
+		return "", err
+	}
+	setPendingCookie(w, id)
+	if enrolled {
+		return "/login/totp", nil
+	}
+	seed, err := newTOTPSecret()
+	if err != nil {
+		return "", err
+	}
+	bindCandidateSeed(id, seed)
+	return "/login/totp-setup", nil
+}
+
+func (s *Server) pendingRow(id string) (pendingLogin, store.DashboardOperatorRow, bool) {
+	p, ok := getPending(id)
+	if !ok {
+		return pendingLogin{}, store.DashboardOperatorRow{}, false
+	}
+	row, exists, err := s.accounts().st.DashboardOperator()
+	if err != nil || !exists {
+		return pendingLogin{}, store.DashboardOperatorRow{}, false
+	}
+	return p, row, true
+}
+
+func (s *Server) totpForm(w http.ResponseWriter, r *http.Request) {
+	p, _, ok := s.pendingRow(pendingFrom(r))
+	if !ok || !p.enrolled {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	tok, err := randomToken()
+	if err != nil {
+		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
+		return
+	}
+	setPreSessionCSRF(w, tok)
+	s.renderStandalone(w, "login-totp.html", http.StatusOK, authPageData{CSRF: tok, Theme: themeOf(r)})
+}
+
+func (s *Server) retryTOTPForm(w http.ResponseWriter, r *http.Request, message string) {
+	tok, err := randomToken()
+	if err != nil {
+		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
+		return
+	}
+	setPreSessionCSRF(w, tok)
+	s.renderStandalone(w, "login-totp.html", http.StatusOK, authPageData{CSRF: tok, Message: message, Theme: themeOf(r)})
+}
+
+func (s *Server) totpSubmit(w http.ResponseWriter, r *http.Request) {
+	ip, _ := sourceIP(r)
+	if !s.loginRate.allow(ip, timeNow()) {
+		s.plainError(w, r, 429, "Zu viele Versuche", "Bitte kurz warten und es erneut versuchen.")
+		return
+	}
+	id := pendingFrom(r)
+	p, row, ok := s.pendingRow(id)
+	if !ok || !p.enrolled {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	if err := s.accounts().VerifyTOTP(r.PostForm.Get("code")); err != nil {
+		s.audit("dashboard.totp_failed", http.StatusUnauthorized, ip)
+		if errors.Is(err, ErrAccountLocked) || errors.Is(err, ErrTOTPInvalid) || errors.Is(err, ErrTOTPNotEnrolled) {
+			s.retryTOTPForm(w, r, loginFailedMessage)
+			return
+		}
+		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
+		return
+	}
+	sess, err := s.accounts().FinishLogin(row, p.ip, p.passwordHash)
+	if err != nil {
+		s.audit("dashboard.login_failed", http.StatusUnauthorized, ip)
+		s.retryTOTPForm(w, r, loginFailedMessage)
+		return
+	}
+	dropPending(id)
+	s.audit("dashboard.login", http.StatusOK, ip)
+	deleteCookie(w, csrfCookie)
+	deleteCookie(w, pendingCookie)
+	setSessionCookie(w, sess.ID)
+	http.Redirect(w, r, "/hosts/local", http.StatusSeeOther)
+}
+
+func (s *Server) totpSetupForm(w http.ResponseWriter, r *http.Request) {
+	p, row, ok := s.pendingRow(pendingFrom(r))
+	if !ok || p.enrolled {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	seed, ok := peekCandidate("pend:" + pendingFrom(r))
+	if !ok {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	tok, err := randomToken()
+	if err != nil {
+		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
+		return
+	}
+	setPreSessionCSRF(w, tok)
+	_ = row
+	s.renderStandalone(w, "login-totp-setup.html", http.StatusOK, authPageData{CSRF: tok, Theme: themeOf(r), TOTPSecret: seed, TOTPURI: totpURI(p.username, seed)})
+}
+
+func (s *Server) totpSetupSubmit(w http.ResponseWriter, r *http.Request) {
+	ip, _ := sourceIP(r)
+	if !s.loginRate.allow(ip, timeNow()) {
+		s.plainError(w, r, 429, "Zu viele Versuche", "Bitte kurz warten und es erneut versuchen.")
+		return
+	}
+	id := pendingFrom(r)
+	p, row, ok := s.pendingRow(id)
+	if !ok || p.enrolled {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	seed, ok := peekCandidate("pend:" + id)
+	if !ok {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	if err := s.accounts().ActivateTOTP(seed, r.PostForm.Get("code")); err != nil {
+		s.audit("dashboard.totp_failed", http.StatusUnauthorized, ip)
+		if errors.Is(err, ErrAccountLocked) || errors.Is(err, ErrTOTPInvalid) {
+			tok, terr := randomToken()
+			if terr != nil {
+				s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
+				return
+			}
+			setPreSessionCSRF(w, tok)
+			s.renderStandalone(w, "login-totp-setup.html", http.StatusOK, authPageData{CSRF: tok, Message: loginFailedMessage, Theme: themeOf(r), TOTPSecret: seed, TOTPURI: totpURI(p.username, seed)})
+			return
+		}
+		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
+		return
+	}
+	sess, err := s.accounts().FinishLogin(row, p.ip, p.passwordHash)
+	if err != nil {
+		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
+		return
+	}
+	dropPending(id)
+	s.audit("dashboard.totp_enrolled", http.StatusOK, ip)
+	s.audit("dashboard.login", http.StatusOK, ip)
+	deleteCookie(w, csrfCookie)
+	deleteCookie(w, pendingCookie)
+	setSessionCookie(w, sess.ID)
+	http.Redirect(w, r, "/hosts/local", http.StatusSeeOther)
+}
+
+// accountPageData carries the TOTP state to account.html.
+type accountPageData struct {
+	TOTPEnrolled bool
+}
+
+func (s *Server) accountTOTPEnroll(cx *Context) (string, error) {
+	password := cx.R.PostForm.Get("totp_password")
+	ip, _ := sourceIP(cx.R)
+	if _, err := cx.srv.accounts().VerifyCredentials(cx.Session.Username, password, ip); err != nil {
+		if errors.Is(err, ErrInvalidCredentials) {
+			return "", cx.Fail(http.StatusBadRequest, "invalid_request", "Das Passwort ist falsch.", "")
+		}
+		if errors.Is(err, ErrAccountLocked) {
+			return "", cx.Fail(http.StatusTooManyRequests, "rate_limited", "Der Account ist kurz gesperrt.", "")
+		}
+		return "", err
+	}
+	seed, err := newTOTPSecret()
+	if err != nil {
+		return "", err
+	}
+	putCandidate("sess:"+cx.Session.ID, seed)
+	cx.OneShot("/account", "Neuer TOTP-Schlüssel (einmalig)", "Schlüssel (Base32): "+seed+"\nURI: "+totpURI(cx.Session.Username, seed))
+	cx.Flash("info", "Geben Sie den Schlüssel in Ihren Authenticator ein und bestätigen Sie unten den ersten Code.")
+	return "/account", nil
+}
+
+func (s *Server) accountTOTPConfirm(cx *Context) (string, error) {
+	seed, ok := peekCandidate("sess:" + cx.Session.ID)
+	if !ok {
+		return "", cx.Fail(http.StatusBadRequest, "invalid_request", "Keine TOTP-Einrichtung offen — bitte zuerst einen neuen Schlüssel erzeugen.", "")
+	}
+	if err := cx.srv.accounts().ActivateTOTP(seed, cx.R.PostForm.Get("code")); err != nil {
+		if errors.Is(err, ErrTOTPInvalid) || errors.Is(err, ErrAccountLocked) {
+			return "", cx.Fail(http.StatusBadRequest, "invalid_request", "Der Code ist ungültig.", "")
+		}
+		return "", err
+	}
+	dropCandidate("sess:" + cx.Session.ID)
+	cx.srv.audit("dashboard.totp_enrolled", http.StatusOK, cx.Session.IP)
+	cx.Flash("ok", "Zwei-Faktor-Authentifizierung ist aktiv.")
+	return "/account", nil
 }
 
 // retryLoginForm re-renders the login form with a rotated CSRF token.
@@ -121,12 +343,21 @@ func (s *Server) setupSubmit(w http.ResponseWriter, r *http.Request) {
 	code := r.PostForm.Get("code")
 	username := r.PostForm.Get("username")
 	password := r.PostForm.Get("password")
-	sess, err := s.accounts().Setup(code, username, password, ip)
+	err := s.accounts().SetupAccount(code, username, password)
 	switch {
 	case err == nil:
-		setSessionCookie(w, sess.ID)
-		deleteCookie(w, csrfCookie)
-		http.Redirect(w, r, "/hosts/local", http.StatusSeeOther)
+		// Phase E: no session yet — the TOTP enrollment comes first.
+		row, ok, rerr := s.accounts().st.DashboardOperator()
+		if rerr != nil || !ok {
+			s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
+			return
+		}
+		target, perr := s.startPending(w, row, ip)
+		if perr != nil {
+			s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
+			return
+		}
+		http.Redirect(w, r, target, http.StatusSeeOther)
 	case errors.Is(err, ErrSetupCodeInvalid):
 		s.retrySetupForm(w, r, http.StatusUnauthorized, "Code ungültig, bereits benutzt oder abgelaufen.")
 	case errors.Is(err, ErrUsernamePolicy):
@@ -178,7 +409,11 @@ func (s *Server) logoutSubmit(w http.ResponseWriter, r *http.Request) {
 
 // accountPage is the account page (GET /account, session required).
 func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, cx *Context) (any, error) {
-	return nil, nil // the layout renders username and both forms
+	enrolled, err := s.accounts().TOTPEnrolled()
+	if err != nil {
+		return nil, err
+	}
+	return accountPageData{TOTPEnrolled: enrolled}, nil
 }
 
 // accountPassword changes the password (POST /account/password).

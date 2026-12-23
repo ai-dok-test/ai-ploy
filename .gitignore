@@ -6,3 +6,4 @@ __pycache__/
 .slim/deepwork/
 /aiployd
 /aiploy
+dist-test/

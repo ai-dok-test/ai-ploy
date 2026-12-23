@@ -119,6 +119,14 @@ func TestVerifyMTLSRendered(t *testing.T) {
 	if err := VerifyMTLSRendered(good, cfg); err != nil {
 		t.Fatalf("a complete render must verify: %v", err)
 	}
+	// Phase E: a dashboard block that still demands a client certificate
+	// (a persisted file from the old binary) must fail the verification.
+	withDashAuth := strings.Replace(good,
+		"https://ai-ploy.example.com:443 {",
+		"https://ai-ploy.example.com:443 {\n\ttls {\n\t\tclient_auth {\n\t\t\tmode require_and_verify\n\t\t}\n\t}", 1)
+	if err := VerifyMTLSRendered(withDashAuth, cfg); err == nil {
+		t.Fatal("a dashboard block with client_auth must not verify (phase E)")
+	}
 	// Without a configured dashboard listener the dashboard block is not
 	// required.
 	cfgNoDash := cfg
@@ -542,21 +550,22 @@ func TestRenderGenerationMarker(t *testing.T) {
 	}
 }
 
-// TestRenderDashboardSite: the dashboard site is an operator site — with
-// mTLS it carries the client_auth block like the API site, in every mode
-// the identity stamps and the generation line.
+// TestRenderDashboardSite: the dashboard site is an operator site —
+// since phase E it carries NO client_auth block in any mode (the sign-in
+// is password + TOTP), but in every mode the identity stamps and the
+// generation line.
 func TestRenderDashboardSite(t *testing.T) {
 	routes := []Route{{Host: "ai-ploy.example.com", Upstream: "127.0.0.1:8082", Operator: true, Platform: true}}
 
 	required := mtlsTestCfg(config.MTLSRequired, "10.0.0.0/8")
 	block := siteBlock(Render(required, routes), "https://ai-ploy.example.com:443")
-	if !strings.Contains(block, "client_auth {\n\t\t\tmode require_and_verify\n\t\t\ttrust_pool file \"/var/lib/aiploy/pki/client-ca.crt\"\n\t\t}") {
-		t.Fatalf("the dashboard site has no client_auth block in the required mode\n%s", block)
+	if strings.Contains(block, "client_auth") {
+		t.Fatalf("the dashboard site must NOT carry client_auth in the required mode (phase E)\n%s", block)
 	}
 	optional := mtlsTestCfg(config.MTLSOptional, "")
 	block = siteBlock(Render(optional, routes), "https://ai-ploy.example.com:443")
-	if !strings.Contains(block, "mode verify_if_given") {
-		t.Fatalf("the dashboard site does not render verify_if_given\n%s", block)
+	if strings.Contains(block, "client_auth") {
+		t.Fatalf("the dashboard site must NOT carry client_auth in the optional mode (phase E)\n%s", block)
 	}
 	off := mtlsTestCfg(config.MTLSOff, "")
 	block = siteBlock(Render(off, routes), "https://ai-ploy.example.com:443")

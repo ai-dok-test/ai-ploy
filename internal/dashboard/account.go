@@ -379,7 +379,10 @@ func isHex(s string) bool {
 }
 
 // Setup consumes a one-time code and creates or resets the account
-// (POST /setup of Pass 4). The code is consumed atomically before the
+// (POST /setup of Pass 4). The reset also clears the TOTP seed (phase E,
+// in the same transaction): the next login enrolls a fresh one — that is
+// the recovery path when the authenticator is lost (the code comes from
+// the host). The code is consumed atomically before the
 // account is touched — exactly one row, so a second setup with the same
 // code fails — and the whole reset (account, sessions, dashboard token)
 // runs in ONE transaction: a failure changes nothing, not even the
@@ -463,25 +466,44 @@ func (a *Accounts) Set(username, password string) error {
 	if err != nil {
 		return err
 	}
-	return a.st.ResetOperator(username, hash)
+	if err := a.st.ResetOperator(username, hash); err != nil {
+		return err
+	}
+	// Phase E: like a setup-code reset, `operator set` clears the seed.
+	return a.ClearTOTP()
 }
 
-// Login verifies the credentials and always creates a new session (an id
-// is never reused). Failures are counted for the ACCOUNT, whatever name
-// and whatever source address was submitted; the ip is stored for
+// SetupAccount is Setup without issuing a session: it consumes the code,
+// sets the password and clears the TOTP seed. The HTTP setup flow uses
+// it and continues into TOTP enrollment (phase E); the session Setup
+// would create is revoked again at once.
+func (a *Accounts) SetupAccount(code, username, password string) error {
+	sess, err := a.Setup(code, username, password, "")
+	if err != nil {
+		return err
+	}
+	_ = a.Logout(sess.ID)
+	return nil
+}
+
+// VerifyCredentials verifies the password only; it creates NO session
+// and does not reset the lockout (that happens in FinishLogin, after the
+// TOTP step). The HTTP login uses it for the first of the two steps
+// (phase E). Failures are counted for the ACCOUNT, whatever name and
+// whatever source address was submitted; the ip is stored for
 // information only.
-func (a *Accounts) Login(username, password, ip string) (Session, error) {
+func (a *Accounts) VerifyCredentials(username, password, ip string) (store.DashboardOperatorRow, error) {
 	now := a.clock()
 	// The lockout check comes first: no hash is computed while locked.
 	if a.lock.locked(now) {
-		return Session{}, ErrAccountLocked
+		return store.DashboardOperatorRow{}, ErrAccountLocked
 	}
 	row, exists, err := a.st.DashboardOperator()
 	if err != nil {
-		return Session{}, err
+		return store.DashboardOperatorRow{}, err
 	}
 	if !exists {
-		return Session{}, ErrNoAccount
+		return store.DashboardOperatorRow{}, ErrNoAccount
 	}
 	// The verification runs under the gate; an unknown username runs the
 	// same-shaped verification against the fixed dummy hash, so that the
@@ -501,24 +523,52 @@ func (a *Accounts) Login(username, password, ip string) (Session, error) {
 	}
 	ok, err := verifyPasswordGated(hash, password)
 	if err != nil {
-		return Session{}, err // ErrBusy
+		return store.DashboardOperatorRow{}, err // ErrBusy
 	}
 	if !ok || !match {
 		a.lock.recordFailure(now)
-		return Session{}, ErrInvalidCredentials
+		return store.DashboardOperatorRow{}, ErrInvalidCredentials
 	}
-	a.lock.reset()
-	s, err := a.createSession(row, ip, now, row.PasswordHash)
+	return row, nil
+}
+
+// FinishLogin creates the session after the password (and, when enrolled,
+// the TOTP code) has passed. expectedPasswordHash guards against a reset
+// that ran in between: only a session of the verified hash is created.
+func (a *Accounts) FinishLogin(row store.DashboardOperatorRow, ip, expectedPasswordHash string) (Session, error) {
+	now := a.clock()
+	if expectedPasswordHash == "" {
+		expectedPasswordHash = row.PasswordHash
+	}
+	s, err := a.createSession(row, ip, now, expectedPasswordHash)
 	if err != nil {
 		if errors.Is(err, errStalePassword) {
-			// A reset ran between the verification of the password and the
-			// insert of the session: the password this login presented is
-			// no longer the account's.
 			return Session{}, ErrInvalidCredentials
 		}
 		return Session{}, err
 	}
+	a.lock.reset()
 	return s, nil
+}
+
+// Login verifies the credentials and always creates a new session (an id
+// is never reused). Since phase E it refuses with ErrTOTPRequired when a
+// TOTP seed is enrolled — the two-step HTTP login (VerifyCredentials,
+// then VerifyTOTP / enrollment, then FinishLogin) is the supported path;
+// Login stays for the not-yet-enrolled account and for tests.
+func (a *Accounts) Login(username, password, ip string) (Session, error) {
+	row, err := a.VerifyCredentials(username, password, ip)
+	if err != nil {
+		return Session{}, err
+	}
+	enrolled, err := a.TOTPEnrolled()
+	if err != nil {
+		return Session{}, err
+	}
+	if enrolled {
+		return Session{}, ErrTOTPRequired
+	}
+	return a.FinishLogin(row, ip, row.PasswordHash)
 }
 
 // ChangePassword verifies the old password, sets the new one and ends

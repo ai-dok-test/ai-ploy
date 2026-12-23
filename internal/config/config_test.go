@@ -400,8 +400,8 @@ func TestConfigMTLSDefaults(t *testing.T) {
 	if cfg.MTLSMode != MTLSOff {
 		t.Errorf("mtls_mode = %q, want off", cfg.MTLSMode)
 	}
-	if cfg.MTLSCertTTLHours != 168 {
-		t.Errorf("mtls_cert_ttl_hours = %d, want 168", cfg.MTLSCertTTLHours)
+	if cfg.MTLSCertTTLHours != 8760 {
+		t.Errorf("mtls_cert_ttl_hours = %d, want 8760", cfg.MTLSCertTTLHours)
 	}
 	if cfg.PKIDir != "/var/lib/aiploy/pki" {
 		t.Errorf("pki_dir = %q", cfg.PKIDir)

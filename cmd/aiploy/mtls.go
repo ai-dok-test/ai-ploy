@@ -40,8 +40,7 @@ func runMTLS(args []string) int {
 		return mtlsList(args[1:])
 	case "revoke":
 		return mtlsRevoke(args[1:])
-	case "export-p12":
-		return mtlsExportP12(args[1:])
+	// Phase E: export-p12 is gone — the dashboard sign-in is password + TOTP.
 	default:
 		fmt.Fprintf(os.Stderr, "fehler: unknown mtls command %q\n", args[0])
 		mtlsUsage()
@@ -54,9 +53,7 @@ func mtlsUsage() {
   aiploy mtls enroll --enroll-token-file F [--label L] [--enroll-url URL]
   aiploy mtls enroll-token --token-id tok_x [--label L] [--ttl-minutes N]
   aiploy mtls list
-  aiploy mtls revoke <serial>
-  aiploy mtls export-p12 [--cert F] [--key F] [--out dashboard.p12] [--name N] --password-file F
-      (the browser bundle of the enrolled certificate; import it, then delete it)`)
+  aiploy mtls revoke <serial>`)
 }
 
 // mtlsEnroll generates a key locally (inside client.Enroll — the key never
@@ -67,25 +64,31 @@ func mtlsUsage() {
 // stored as well.
 func mtlsEnroll(args []string) int {
 	fs := flag.NewFlagSet("mtls enroll", flag.ContinueOnError)
-	tokenFile := fs.String("enroll-token-file", "", "file with the enrollment token (required)")
+	tokenFile := fs.String("enroll-token-file", "", "file with the enrollment token (required unless AIPLOY_ENROLL_TOKEN is set)")
 	label := fs.String("label", "", "label for the certificate")
 	enrollURL := fs.String("enroll-url", "", "enrollment URL (overrides the config)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if *tokenFile == "" {
-		fmt.Fprintln(os.Stderr, "fehler: --enroll-token-file is required")
+	var token string
+	if *tokenFile != "" {
+		secret, err := os.ReadFile(*tokenFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "fehler: enrollment token file: %v\n", err)
+			return 1
+		}
+		token = strings.TrimSpace(string(secret))
+		if token == "" {
+			fmt.Fprintln(os.Stderr, "fehler: the enrollment token file is empty")
+			return 1
+		}
+	} else if env := strings.TrimSpace(os.Getenv("AIPLOY_ENROLL_TOKEN")); env != "" {
+		// Phase E: the agent installer's setup file / environment carries
+		// the enrollment token without another file on argv or disk.
+		token = env
+	} else {
+		fmt.Fprintln(os.Stderr, "fehler: --enroll-token-file is required (or AIPLOY_ENROLL_TOKEN)")
 		return 2
-	}
-	secret, err := os.ReadFile(*tokenFile)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "fehler: enrollment token file: %v\n", err)
-		return 1
-	}
-	token := strings.TrimSpace(string(secret))
-	if token == "" {
-		fmt.Fprintln(os.Stderr, "fehler: the enrollment token file is empty")
-		return 1
 	}
 	cfg, err := loadConfigLenient()
 	if err != nil {

@@ -262,10 +262,11 @@ func TestDispatchBodyLimit(t *testing.T) {
 
 // TestDispatchKeepsCertificateRevocation: a dispatched request keeps every
 // check of the mTLS binding except the equality of certificate and token
-// (the operator's browser certificate belongs to one of the operator's API
-// tokens, never to the dashboard's own token). Caddy has no revocation
-// list — a revoked or expired browser certificate must not keep the
-// dashboard open.
+// Phase E: a dispatched request is not bound to a client certificate at
+// all (the dashboard sign-in is password + TOTP and the dispatch marker
+// cannot be forged over HTTP) — dispatched calls pass with no, a valid,
+// a revoked or an expired certificate alike. Without the dispatch marker
+// the binding stays fully enforced.
 func TestDispatchKeepsCertificateRevocation(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Defaults()
@@ -302,16 +303,23 @@ func TestDispatchKeepsCertificateRevocation(t *testing.T) {
 	if got := call(true, dash, validDec); got != 200 {
 		t.Fatalf("dispatched with a valid browser certificate bound to another token: got %d, want 200", got)
 	}
-	for name, c := range map[string]struct {
-		serial string
-		want   int
-	}{
-		"no certificate in required mode": {"", 401},
-		"revoked certificate":             {revokedDec, 401},
-		"expired certificate":             {expiredDec, 401},
+	for name, serial := range map[string]string{
+		"no certificate in required mode": "",
+		"revoked certificate":             revokedDec,
+		"expired certificate":             expiredDec,
 	} {
-		if got := call(true, dash, c.serial); got != c.want {
-			t.Fatalf("%s: got %d, want %d", name, got, c.want)
+		if got := call(true, dash, serial); got != 200 {
+			t.Fatalf("dispatched %s: got %d, want 200 (phase E: dispatch is not cert-bound)", name, got)
+		}
+		// The same request over HTTP (no dispatch marker) stays refused.
+		// (With no serial header at all the binding allows — a direct
+		// loopback request is indistinguishable; Caddy's require_and_verify
+		// is the TLS-layer guard there, covered by the proxy tests.)
+		if serial == "" {
+			continue
+		}
+		if got := call(false, dash, serial); got != 401 {
+			t.Fatalf("external %s: got %d, want 401", name, got)
 		}
 	}
 	// Without the dispatch marker the binding equality stays enforced.
@@ -321,14 +329,24 @@ func TestDispatchKeepsCertificateRevocation(t *testing.T) {
 	if got := call(true, agent, validDec); got != 200 {
 		t.Fatalf("dispatched with the certificate of its own token: got %d, want 200", got)
 	}
-	// The fingerprints Caddy stamps must still match the stored one.
+	// The fingerprint Caddy stamps must match the stored one — for
+	// external requests. A dispatched request is exempt (phase E).
 	req := httptest.NewRequest(http.MethodGet, "/v1/whoami", nil)
 	req.Header.Set("X-Aiploy-Client-Serial", validDec)
 	req.Header.Set("X-Aiploy-Client-Fingerprint", "0011223344556677889900112233445566778899001122334455667788990011")
+	req.Header.Set("Authorization", "Bearer "+agent)
 	rec := httptest.NewRecorder()
-	srv.Dispatch(rec, req, dash)
+	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != 401 {
-		t.Fatalf("dispatched with a wrong fingerprint: got %d, want 401", rec.Code)
+		t.Fatalf("external with a wrong fingerprint: got %d, want 401", rec.Code)
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "/v1/whoami", nil)
+	req2.Header.Set("X-Aiploy-Client-Serial", validDec)
+	req2.Header.Set("X-Aiploy-Client-Fingerprint", "0011223344556677889900112233445566778899001122334455667788990011")
+	rec2 := httptest.NewRecorder()
+	srv.Dispatch(rec2, req2, dash)
+	if rec2.Code != 200 {
+		t.Fatalf("dispatched with a wrong fingerprint: got %d, want 200 (phase E exemption)", rec2.Code)
 	}
 }
 

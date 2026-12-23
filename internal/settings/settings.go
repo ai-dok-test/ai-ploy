@@ -965,7 +965,8 @@ func (m *Manager) StartSwitch(changes map[string]string, confirmSeconds int, now
 			Message: "the submitted values change nothing"}
 	}
 
-	// The browser must be able to confirm the switch: an active client
+	// At least one machine must hold a certificate before the switch can
+	// take effect: an active client
 	// certificate is required whenever the result enforces mTLS (mtls_mode
 	// required) or goes public — otherwise the operator locks themselves
 	// out and the switch can only be saved by the revert timer.
@@ -978,7 +979,7 @@ func (m *Manager) StartSwitch(changes map[string]string, confirmSeconds int, now
 		if n == 0 {
 			return nil, &Error{Status: 409, Code: "client_certificate_missing",
 				Message: "the resulting configuration requires a client certificate, but no active one is enrolled",
-				Hint:    "enroll a client certificate and install it in the browser first (aiploy mtls enroll-token, aiploy mtls enroll)"}
+				Hint:    "enroll a client certificate for an agent first (dashboard „Token & mTLS“ → „Agent einrichten“, or aiploy mtls enroll-token + aiploy mtls enroll)"}
 		}
 	}
 

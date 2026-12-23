@@ -185,14 +185,14 @@ Operator only (agent: `403 forbidden`). Hosts: hostname with optional port, no s
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/mtls/enroll-tokens` | Operator only. Body: `{"token_id": "tok_…", "label": "…", "ttl_minutes": 60}`; the secret `enr_…` is returned **once** |
+| `POST` | `/mtls/enroll-tokens` | Operator only. Body: `{"token_id": "tok_…", "label": "…", "ttl_minutes": 60}`; the secret `enr_…` is returned **once** (the dashboard's bundled agent setup mints token and enrollment token together and shows a ready `--setup-file` for the agent installer) |
 | `POST` | `/mtls/enroll` | Separate listener (`enroll.<domain>`). Body: `{"enroll_token": "enr_…", "csr": "-----BEGIN CERTIFICATE REQUEST-----…", "label": "…"}` → certificate, client CA, serial, expiry |
 | `POST` | `/mtls/renew` | Certificate **and** token required. Body: `{"csr": …, "label": …}` → new certificate |
 | `GET` | `/mtls/certs` | Operator only. Newest 100: serial, token id, label, fingerprint, issued_at, not_after, revoked_at |
 | `DELETE` | `/mtls/certs/{serial}` | Operator only. Immediate effect at the API layer (404 unknown, idempotent 200) |
-| `GET` | `/mtls/browser-certs` | Operator only (2026-12-23). The certificates of the operator's browsers: `{"token_id", "certificates": [{serial, label, fingerprint, issued_at, not_after, revoked_at}]}` |
-| `POST` | `/mtls/browser-certs` | Operator only. Body `{"label": "1–64 Zeichen", "password": "4–256 Zeichen"}` → `201 application/x-pkcs12` (key generated on the host, certificate bound to the dedicated operator token `browser`, one year; audit `mtls.browser_cert`) |
-| `POST` | `/mtls/browser-enroll-tokens` | Operator only. Body `{"label"?, "ttl_minutes"?}` (default 60, max 1440) → `201 {"token": "enr_…", "expires_at", "token_id"}`, shown once (audit `mtls.browser_enroll_token`); for the first device, which enrolls over `https://enroll.<domain>/` (form: token, device name, import password → PKCS#12) |
+(Phase E: the former browser-certificate endpoints `/mtls/browser-certs` and
+`/mtls/browser-enroll-tokens` are gone — the dashboard sign-in is password +
+TOTP; the enroll host serves only `POST /mtls/enroll` for agent machines.)
 
 The platform root is served in two forms: `http://ca.<domain>/root.crt` (PEM — agent
 installer, attach, `aiploy`) and `http://ca.<domain>/root.cer` (DER — the form iOS,
@@ -200,7 +200,7 @@ iPadOS, Android and Windows install as a trusted root). `POST /projects/{p}/gith
 is operator only like `PUT`/`DELETE` of the same resource; agents get the automatic
 resolution at creation, verify and deployment.
 
-The certificate is bound to the token of its enrollment credential; with `mtls_mode: required` a request without a valid bound certificate is rejected (`401 client_certificate_required` / `client_certificate_invalid`). With `mtls_mode: off` all five endpoints answer `409 mtls_disabled`. Audit: `mtls.enroll_token.create`, `mtls.enroll`, `mtls.renew`, `mtls.revoke`, `mtls.evict`.
+The certificate is bound to the token of its enrollment credential; with `mtls_mode: required` a request without a valid bound certificate is rejected (`401 client_certificate_required` / `client_certificate_invalid`). With `mtls_mode: off` all five endpoints answer `409 mtls_disabled`. An in-process dispatch of the dashboard is exempt from the certificate binding (phase E: the sign-in is password + TOTP and the dispatch marker cannot be set over HTTP); external callers stay bound. Audit: `mtls.enroll_token.create`, `mtls.enroll`, `mtls.renew`, `mtls.revoke`, `mtls.evict`.
 
 ### GitHub App (phase C6)
 

@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="de" data-theme="{{.Theme}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Authenticator einrichten – ai-ploy</title>
+<link rel="stylesheet" href="{{asset "static.css"}}">
+</head>
+<body class="narrow">
+<h1>ai-ploy</h1>
+{{template "flash" .}}
+{{if .Message}}<p class="flash error">{{.Message}}</p>{{end}}
+<p>Richten Sie einen Authenticator ein (z.&nbsp;B. Bitwarden, KeePassXC oder Vaultwarden): geben Sie den folgenden Schlüssel manuell ein oder übernehmen Sie die URI. Bewahren Sie den Schlüssel sicher auf — ohne ihn brauchen Sie einen neuen Einrichtungstoken vom Host.</p>
+<p>Schlüssel (Base32): <strong>{{.TOTPSecret}}</strong></p>
+<p>URI: <code>{{.TOTPURI}}</code></p>
+<form method="post" action="/login/totp-setup">
+  <label>Code aus dem Authenticator
+    <input name="code" inputmode="numeric" autocomplete="one-time-code" required>
+  </label>
+  <input type="hidden" name="_csrf" value="{{.CSRF}}">
+  <button type="submit" class="primary">Aktivieren und anmelden</button>
+</form>
+</body>
+</html>

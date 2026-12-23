@@ -250,8 +250,14 @@ func (e *realEnv) setup() {
 		e.t.Fatalf("GET /setup: %d", st)
 	}
 	form := url.Values{"code": {code}, "username": {"operator"}, "password": {testPassword}, "_csrf": {e.c.cookies[csrfCookie]}}
-	if st, _, body := e.c.post("/setup", form, map[string][]string{"Origin": {testOrigin}}); st != http.StatusSeeOther {
+	st, hdr, body := e.c.post("/setup", form, map[string][]string{"Origin": {testOrigin}})
+	if st != http.StatusSeeOther {
 		e.t.Fatalf("POST /setup: %d (%s)", st, body)
+	}
+	if loc := hdr.Get("Location"); loc == "/login/totp" || loc == "/login/totp-setup" {
+		if st, _, body = e.c.finishPending(loc); st != http.StatusSeeOther {
+			e.t.Fatalf("TOTP step: %d (%s)", st, body)
+		}
 	}
 }
 

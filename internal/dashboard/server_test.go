@@ -71,9 +71,11 @@ func (f *fakeAPI) recorded() []recordedDispatch {
 // flag — the transport is plain http in the tests) and never follows
 // redirects, so every assertion sees the real status.
 type testClient struct {
-	t       *testing.T
-	base    string
-	cookies map[string]string
+	t          *testing.T
+	base       string
+	cookies    map[string]string
+	totpSecret string // learned from the enrollment page, for later logins
+	nowFn      func() time.Time
 }
 
 func newTestClient(t *testing.T, base string) *testClient {
@@ -164,15 +166,62 @@ func (c *testClient) login(user, pass string) int {
 	return st
 }
 
+var totpSecretField = regexp.MustCompile(`<strong>([A-Z2-7]{16,})</strong>`)
+
+// finishPending completes the phase-E second step after a 303 from
+// /login or /setup: enrollment when no seed exists yet (the page shows
+// the secret once), otherwise the code step with the remembered secret.
+func (c *testClient) finishPending(loc string) (int, http.Header, string) {
+	c.t.Helper()
+	st, hdr, body := c.get(loc, nil)
+	if st != http.StatusOK {
+		return st, hdr, body
+	}
+	if loc == "/login/totp-setup" {
+		if m := totpSecretField.FindStringSubmatch(body); m != nil {
+			c.totpSecret = m[1]
+		}
+	}
+	if c.totpSecret == "" {
+		c.t.Fatalf("no TOTP secret known for %s", loc)
+	}
+	now := time.Now
+	if c.nowFn != nil {
+		now = c.nowFn
+	}
+	// A second login inside the same 30 s step replays the code the
+	// first login just consumed; the next step's code is accepted.
+	for _, off := range []int64{0, 1, -1} {
+		code, ok := totpCode(c.totpSecret, totpStepAt(now())+off)
+		if !ok {
+			c.t.Fatal("test TOTP code")
+		}
+		form := url.Values{"code": {code}, "_csrf": {c.cookies[csrfCookie]}}
+		st2, hdr2, body2 := c.post(loc, form, map[string][]string{"Origin": {testOrigin}})
+		if st2 == http.StatusSeeOther {
+			return st2, hdr2, body2
+		}
+		st, hdr, body = st2, hdr2, body2
+	}
+	return st, hdr, body
+}
+
 // login2 is login with the POST's status and body returned (for the tests
-// that inspect the generic failure message).
+// that inspect the generic failure message). Since phase E a successful
+// password step is followed through the TOTP step, so the returned
+// status is the login's final one.
 func (c *testClient) login2(user, pass string) (int, string) {
 	c.t.Helper()
 	if st, _, _ := c.get("/login", nil); st != http.StatusOK {
 		c.t.Fatalf("GET /login: %d", st)
 	}
 	form := url.Values{"username": {user}, "password": {pass}, "_csrf": {c.cookies[csrfCookie]}}
-	st, _, body := c.post("/login", form, map[string][]string{"Origin": {testOrigin}})
+	st, hdr, body := c.post("/login", form, map[string][]string{"Origin": {testOrigin}})
+	if st == http.StatusSeeOther {
+		if loc := hdr.Get("Location"); loc == "/login/totp" || loc == "/login/totp-setup" {
+			st, _, body = c.finishPending(loc)
+		}
+	}
 	return st, body
 }
 
@@ -228,7 +277,17 @@ func (env *testEnv) start() *testEnv {
 	env.t.Cleanup(ts.Close)
 	env.base = ts.URL
 	env.c = newTestClient(env.t, ts.URL)
+	env.c.nowFn = func() time.Time { return *env.clock }
 	return env
+}
+
+// clientLike returns a fresh test client sharing this env's clock and
+// (once enrolled) TOTP secret, so a second browser can log in.
+func (env *testEnv) clientLike() *testClient {
+	c := newTestClient(env.t, env.base)
+	c.nowFn = func() time.Time { return *env.clock }
+	c.totpSecret = env.c.totpSecret
+	return c
 }
 
 // seedAndLogin seeds the account directly (fast hash) and logs in via HTTP.
@@ -255,6 +314,14 @@ func (env *testEnv) setupViaHTTP() (int, http.Header, string, string) {
 	st, hdr, body := env.c.post("/setup", form, map[string][]string{"Origin": {testOrigin}})
 	if st != http.StatusSeeOther {
 		env.t.Fatalf("POST /setup: %d (%s)", st, body)
+	}
+	// Phase E: the setup continues into TOTP enrollment; finish it so
+	// callers see the session the setup used to issue directly.
+	if loc := hdr.Get("Location"); loc == "/login/totp" || loc == "/login/totp-setup" {
+		st, hdr, body = env.c.finishPending(loc)
+		if st != http.StatusSeeOther {
+			env.t.Fatalf("POST %s: %d (%s)", loc, st, body)
+		}
 	}
 	return st, hdr, body, env.c.cookies[sessionCookie]
 }
@@ -329,6 +396,17 @@ func TestCookieFlagsNamesAndRotation(t *testing.T) {
 	if st != http.StatusSeeOther {
 		t.Fatalf("POST /login: %d", st)
 	}
+	// Phase E: the password step only opens the pending login (its cookie
+	// is asserted here); the session cookie comes with the TOTP step.
+	if loc := hdr.Get("Location"); loc == "/login/totp" || loc == "/login/totp-setup" {
+		if pc := setCookieOf(t, hdr, pendingCookie); pc == "" || !strings.Contains(pc, "__Host-") {
+			t.Error("no pending cookie after the password step")
+		}
+		st, hdr, _ = env.c.finishPending(loc)
+		if st != http.StatusSeeOther {
+			t.Fatalf("TOTP step: %d", st)
+		}
+	}
 	ssc := setCookieOf(t, hdr, sessionCookie)
 	if ssc == "" {
 		t.Fatal("no session cookie after login")
@@ -351,7 +429,7 @@ func TestCookieFlagsNamesAndRotation(t *testing.T) {
 
 	// A second login creates a NEW session id — never a reuse (a fresh
 	// browser logs in again).
-	c2 := newTestClient(t, env.base)
+	c2 := env.clientLike()
 	if st := c2.login("operator", testPassword); st != http.StatusSeeOther {
 		t.Fatalf("second login: %d", st)
 	}
@@ -395,6 +473,9 @@ func TestSetupAndResetRotateCookies(t *testing.T) {
 	if st != http.StatusSeeOther {
 		t.Fatalf("POST /setup: %d", st)
 	}
+	if loc := hdr.Get("Location"); loc == "/login/totp" || loc == "/login/totp-setup" {
+		st, hdr, _ = env.c.finishPending(loc)
+	}
 	if setCookieOf(t, hdr, sessionCookie) == "" {
 		t.Error("no session cookie after setup")
 	}
@@ -420,6 +501,9 @@ func TestSetupAndResetRotateCookies(t *testing.T) {
 	st, hdr, _ = env.c.post("/setup", form, map[string][]string{"Origin": {testOrigin}})
 	if st != http.StatusSeeOther {
 		t.Fatalf("POST /setup (reset): %d", st)
+	}
+	if loc := hdr.Get("Location"); loc == "/login/totp" || loc == "/login/totp-setup" {
+		st, hdr, _ = env.c.finishPending(loc)
 	}
 	if env.c.sessionID() == sess1 || env.c.sessionID() == "" {
 		t.Error("reset did not rotate the session id")
@@ -468,7 +552,7 @@ func TestCSRFAndOriginRejections(t *testing.T) {
 
 	// Nothing changed by the refusals; only the accepted Referer request
 	// changed the password.
-	if _, err := env.acc.Login("operator", "a new valid passphrase", ""); err != nil {
+	if _, err := env.acc.VerifyCredentials("operator", "a new valid passphrase", ""); err != nil {
 		t.Fatalf("the accepted same-origin request did not change the password: %v", err)
 	}
 
@@ -541,7 +625,7 @@ func TestPerSessionRateLimit(t *testing.T) {
 		t.Fatalf("request %d: %d, want 429", perSessionLimit+1, st)
 	}
 	// A second session is unaffected.
-	c2 := newTestClient(t, env.base)
+	c2 := env.clientLike()
 	seedAccount(env.t, env.st)
 	if st := c2.login("operator", testPassword); st != http.StatusSeeOther {
 		t.Fatalf("second login: %d", st)
@@ -568,7 +652,7 @@ func TestSessionTimeoutsRedirect(t *testing.T) {
 	}
 
 	// Absolute timeout: a fresh session, active, but older than 12 h.
-	c2 := newTestClient(t, env.base)
+	c2 := env.clientLike()
 	if st := c2.login("operator", testPassword); st != http.StatusSeeOther {
 		t.Fatalf("login: %d", st)
 	}
@@ -619,6 +703,12 @@ func TestNoSecretMarkerInAnyResponse(t *testing.T) {
 	if st != http.StatusSeeOther {
 		t.Fatalf("POST /setup: %d (%s)", st, body)
 	}
+	if loc := hdr.Get("Location"); loc == "/login/totp" || loc == "/login/totp-setup" {
+		st, hdr, body = env.c.finishPending(loc)
+		if st != http.StatusSeeOther {
+			t.Fatalf("POST %s: %d (%s)", loc, st, body)
+		}
+	}
 	sessID := env.c.sessionID()
 
 	dashTok, err := env.acc.DashboardToken()
@@ -659,6 +749,7 @@ func TestNoSecretMarkerInAnyResponse(t *testing.T) {
 		dashTok,
 		code,
 		sessID,
+		env.c.totpSecret,
 	}
 	// The setup response: the session id may appear only in its Set-Cookie.
 	checkMarkerFree(t, "setup", hdr, body, markers, sessID)
@@ -710,7 +801,7 @@ func TestNoSecretMarkerInAnyResponse(t *testing.T) {
 	// The session id appears nowhere else (the loops above assert it; one
 	// explicit check on a Set-Cookie carrying response: the login of a
 	// second client must not echo the first session id).
-	c3 := newTestClient(t, env.base)
+	c3 := env.clientLike()
 	if st := c3.login("operator", testPassword); st != http.StatusSeeOther {
 		t.Fatalf("login of the second client: %d", st)
 	}
@@ -854,7 +945,7 @@ func TestRevokedDashboardTokenShowsSetupHint(t *testing.T) {
 	}
 	// The JSON endpoint answers the setup hint as JSON, no dispatch. (The
 	// page call above ended this session, so a fresh one logs in again.)
-	c2 := newTestClient(t, env.base)
+	c2 := env.clientLike()
 	if st := c2.login("operator", testPassword); st != http.StatusSeeOther {
 		t.Fatalf("second login: %d", st)
 	}

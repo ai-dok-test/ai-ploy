@@ -216,8 +216,15 @@ func TestHostsActionsTargetLocalAPI(t *testing.T) {
 	}
 	c.get("/setup", nil)
 	form := url.Values{"code": {code}, "username": {"operator"}, "password": {testPassword}, "_csrf": {c.cookies[csrfCookie]}}
-	if st, _, body := c.post("/setup", form, map[string][]string{"Origin": {testOrigin}}); st != http.StatusSeeOther {
+	st, hdr, body := c.post("/setup", form, map[string][]string{"Origin": {testOrigin}})
+	if st != http.StatusSeeOther {
 		t.Fatalf("setup: %d %s", st, body)
+	}
+	if loc := hdr.Get("Location"); loc == "/login/totp" || loc == "/login/totp-setup" {
+		c.nowFn = acc.clock
+		if st, _, body = c.finishPending(loc); st != http.StatusSeeOther {
+			t.Fatalf("TOTP step: %d %s", st, body)
+		}
 	}
 
 	// The attached host row (as the attach stores it).
@@ -349,6 +356,10 @@ func TestOneTimeSecretIsServerSide(t *testing.T) {
 
 	// A second session never sees it.
 	other := newTestClient(t, e.base)
+	other.nowFn = e.acc.clock
+	if rec, ok, err := e.acc.loadTOTP(); err == nil && ok {
+		other.totpSecret = rec.Secret
+	}
 	if st := other.login("operator", testPassword); st != http.StatusSeeOther {
 		t.Fatalf("second login: %d", st)
 	}

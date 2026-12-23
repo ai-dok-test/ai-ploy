@@ -186,7 +186,7 @@ func TestReadSetting(t *testing.T) {
 	if v, ok := ReadSetting(cfg, "egress_allow_private"); !ok || v != "false" {
 		t.Errorf("egress_allow_private = %q ok=%v (the canonical boolean)", v, ok)
 	}
-	if v, ok := ReadSetting(cfg, "mtls_cert_ttl_hours"); !ok || v != "168" {
+	if v, ok := ReadSetting(cfg, "mtls_cert_ttl_hours"); !ok || v != "8760" {
 		t.Errorf("mtls_cert_ttl_hours = %q ok=%v", v, ok)
 	}
 	if _, ok := ReadSetting(cfg, "no_such_key"); ok {

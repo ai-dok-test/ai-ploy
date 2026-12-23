@@ -100,7 +100,7 @@ for the local host only.
 | `/projects/{p}` | Project form (repository, default branch, compose path), deploy key, GitHub connection, registry credentials, build secrets | Save (§4.2), verify repository, connect and disconnect GitHub, maintain credentials, delete project | |
 | `/projects/{p}/environments/{env}` | Status, deployments, logs, secrets, access protection, backups (beta, production) | Create environment, deploy, cancel, rollback, trigger, destroy, set secrets, access mode, create and restore backup, download logs | |
 | `/projects/{p}/production` | Current release, newest stable tag, list of stable tags, backups | Create production, **promote** a tag, rollback, backups (§4.3) | |
-| `/tokens`, `/mtls` | API tokens, enrollment tokens, client certificates; on `/mtls` additionally the browser certificates of the dedicated token `browser` | Create, revoke, mint (as spec 02); browser certificate: create and download as PKCS#12, mint the one-time enrollment token for the first device, revoke — local host only | |
+| `/tokens`, `/mtls` | API tokens, enrollment tokens, client certificates; bundled agent setup (token + enrollment token in one step) | Create, revoke, mint (as spec 02); bundled setup shows both secrets once with a ready installer setup file | |
 | `/github-app` | Status of the GitHub App, registration, installation hint | Register (§4.8), enter app id and key, remove | yes |
 | `/settings` | Platform settings, grouped: runtime, reachability (TLS, exposure, mTLS), read-only startup settings | Save runtime settings (§4.1), start a guarded switch, confirm or revert on `/settings/pending` | yes |
 | `/logs` | Platform logs (aiployd, Caddy, firewall) | Tail, download (§4.4) | |
@@ -522,40 +522,29 @@ Lockout and the dashboard's own rate limit answer `429 rate_limited`.
 The threat model of spec 06 has a section T12 "Dashboard" with these measures and the
 residual risks below.
 
-### 7.2 Public reachability
+### 7.2 TOTP sign-in and public reachability (phase E)
 
-With `exposure: public` the dashboard site gets the same `client_auth` block as
-`api.<domain>`, and the daemon refuses to start when the persisted Caddyfile lacks it
-(as for the API). The operator's browser therefore needs a client certificate in
-addition to the password — and the platform issues that certificate itself, as a
-ready PKCS#12 download; no command runs on the operator's machine:
-
-- **Enrollment token:** the installer mints one over the loopback API with the
-  bootstrap operator token (`POST /v1/mtls/browser-enroll-tokens`, 24 h) and prints
-  it with `https://enroll.<domain>/`; the dashboard mints further tokens on the
-  „Token & mTLS" page (default 60 minutes, at most 24 h). Every token is single
-  use and shown exactly once.
-- **First device:** the enroll host serves `https://enroll.<domain>/` — one page
-  with the three steps: the root as DER (`http://ca.<domain>/root.cer`), a form
-  with the enrollment token, device name and import password
-  (`POST /browser-enroll` answers `application/x-pkcs12` with
-  `aiploy-browser-<label>-<date>.p12`), and the dashboard URL.
-- **Further devices:** the download form sits directly on the dashboard page
-  `/hosts/local/mtls` (`POST /hosts/local/mtls/browser-cert`): the route streams
-  the API's bundle with its `Content-Type`/`Content-Disposition`; the password is
-  used once for the bundle and never stored, flashed or logged.
-- **Lifetime and revocation:** browser certificates are issued for one year,
-  bound to the dedicated operator token `browser` (created once and kept — a
-  password reset does not rotate it) and revoked over the existing
-  `DELETE /v1/mtls/certs/{serial}` („Widerrufen" on the mTLS page).
-
-The CLI (`aiploy mtls enroll`, `aiploy mtls export-p12`, `openssl pkcs12`) stays
-for agent machines and as the emergency path (runbook).
+The dashboard site carries **no** `client_auth` block — in neither LAN nor public
+operation the daemon refuses to start when the persisted Caddyfile demands a browser
+certificate there. The operator signs in with password plus a TOTP code (RFC 6238,
+HMAC-SHA1, 6 digits, 30 s, ±1 step; secret shown once as base32 text and `otpauth://`
+URI at enrollment, stored encrypted at rest with a replay guard on the last accepted
+step). Enrollment happens at the first login after a setup-code reset and can be
+re-done on the account page with the current password; losing the authenticator is
+recovered with a new setup code from the host, which clears the seed. TOTP failures
+count towards the account lockout and the per-address login limit. The API site
+(β`api.<domain>`) keeps its `client_auth` block in every mode: agents and attached
+hosts keep machine mTLS unchanged, and a request dispatched in-process by the
+dashboard is exempt from the certificate binding (the dispatch marker lives in the
+request context and cannot be set over HTTP). Public operation (`exposure: public`,
+ACME) is unchanged apart from this: the dashboard is then a password+TOTP login on
+the public internet, protected by the lockout and rate limits above.
 
 ### 7.3 Residual risks (accepted)
 
-- On a LAN host the operator's password alone protects the whole platform; a
-  compromised operator machine or a phishing page is not mitigated.
+- On a LAN host the password plus TOTP protect the platform; a compromised
+  operator machine is not mitigated, and if both factors live in the same
+  password manager they stand and fall together (accepted).
 - This host holds operator tokens for every attached host (§4.7).
 - Lockout counters are in memory and reset with the daemon.
 - The generation marker of a pending switch can be forged by a local process that holds an
@@ -628,8 +617,8 @@ code for pinned roots, enrollment and renewal moves from `cmd/aiploy` into
 ## 11. Known limitations (planned)
 
 - ACME is HTTP-01 only (no DNS-01, no wildcards) and untested against a real domain.
-- The browser certificate for public operation is issued by the platform and imported by
-  hand (one click, PKCS#12 download from the enroll page or the dashboard).
+- The TOTP secret is shown as text at enrollment (no QR code); a lost
+  authenticator is recovered with a setup code from the host.
 - Metrics are a measurement over Docker's accounting; disk per environment covers named
   volumes and the work directory, not image layers.
 - Logs are tailed, not streamed.

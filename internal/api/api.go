@@ -252,6 +252,15 @@ func (s *Server) mtlsBindingOK(w http.ResponseWriter, r *http.Request, tok store
 	if !cfg.MTLSEnabled() {
 		return true
 	}
+	// An in-process dispatch of the dashboard (phase E) is not bound to a
+	// client certificate at all: the browser sign-in is password + TOTP,
+	// the dashboard session (with CSRF and Origin checks) is the
+	// authentication, and the dispatch marker lives in the request
+	// context — no HTTP client can set it. External API callers stay
+	// bound exactly as before.
+	if inProcessDispatched(r) {
+		return true
+	}
 	values, present := r.Header["X-Aiploy-Client-Serial"]
 	if !present {
 		return true
@@ -541,10 +550,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/mtls/renew", s.auth(s.renewClientCert, true))
 	mux.HandleFunc("GET /v1/mtls/certs", s.auth(s.listClientCerts, false))
 	mux.HandleFunc("DELETE /v1/mtls/certs/{serial}", s.auth(s.revokeClientCert, true))
-	// Browser certificates (operator requirement of 2026-12-23): the
-	// platform issues the operator's browser certificate itself and hands
-	// it out as a ready PKCS#12; registered in mtls_browser.go.
-	s.registerBrowserCertRoutes(mux)
+	// Phase E: the browser PKCS#12 path is gone — the dashboard sign-in
+	// is password + TOTP, this API keeps mTLS for agents and servers.
 	mux.HandleFunc("GET /v1/overview", s.auth(s.overview, false))
 	mux.HandleFunc("GET /v1/audit", s.auth(s.auditList, false))
 	// Live configuration (phase D, spec 07 §4.1): read the sources, change

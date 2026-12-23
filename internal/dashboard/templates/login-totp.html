@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="de" data-theme="{{.Theme}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bestätigung – ai-ploy</title>
+<link rel="stylesheet" href="{{asset "static.css"}}">
+</head>
+<body class="narrow">
+<h1>ai-ploy</h1>
+{{template "flash" .}}
+{{if .Message}}<p class="flash error">{{.Message}}</p>{{end}}
+<p>Geben Sie den 6-stelligen Code aus Ihrer Authenticator-App ein.</p>
+<form method="post" action="/login/totp">
+  <label>Code
+    <input name="code" inputmode="numeric" autocomplete="one-time-code" required>
+  </label>
+  <input type="hidden" name="_csrf" value="{{.CSRF}}">
+  <button type="submit" class="primary">Bestätigen</button>
+</form>
+</body>
+</html>

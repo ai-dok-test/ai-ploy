@@ -56,6 +56,27 @@
 </section>
 
 <section>
+  <h2>Agent einrichten (ein Schritt)</h2>
+  <p>Erstellt API-Token und Enrollment-Token zusammen und zeigt beide einmalig mit einer fertigen Einrichtungsdatei für den Agent-Installer. Der private Schlüssel entsteht erst auf dem Agent-Rechner.</p>
+  <form method="post" action="/hosts/{{.HostID}}/tokens/setup">
+    <label>Name
+      <input name="name" value="{{$.Val "setup_name" ""}}" required maxlength="128">
+    </label>
+    <label>Scope (Projekt, leer = alle Projekte)
+      <input name="scope_project" value="{{$.Val "scope_project" ""}}" maxlength="128">
+    </label>
+    <label>Label (Standard: Name)
+      <input name="label" value="{{$.Val "label" ""}}" maxlength="200">
+    </label>
+    <label>Enrollment-TTL (Minuten)
+      <input name="ttl_minutes" inputmode="numeric" value="{{$.Val "ttl_minutes" "60"}}">
+    </label>
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <button type="submit" class="primary">Agent-Token und Enrollment erstellen</button>
+  </form>
+</section>
+
+<section>
   <h2>Enrollment-Tokens (mTLS)</h2>
   <p>Ein Enrollment-Token erlaubt genau einmal die Ausstellung eines Client-Zertifikats für den gewählten API-Token.</p>
   {{if .Data.MtlsOff}}

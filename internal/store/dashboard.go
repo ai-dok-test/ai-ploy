@@ -465,6 +465,13 @@ func (s *Store) resetOperator(codeID, codeHash, at, username, passwordHash strin
 	if _, err := rotateDashboardTokenTx(ctx, conn, s); err != nil {
 		return err
 	}
+	// Phase E: the reset clears the TOTP seed in the SAME transaction as
+	// the password — the account is never left with a password the
+	// operator does not know and a seed of a lost authenticator.
+	if _, err := conn.ExecContext(ctx, `DELETE FROM credentials WHERE scope=? AND kind=? AND name=?`,
+		CredentialScopePlatform, CredentialKindDashboardTOTP, dashboardTOTPCredentialName); err != nil {
+		return err
+	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return err
 	}

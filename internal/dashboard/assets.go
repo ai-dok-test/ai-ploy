@@ -176,6 +176,9 @@ type authPageData struct {
 	Flash    *FlashMsg
 	Reset    bool
 	Username string
+	// TOTP (phase E): shown once during enrollment, never after activation.
+	TOTPSecret string
+	TOTPURI    string
 	// Theme is the colour scheme of this browser ("light", "dark" or
 	// "system"), as on every page.
 	Theme string

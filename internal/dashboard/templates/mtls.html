@@ -11,97 +11,10 @@
   {{if .Data.Disabled}}<p class="note">mTLS ist aus (mtls_mode: off) — Zertifikate können weder ausgestellt noch geprüft werden. Der Wechsel läuft über die Einstellungen.</p>{{end}}
 </section>
 
-{{$d := .Data.Domain}}
 <section>
-  <h2>Browser-Zertifikat</h2>
-  {{if .Data.Local}}
-  <p>Für einen neuen Rechner des Operators — ganz ohne Kommandos auf dem eigenen Gerät, alles im Browser:</p>
-  <details class="instructions" open>
-    <summary>Schritt-für-Schritt-Anleitung</summary>
-    <ol>
-      <li><strong>Wurzel installieren:</strong> <a href="http://ca.{{$d}}/root.cer">http://ca.{{$d}}/root.cer</a> öffnen, installieren und dabei den Fingerabdruck mit der Installer-Ausgabe vergleichen.
-        <ul>
-          <li>iOS/iPadOS: Datei öffnen, dann Einstellungen → Allgemein → VPN &amp; Geräteverwaltung → Profil installieren, danach unter „Zertifikatsvertrauen“ aktivieren.</li>
-          <li>Android: Einstellungen → Sicherheit → Verschlüsselung &amp; Anmeldeinformationen → Zertifikat installieren → CA-Zertifikat.</li>
-          <li>Windows/macOS/Linux: in den Systemvertrauensspeicher importieren.</li>
-        </ul>
-      </li>
-      <li><strong>Zertifikat:</strong> auf dieser Seite („Browser-Zertifikat erstellen“) — oder, für das allererste Gerät, auf <a href="https://enroll.{{$d}}/">https://enroll.{{$d}}/</a> mit einem Einrichtungs-Token (Knopf unten). Das PKCS#12-Bündel importieren:
-        <ul>
-          <li>macOS/iOS/iPadOS: Datei öffnen, dann Einstellungen → Profil geladen → Installieren.</li>
-          <li>Windows: Doppelklick → im persönlichen Zertifikatsspeicher installieren; Chrome und Edge nutzen ihn.</li>
-          <li>Firefox: Einstellungen → Datenschutz &amp; Sicherheit → Zertifikate → Zertifikate anzeigen → Importieren.</li>
-          <li>Linux/Chrome: Einstellungen → Datenschutz und Sicherheit → Sicherheit → Zertifikate verwalten → Importieren.</li>
-        </ul>
-      </li>
-      <li><strong>Dashboard öffnen:</strong> <a href="https://ai-ploy.{{$d}}/">https://ai-ploy.{{$d}}/</a></li>
-    </ol>
-  </details>
-
-  <h3>Browser-Zertifikat erstellen</h3>
-  {{if .Data.Disabled}}
-  <p class="note">mTLS ist aus (mtls_mode: off) — Zertifikate können nicht ausgestellt werden.</p>
-  {{else}}
-  <p>Das Import-Passwort wird nur für diesen einen Download benutzt und niemals gespeichert.</p>
-  <form method="post" action="/hosts/local/mtls/browser-cert">
-    <label>Gerätename
-      <input name="label" value="{{$.Val "label" ""}}" required maxlength="64" placeholder="z. B. ops-laptop">
-    </label>
-    <label>Import-Passwort (4–256 Zeichen)
-      <input name="password" type="password" required minlength="4" maxlength="256" autocomplete="new-password">
-    </label>
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit" class="primary">Erstellen und .p12 herunterladen</button>
-  </form>
-  {{end}}
-
-  <h3>Ausgestellte Browser-Zertifikate</h3>
-  {{if .Data.BrowserErr}}<p class="formerror">{{.Data.BrowserErr}}</p>{{end}}
-  {{if .Data.BrowserCerts}}
-  <div class="table-scroll">
-  <table class="cards">
-    <caption>Ausgestellte Browser-Zertifikate</caption>
-    <thead>
-      <tr><th scope="col">Gerätename</th><th scope="col">Seriennummer</th><th scope="col">Ausgestellt</th><th scope="col">Gültig bis</th><th scope="col">Status</th><th scope="col">Aktion</th></tr>
-    </thead>
-    <tbody>
-      {{$csrf := $.CSRF}}
-      {{range .Data.BrowserCerts}}
-      <tr>
-        <td data-label="Gerätename">{{.Label}}</td>
-        <td data-label="Seriennummer"><code>{{.Serial}}</code></td>
-        <td data-label="Ausgestellt">{{.Issued}}</td>
-        <td data-label="Gültig bis">{{.Expires}}</td>
-        <td data-label="Status">{{if .Revoked}}widerrufen{{else}}aktiv{{end}}</td>
-        <td>
-          {{if not .Revoked}}
-          <form method="post" action="/hosts/local/mtls/revoke-cert" class="inline">
-            <input type="hidden" name="_csrf" value="{{$csrf}}">
-            <input type="hidden" name="serial" value="{{.Serial}}">
-            <button type="submit" class="danger">Widerrufen</button>
-          </form>
-          {{end}}
-        </td>
-      </tr>
-      {{end}}
-    </tbody>
-  </table>
-  </div>
-  {{else if not .Data.BrowserErr}}
-  <p class="note">Noch keine Browser-Zertifikate ausgestellt.</p>
-  {{end}}
-
-  <h3>Ersteinrichtung</h3>
-  <p>Für das allererste Gerät (das sich noch nicht anmelden kann): einen Einrichtungs-Token ausstellen und ihn dort zusammen mit Gerätename und Import-Passwort auf <a href="https://enroll.{{$d}}/">https://enroll.{{$d}}/</a> benutzen. Er gilt für kurze Zeit (60 Minuten) und genau einmal.</p>
-  <form method="post" action="/hosts/local/mtls/browser-enroll-token" class="inline">
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <input type="hidden" name="ttl_minutes" value="60">
-    <button type="submit">Einrichtungs-Token für die Ersteinrichtung ausstellen</button>
-  </form>
-  <p class="note">Nur für Agent-Maschinen (nicht für den Browser des Operators) gilt weiterhin: <code>aiploy mtls enroll --enroll-token-file &lt;datei&gt;</code>.</p>
-  {{else}}
-  <p class="note">Browser-Zertifikate werden nur auf dem lokalen Host ausgestellt und verwaltet.</p>
-  {{end}}
+  <h2>Anmeldung</h2>
+  <p>Die Anmeldung am Dashboard läuft mit Passwort und TOTP-Code — ein Browser-Zertifikat ist nicht mehr nötig. Für einen neuen Rechner genügt: die Plattform-Wurzel installieren (<a href="http://ca.{{.Data.Domain}}/root.cer">http://ca.{{.Data.Domain}}/root.cer</a>) und sich anmelden.</p>
+  <p>Die Client-Zertifikate unten gehören zu den Agent-Maschinen und den angebundenen Servern (mTLS zwischen den Maschinen bleibt unverändert). Eine Agent-Maschine richtet ihr Zertifikat mit <code>aiploy mtls enroll --enroll-token-file &lt;datei&gt;</code> ein — der Installer erledigt das mit dem Enrollment-Token von der Token-Seite.</p>
 </section>
 
 <section>

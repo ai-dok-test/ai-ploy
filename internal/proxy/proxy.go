@@ -137,11 +137,15 @@ func RenderGeneration(cfg config.Config, routes []Route, generation string) stri
 			b.WriteString("\tbasic_auth {\n\t\taiploy " + r.AuthHash + "\n\t}\n")
 		}
 		if operator {
-			// mTLS as a second factor (phase C2), rendered for both operator
-			// sites (API and dashboard, phase D): the client CA of the
-			// platform is the only accepted trust pool. optional renders
-			// verify_if_given (migration mode), required require_and_verify.
-			if cfg.MTLSEnabled() {
+			// mTLS as a second factor (phase C2) is rendered only for the
+			// API site: the client CA of the platform is the only accepted
+			// trust pool. optional renders verify_if_given (migration
+			// mode), required require_and_verify. The dashboard site
+			// (phase E) carries NO client_auth: the operator signs in there
+			// with password + TOTP, and its in-process dispatch is exempt
+			// from the certificate binding (the dispatch marker lives in
+			// the request context and cannot be set over HTTP).
+			if cfg.MTLSEnabled() && r.APIRoute {
 				mode := "verify_if_given"
 				if cfg.MTLSMode == config.MTLSRequired {
 					mode = "require_and_verify"
@@ -342,8 +346,9 @@ func RoutesFromStore(cfg config.Config, st *store.Store) ([]Route, error) {
 	}
 	// The dashboard site (phase D, spec 07 §1): only rendered when the
 	// dashboard listener is configured (loopback-or-empty is validated at
-	// start-up). Like the API site it is an operator site: identity stamps,
-	// client_auth when mTLS is enabled, generation marker.
+	// start-up). Like the API site it is an operator site: identity stamps
+	// and the generation marker — but, since phase E, no client_auth: the
+	// browser sign-in is password + TOTP, not a client certificate.
 	if cfg.DashboardListen != "" {
 		routes = append(routes, Route{
 			Host: "ai-ploy." + cfg.Domain, Upstream: cfg.DashboardListen,
@@ -371,14 +376,17 @@ const generationDeletionRule = "header_up -X-Aiploy-Proxy-Generation"
 // VerifyMTLSRendered checks a persisted Caddyfile against the mTLS
 // expectations of the configuration. Only site blocks are verified (a
 // substring match over the whole file could be satisfied by an unrelated
-// site). Each operator block must carry the client_auth block with the
-// configured mode, the client CA as trust pool and both identity stamps;
-// the API and the dashboard block additionally the X-Real-IP stamp and the
-// generation deletion rule — and no pending generation marker, because the
-// persisted file is written on confirm/revert only, without a marker.
-// Anything missing leaves the API or the dashboard reachable with a bearer
-// token only (or spoofs an identity header) and must fail the startup
-// verification.
+// site). The API block must carry the client_auth block with the
+// configured mode, the client CA as trust pool and both identity stamps,
+// plus the X-Real-IP stamp and the generation deletion rule. The
+// dashboard block (phase E) must carry the stamps, X-Real-IP and the
+// generation deletion rule — and must NOT carry a client_auth block at
+// all: a persisted file from the old binary that still demands a browser
+// certificate fails here instead of silently locking the operator out of
+// the sign-in. No block may carry a pending generation marker, because
+// the persisted file is written on confirm/revert only, without a marker.
+// Anything missing leaves the API reachable with a bearer token only (or
+// spoofs an identity header) and must fail the startup verification.
 func VerifyMTLSRendered(caddyfile string, cfg config.Config) error {
 	if !cfg.MTLSEnabled() {
 		return nil
@@ -414,10 +422,29 @@ func VerifyMTLSRendered(caddyfile string, cfg config.Config) error {
 		return err
 	}
 	// The dashboard block is verified only when the dashboard is switched
-	// on (dashboard_listen loopback-or-empty is a start-up setting).
+	// on (dashboard_listen loopback-or-empty is a start-up setting). Since
+	// phase E it must NOT demand a client certificate: the stamps and the
+	// generation rule stay, a client_auth block fails the verification.
 	if cfg.DashboardListen != "" {
-		if err := checkBlock("dashboard", "https://ai-ploy."+cfg.Domain+":443"); err != nil {
-			return err
+		block := siteBlock(caddyfile, "https://ai-ploy."+cfg.Domain+":443")
+		if block == "" {
+			return fmt.Errorf("the Caddyfile has no dashboard site block")
+		}
+		if strings.Contains(block, "client_auth") {
+			return fmt.Errorf("the dashboard site block carries a client_auth block; the dashboard sign-in is password + TOTP, not a client certificate (phase E) — re-render the proxy configuration")
+		}
+		for _, want := range []string{
+			"header_up X-Aiploy-Client-Serial {http.request.tls.client.serial}",
+			"header_up X-Aiploy-Client-Fingerprint {http.request.tls.client.fingerprint}",
+			"header_up X-Real-IP {remote_host}",
+			generationDeletionRule,
+		} {
+			if !strings.Contains(block, want) {
+				return fmt.Errorf("the dashboard site block is missing %q", want)
+			}
+		}
+		if strings.Contains(block, "header_up X-Aiploy-Proxy-Generation \"") {
+			return fmt.Errorf("the dashboard site block carries a pending generation marker; the persisted file must never contain one")
 		}
 	}
 	return nil

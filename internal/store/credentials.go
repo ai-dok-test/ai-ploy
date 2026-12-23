@@ -15,7 +15,12 @@ const (
 	CredentialKindBuildSecret        = "build_secret"        // name: secret name;     value: the secret
 	CredentialKindGitHubApp          = "github_app"          // scope platform; name: app_id | private_key
 	CredentialKindGitHubInstallation = "github_installation" // scope project;   name: installation
+	CredentialKindDashboardTOTP      = "dashboard_totp"      // scope platform;  name: operator; value: JSON {"secret","last_step"}
 )
+
+// dashboardTOTPCredentialName is the name of the operator's TOTP row
+// (scope platform, kind dashboard_totp).
+const dashboardTOTPCredentialName = "operator"
 
 // ErrCredentialNotFound is returned by Credential when no row exists.
 var ErrCredentialNotFound = errors.New("credential not found")

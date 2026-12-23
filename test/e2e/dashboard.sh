@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Dashboard end-to-end test (phase D, OPS-09/SEC-17; spec 07 §2, §3, §7).
+# Dashboard end-to-end test (phase D, OPS-09/SEC-17; spec 07 §2, §3, §7;
+# phase E: the login completes the TOTP step in login()/finish_totp).
 # Runs on the hosting host as root against the live dashboard behind Caddy
 # (https://ai-ploy.<domain>, mTLS with a platform client certificate in
 # AIPLOY_CLIENT_CERT/AIPLOY_CLIENT_KEY, as in full-function.sh).
@@ -45,6 +46,50 @@ csrf(){ # the session's CSRF token from the last rendered page (or the pre-sessi
     awk '$6=="__Host-aiploy_csrf"{print $7}' "$J"
   fi
 }
+totp_code(){ # base32 secret -> current 6-digit code (python3, stdlib only)
+  python3 - "$1" <<'PYEOF'
+import base64, hashlib, hmac, struct, sys, time
+key = base64.b32decode(sys.argv[1])
+step = int(time.time()) // 30
+for s in (step, step + 1, step - 1):
+    msg = struct.pack(">Q", s)
+    d = hmac.new(key, msg, hashlib.sha1).digest()
+    o = d[-1] & 0x0F
+    print("%06d" % ((int.from_bytes(d[o:o+4], "big") & 0x7FFFFFFF) % 1000000))
+    break
+PYEOF
+}
+finish_totp(){ # $1 = redirect target of the password step -> prints "code redirect_url" of the TOTP step
+  local url=$1 sec="" c code try
+  # $url is the absolute redirect_url (https://ai-ploy.<domain>/login/totp...)
+  req -o "$D/page" "$url" >/dev/null
+  c=$(awk '$6=="__Host-aiploy_csrf"{print $7}' "$J")
+  case "$url" in
+    *totp-setup*)
+      sec=$(sed -n 's/.*Schlüssel (Base32): <strong>\([^<]*\)<\/strong>.*/\1/p' "$D/page" | head -1)
+      [ -n "$sec" ] && printf '%s' "$sec" > "$D/totp-secret"
+      ;;
+  esac
+  sec=$(cat "$D/totp-secret" 2>/dev/null || true)
+  [ -n "$sec" ] || { echo "200 "; return; }
+  # A code belongs to one 30 s step and cannot be replayed; the next step
+  # is accepted too (the server tolerates +/-1 step).
+  for try in 0 1 2; do
+    if [ "$try" = 2 ]; then
+      # Both the current and the next step were refused (a replay raced
+      # the step boundary, and an earlier login may already have consumed
+      # the next step's code): wait into the step after next and retry.
+      local now_s; now_s=$(date +%s); sleep $((62 - (now_s % 30)))
+      c=$(awk '$6=="__Host-aiploy_csrf"{print $7}' "$J")
+    fi
+    code=$(totp_code "$sec")
+    [ "$try" = 1 ] && code=$(python3 -c "import base64,hashlib,hmac,struct,time,sys; k=base64.b32decode(sys.argv[1]); s=int(time.time())//30+1; d=hmac.new(k,struct.pack('>Q',s),hashlib.sha1).digest(); o=d[-1]&15; print('%06d'%((int.from_bytes(d[o:o+4],'big')&0x7fffffff)%1000000))" "$sec")
+    local out; out=$(req -o /dev/null -w '%{http_code} %{redirect_url}' -X POST -H "Origin: $BASE" --data-urlencode "_csrf=$c" --data-urlencode "code=$code" "$BASE${url##*ai-ploy.$DOMAIN}")
+    case "$out" in *"/hosts/local"*) echo "$out"; return ;; esac
+    c=$(awk '$6=="__Host-aiploy_csrf"{print $7}' "$J")
+  done
+  echo "$out"
+}
 form(){ # form URL key=value … -> posts the form with the CSRF token and the right Origin
   local url=$1; shift
   local args=(--data-urlencode "_csrf=$(csrf)")
@@ -60,8 +105,9 @@ login_referer(){ # like login, but without an Origin header and with the same-or
   req -o /dev/null "$BASE/login"
   : > "$D/page"
   local c; c=$(awk '$6=="__Host-aiploy_csrf"{print $7}' "$J")
-  req -o /dev/null -w '%{http_code} %{redirect_url}' -X POST -H "Referer: $BASE/login" --data-urlencode "_csrf=$c" \
-    --data-urlencode "username=$USER_NAME" --data-urlencode "password=$1" "$BASE/login"
+  local out; out=$(req -o /dev/null -w '%{http_code} %{redirect_url}' -X POST -H "Referer: $BASE/login" --data-urlencode "_csrf=$c" \
+    --data-urlencode "username=$USER_NAME" --data-urlencode "password=$1" "$BASE/login")
+  case "$out" in *"/login/totp"*) finish_totp "${out#* }" ;; *) echo "$out" ;; esac
 }
 logout(){ # ends the session (needs a rendered page for the session's CSRF token)
   page "$BASE/account" >/dev/null
@@ -72,8 +118,9 @@ login(){ # password -> code (fetches a fresh pre-session token first; the caller
   req -o /dev/null "$BASE/login"
   : > "$D/page"
   local c; c=$(awk '$6=="__Host-aiploy_csrf"{print $7}' "$J")
-  req -o "$D/page" -w '%{http_code} %{redirect_url}' -X POST -H "Origin: $BASE" --data-urlencode "_csrf=$c" \
-    --data-urlencode "username=$USER_NAME" --data-urlencode "password=$1" "$BASE/login"
+  local out; out=$(req -o "$D/page" -w '%{http_code} %{redirect_url}' -X POST -H "Origin: $BASE" --data-urlencode "_csrf=$c" \
+    --data-urlencode "username=$USER_NAME" --data-urlencode "password=$1" "$BASE/login")
+  case "$out" in *"/login/totp"*) finish_totp "${out#* }" ;; *) echo "$out" ;; esac
 }
 
 # The login limits count per calendar minute: a run right after another
@@ -194,12 +241,18 @@ C=$(login "$NEWPW"); expect "$C" "200 " "correct password refused while the acco
 grep -q "Anmeldung fehlgeschlagen" "$D/page" && ok "lockout shows the generic message" || bad "lockout message differs"
 CODE=$(aiployd operator setup-code | awk '/^dsc_/{print $1}')
 [ -n "$CODE" ] && ok "setup code minted on the host" || bad "no setup code"
-C=$(form "$BASE/setup" "code=$CODE" "username=$USER_NAME" "password=$NEWPW"); expect "$C" "303 $BASE/hosts/local" "password reset with the setup code while locked"
+C=$(form "$BASE/setup" "code=$CODE" "username=$USER_NAME" "password=$NEWPW")
+case "$C" in *"/login/totp-setup"*) C=$(finish_totp "${C#* }") ;; esac
+expect "$C" "303 $BASE/hosts/local" "password reset with the setup code while locked (TOTP re-enrolled)"
 # The reset logs in (a fresh session): the lockout does not outlive it.
 C=$(req -o /dev/null -w '%{http_code}' "$BASE/account"); expect "$C" 200 "logged in right after the reset (the lockout was cleared)"
 logout
+# The per-address limit counts every auth POST (login, TOTP step, setup):
+# start the following attempts in a fresh minute.
+sleep 62
 C=$(login "$NEWPW"); expect "$C" "303 $BASE/hosts/local" "login with the reset password"
 logout
+sleep 62
 # Single use: the same code is refused with a fresh pre-session token.
 req -o /dev/null "$BASE/login"
 CS=$(awk '$6=="__Host-aiploy_csrf"{print $7}' "$J")

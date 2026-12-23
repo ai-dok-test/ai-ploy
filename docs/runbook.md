@@ -485,76 +485,38 @@ SHA-256 fingerprint with the one the installer printed:
   certificate → CA certificate.
 - Windows/macOS/Linux: import into the system trust store.
 
-### Public operation with a browser certificate
+### Dashboard sign-in with TOTP (phase E)
 
-**iPhone/iPad: use Safari.** Chrome for iOS does not present client
-certificates — the dashboard site then fails with
-`ERR_SSL_CLIENT_CERT_AUTH_NEEDED` although the certificate is installed
-(operator report of 2026-12-23; the enrolled certificate was valid on the
-platform). Safari asks on the first visit which certificate to use; choose
-the imported one. On Android and on desktop, Chrome works.
+No browser certificate is needed any more — on any device and any browser
+(iPhone/iPad included, no Safari workaround). The sign-in is password plus a
+TOTP code from an authenticator app (Bitwarden, KeePassXC, Vaultwarden and any
+RFC 6238 app). Per device: install the platform root (above), open
+`https://ai-ploy.<domain>/`, sign in. The account is created with the one-time
+setup code from the host; the first login then shows the TOTP secret (base32
+text and `otpauth://` URI) once — enter it into the authenticator and confirm
+with the first code. Re-enrollment is on the account page (current password
+required). **Lost authenticator:** mint a new setup code on the host
+(`aiployd operator setup-code`) — the reset sets a new password and clears the
+TOTP seed, the next login enrolls afresh. `aiployd operator set` clears the
+seed the same way.
 
-The platform issues the operator's browser certificate itself and hands it
-out as a ready PKCS#12 file — **no command runs on the operator's machine**.
-The flow (the installer prints the URLs; the dashboard page „Token & mTLS"
-offers the same steps later):
+Cleanup after the upgrade: browser certificates and the dedicated `browser`
+token issued before phase E stay in the database but are no longer needed.
+Revoke them by hand when convenient: `aiploy mtls revoke <serial>` for each
+browser certificate on the mTLS page, then revoke the `browser` token. (The
+enroll host now serves only agent enrollment; `aiploy mtls export-p12` is
+gone.)
 
-1. **Wurzel installieren** — `http://ca.<domain>/root.cer` (see above).
-2. **Zertifikat holen** — for the very first device open
-   `https://enroll.<domain>/` and use the **one-time enrollment token** the
-   installer printed (single use, 24 h via the installer, 60 minutes default
-   via the dashboard). Enter a device name and an import password; the page
-   answers with `aiploy-browser-<name>-<date>.p12`. Every further device
-   downloads its certificate directly on the dashboard page
-   `/hosts/local/mtls` („Browser-Zertifikat erstellen").
-3. **Import** — the bundle carries key and certificate together in the
-   encryption the importers accept (PBE-SHA1-3DES with a SHA-1 MAC — the
-   OpenSSL 3 default AES-256/PBKDF2 is refused by iOS, iPadOS, older macOS
-   and older Windows with "ungültiges Profil" or a wrong-password message):
-   - macOS/iOS/iPadOS: open the file, then Settings → Profile Downloaded → Install
-   - Windows: double click → install in the personal certificate store; Chrome and Edge use it
-   - Firefox: Settings → Privacy & Security → Certificates → View Certificates → Import
-   - Linux/Chrome: Settings → Privacy and security → Security → Manage certificates → Import
-4. **Dashboard** — `https://ai-ploy.<domain>/` (with `exposure: public` the
-   site asks for the client certificate, then the password).
-
-Decisions: browser certificates live **one year**, are **revocable** any time
-on the mTLS page („Widerrufen", effective at the next application check, like
-every client certificate), and belong to a dedicated operator token named
-`browser` that the platform creates once and keeps — **a password reset does
-not rotate that token** (otherwise a reset would kill every browser
-certificate and lock the operator out). The platform keeps neither the import
-password nor the bundle; the bundle is a transport file protected by the
-import password and is deleted right after the import. A `.crt` file alone is
-not enough — the browser needs key and certificate together.
-
-**Ohne Browser (Agent-Maschinen, Notfall):** the CLI path stays for agent
-machines. Mint an enrollment token for the machine's token (dashboard or
-`aiploy mtls enroll-token`), then enroll with
-`aiploy mtls enroll --enroll-token-file <file>` (writes `config.crt`,
-`config.key` next to the client configuration). Only as the emergency path
-for a browser — for example when the enroll page is unreachable — build the
-bundle by hand, with these algorithms:
-
-```bash
-# the import password in a file only you can read (at least four characters;
-# iOS and Windows refuse a bundle without a password)
-umask 077; printf '%s\n' 'the-import-password' > ~/.aiploy-p12-pass
-aiploy mtls export-p12 --password-file ~/.aiploy-p12-pass   # writes dashboard.p12 (0600)
-rm ~/.aiploy-p12-pass
-# or directly with openssl — the OpenSSL 3 default encryption is refused by
-# iOS, iPadOS, older macOS and older Windows ("ungültiges Profil")
-openssl pkcs12 -export -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 \
-  -out dashboard.p12 -inkey ~/.config/aiploy/config.key -in ~/.config/aiploy/config.crt
-# import dashboard.p12 in the browser or the system key store (certificates →
-# personal), then delete the bundle and the password file
-```
+**Agent machines:** mint token + enrollment token together on the dashboard
+page „Token & mTLS" („Agent einrichten (ein Schritt)"), save the shown setup
+file (mode 0600), and run the agent installer with `--setup-file <file>` — or
+enroll by hand with `aiploy mtls enroll --enroll-token-file <file>` (or
+`AIPLOY_ENROLL_TOKEN`).
 
 The guarded switch refuses `exposure: public` until at least one client
-certificate is enrolled (`409 client_certificate_missing`) — with the browser
-flow the first certificate comes from the enroll page or the dashboard
-download, so that needs no terminal either. ACME stays HTTP-01 only and
-untested until a real domain exists.
+certificate is enrolled (`409 client_certificate_missing`) — enroll an agent
+first (dashboard „Token & mTLS" → „Agent einrichten"). ACME stays HTTP-01
+only and untested until a real domain exists.
 
 ### Troubleshooting: "Caddy admin socket fehlt"
 
