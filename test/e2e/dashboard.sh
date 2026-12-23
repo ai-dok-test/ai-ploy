@@ -277,6 +277,9 @@ C=$(login "$NEWPW"); expect "$C" "200 " "correct password refused while the acco
 grep -q "Anmeldung fehlgeschlagen" "$D/page" && ok "lockout shows the generic message" || bad "lockout message differs"
 CODE=$(aiployd operator setup-code | awk '/^dsc_/{print $1}')
 [ -n "$CODE" ] && ok "setup code minted on the host" || bad "no setup code"
+# The setup form carries its own pre-session token: load the page first
+# (since phase E every form has its own CSRF cookie).
+req -o "$D/page" "$BASE/setup" >/dev/null
 C=$(form "$BASE/setup" "code=$CODE" "username=$USER_NAME" "password=$NEWPW")
 case "$C" in *"/login/totp-setup"*) C=$(finish_totp "${C#* }") ;; esac
 expect "$C" "303 $BASE/hosts/local" "password reset with the setup code while locked (TOTP re-enrolled)"
@@ -290,7 +293,7 @@ C=$(login "$NEWPW"); expect "$C" "303 $BASE/hosts/local" "login with the reset p
 logout
 sleep 62
 # Single use: the same code is refused with a fresh pre-session token.
-req -o /dev/null "$BASE/login"
+req -o "$D/page" "$BASE/setup" >/dev/null
 CS=$(csrfval __Host-aiploy_csrf_setup)
 C=$(req -o /dev/null -w '%{http_code}' -X POST -H "Origin: $BASE" --data-urlencode "_csrf=$CS" --data-urlencode "code=$CODE" --data-urlencode "username=$USER_NAME" --data-urlencode "password=$NEWPW" "$BASE/setup"); expect "$C" 401 "the setup code cannot be used twice"
 
