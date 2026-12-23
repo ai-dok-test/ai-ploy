@@ -123,6 +123,21 @@ login(){ # password -> code (fetches a fresh pre-session token first; the caller
   case "$out" in *"/login/totp"*) finish_totp "${out#* }" ;; *) echo "$out" ;; esac
 }
 
+# Phase E: the suite starts from a known account state. `aiployd operator set`
+# sets the password from the password file and clears the TOTP seed (the
+# first login of the suite then enrolls a fresh seed, which the suite reads
+# from the enrollment page — the account may otherwise carry a seed of an
+# earlier run, whose secret the suite does not know).
+if [ -f "$PWFILE" ]; then
+  if command -v aiployd >/dev/null 2>&1; then
+    if aiployd operator set --user "$USER_NAME" --password-file "$PWFILE" >/dev/null 2>&1; then
+      info "account reset: password from the password file, TOTP seed cleared"
+    else
+      info "could not reset the account (aiployd operator set) — the login may fail on an unknown TOTP seed"
+    fi
+  fi
+fi
+
 # The login limits count per calendar minute: a run right after another
 # one would start blocked. Wait for a fresh minute (as full-function.sh
 # does for the write limit).
