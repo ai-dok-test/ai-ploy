@@ -487,6 +487,13 @@ SHA-256 fingerprint with the one the installer printed:
 
 ### Public operation with a browser certificate
 
+**iPhone/iPad: use Safari.** Chrome for iOS does not present client
+certificates — the dashboard site then fails with
+`ERR_SSL_CLIENT_CERT_AUTH_NEEDED` although the certificate is installed
+(operator report of 2026-12-23; the enrolled certificate was valid on the
+platform). Safari asks on the first visit which certificate to use; choose
+the imported one. On Android and on desktop, Chrome works.
+
 The platform issues the operator's browser certificate itself and hands it
 out as a ready PKCS#12 file — **no command runs on the operator's machine**.
 The flow (the installer prints the URLs; the dashboard page „Token & mTLS"
