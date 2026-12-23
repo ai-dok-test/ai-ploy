@@ -2,43 +2,59 @@
 {{define "content"}}
 <h1>Konto</h1>
 <p>Angemeldet als <strong>{{.Username}}</strong>.</p>
-<section>
-  <h2>Zwei-Faktor-Authentifizierung (TOTP)</h2>
-  {{if .Data.TOTPEnrolled}}<p>Status: <strong>aktiv</strong>. Sie werden bei jeder Anmeldung nach einem Code gefragt.</p>{{else}}<p>Status: <strong>nicht eingerichtet</strong>.</p>{{end}}
-  <form method="post" action="/account/totp/enroll">
-    <label>Passwort zur Bestätigung
-      <input type="password" name="totp_password" autocomplete="current-password" required>
-    </label>
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit">Neuen Schlüssel erzeugen</button>
-  </form>
-  <form method="post" action="/account/totp/confirm">
-    <label>Erster Code aus dem Authenticator
-      <input name="code" inputmode="numeric" autocomplete="one-time-code" required>
-    </label>
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit">TOTP aktivieren</button>
-  </form>
-  <p>Geht der Authenticator verloren, richtet ein neuer Einrichtungstoken vom Host (<code>aiployd operator setup-code</code>) die Anmeldung neu ein.</p>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Zwei-Faktor-Authentifizierung (TOTP)</h2>
+  </header>
+  <div class="card-body">
+    {{if .Data.TOTPEnrolled}}<p>Status: <strong>aktiv</strong>. Sie werden bei jeder Anmeldung nach einem Code gefragt.</p>{{else}}<p>Status: <strong>nicht eingerichtet</strong>.</p>{{end}}
+    <form method="post" action="/account/totp/enroll">
+      <div class="field">
+        <label class="field-label" for="totp-password">Passwort zur Bestätigung</label>
+        <input id="totp-password" type="password" name="totp_password" autocomplete="current-password" required>
+      </div>
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <button type="submit">Neuen Schlüssel erzeugen</button>
+    </form>
+    <form method="post" action="/account/totp/confirm">
+      <div class="field">
+        <label class="field-label" for="totp-first-code">Erster Code aus dem Authenticator</label>
+        <input id="totp-first-code" name="code" inputmode="numeric" autocomplete="one-time-code" required>
+      </div>
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <button type="submit">TOTP aktivieren</button>
+    </form>
+    <p class="note">Geht der Authenticator verloren, richtet ein neuer Einrichtungstoken vom Host (<code>aiployd operator setup-code</code>) die Anmeldung neu ein.</p>
+  </div>
 </section>
-<section>
-  <h2>Passwort ändern</h2>
-  <form method="post" action="/account/password">
-    <label>Altes Passwort
-      <input type="password" name="old_password" autocomplete="current-password" required>
-    </label>
-    <label>Neues Passwort
-      <input type="password" name="new_password" autocomplete="new-password" minlength="12" required>
-    </label>
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit" class="primary">Passwort ändern</button>
-  </form>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Passwort ändern</h2>
+  </header>
+  <div class="card-body">
+    <form method="post" action="/account/password">
+      <div class="field">
+        <label class="field-label" for="old-password">Altes Passwort</label>
+        <input id="old-password" type="password" name="old_password" autocomplete="current-password" required>
+      </div>
+      <div class="field">
+        <label class="field-label" for="new-password">Neues Passwort</label>
+        <input id="new-password" type="password" name="new_password" autocomplete="new-password" minlength="12" required>
+      </div>
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <button type="submit" class="primary">Passwort ändern</button>
+    </form>
+  </div>
 </section>
-<section>
-  <h2>Sitzungen</h2>
-  <form method="post" action="/account/logout-all">
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit">Überall abmelden</button>
-  </form>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Sitzungen</h2>
+  </header>
+  <div class="card-body">
+    <form method="post" action="/account/logout-all">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <button type="submit">Überall abmelden</button>
+    </form>
+  </div>
 </section>
 {{end}}

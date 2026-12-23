@@ -5,21 +5,25 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Einrichtung – ai-ploy</title>
 <link rel="stylesheet" href="{{asset "static.css"}}">
+<link rel="stylesheet" href="{{asset "components.css"}}">
 </head>
-<body class="narrow">
-<h1>ai-ploy</h1>
+<body class="narrow auth">
+<div class="card auth-card">
+<h1 class="auth-brand">ai-ploy</h1>
 {{template "flash" .}}
 {{if .Message}}<p class="flash error">{{.Message}}</p>{{end}}
 {{if .Reset}}
 <h2>Passwort zurücksetzen</h2>
 <p>Der Benutzername bleibt unverändert: <strong>{{.Username}}</strong></p>
 <form method="post" action="/setup">
-  <label>Setup-Code
-    <input name="code" autocomplete="off" spellcheck="false" required>
-  </label>
-  <label>Neues Passwort
-    <input type="password" name="password" autocomplete="new-password" minlength="12" required>
-  </label>
+  <div class="field">
+    <label class="field-label" for="setup-code">Setup-Code</label>
+    <input id="setup-code" name="code" autocomplete="off" spellcheck="false" required>
+  </div>
+  <div class="field">
+    <label class="field-label" for="setup-password">Neues Passwort</label>
+    <input id="setup-password" type="password" name="password" autocomplete="new-password" minlength="12" required>
+  </div>
   <input type="hidden" name="username" value="{{.Username}}">
   <input type="hidden" name="_csrf" value="{{.CSRF}}">
   <button type="submit" class="primary">Passwort setzen</button>
@@ -29,19 +33,23 @@
 <h2>Ersteinrichtung</h2>
 <p>Der Setup-Code kommt vom Host-Installer oder von <code>aiployd operator setup-code</code>. Er ist einmal benutzbar.</p>
 <form method="post" action="/setup">
-  <label>Setup-Code
-    <input name="code" autocomplete="off" spellcheck="false" required>
-  </label>
-  <label>Benutzername
-    <input name="username" autocomplete="username" required>
-  </label>
-  <label>Passwort
-    <input type="password" name="password" autocomplete="new-password" minlength="12" required>
-  </label>
+  <div class="field">
+    <label class="field-label" for="setup-code">Setup-Code</label>
+    <input id="setup-code" name="code" autocomplete="off" spellcheck="false" required>
+  </div>
+  <div class="field">
+    <label class="field-label" for="setup-username">Benutzername</label>
+    <input id="setup-username" name="username" autocomplete="username" required>
+  </div>
+  <div class="field">
+    <label class="field-label" for="setup-password">Passwort</label>
+    <input id="setup-password" type="password" name="password" autocomplete="new-password" minlength="12" required>
+  </div>
   <input type="hidden" name="_csrf" value="{{.CSRF}}">
   <button type="submit" class="primary">Einrichten</button>
 </form>
 <p class="note"><a href="/login">Zurück zur Anmeldung</a></p>
 {{end}}
+</div>
 </body>
 </html>

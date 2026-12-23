@@ -8,9 +8,11 @@ Basis: `docs/intent/dashboard.md` (the operable operator panel — unchanged by 
 plan), `docs/adr/0002-rootless-docker.md` (format of an ADR), the code in
 `internal/dashboard/` (templates, assets, tests).
 
-**Status 2026-12-23: planned, not started.** The implementation runs as five commits
-(C1–C5), each revertible on its own and green on its own. No release is published
-without the operator's go-ahead.
+**Status 2026-12-23: implemented** (C1–C5, one commit each, every commit green and
+revertible on its own). The implementation followed this plan; the deviations are
+recorded in the commit messages and in `docs/spec/07-dashboard.md` §3.1 (the tab
+fallback, the class vocabulary and the state of the implementation). No release is
+published without the operator's go-ahead.
 
 ---
 

@@ -231,7 +231,7 @@ func shortSHA(sha string) string {
 	return sha
 }
 
-// stateClass maps a state to a badge class (styled in pages-a.css; without
+// stateClass maps a state to a badge class (styled in static.css; without
 // it the plain badge shows).
 func stateClass(state string) string {
 	switch state {

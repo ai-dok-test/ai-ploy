@@ -5,21 +5,26 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Anmeldung – ai-ploy</title>
 <link rel="stylesheet" href="{{asset "static.css"}}">
+<link rel="stylesheet" href="{{asset "components.css"}}">
 </head>
-<body class="narrow">
-<h1>ai-ploy</h1>
+<body class="narrow auth">
+<div class="card auth-card">
+<h1 class="auth-brand">ai-ploy</h1>
 {{template "flash" .}}
 {{if .Message}}<p class="flash error">{{.Message}}</p>{{end}}
 <form method="post" action="/login">
-  <label>Benutzername
-    <input name="username" autocomplete="username" required>
-  </label>
-  <label>Passwort
-    <input type="password" name="password" autocomplete="current-password" required>
-  </label>
+  <div class="field">
+    <label class="field-label" for="login-username">Benutzername</label>
+    <input id="login-username" name="username" autocomplete="username" required>
+  </div>
+  <div class="field">
+    <label class="field-label" for="login-password">Passwort</label>
+    <input id="login-password" type="password" name="password" autocomplete="current-password" required>
+  </div>
   <input type="hidden" name="_csrf" value="{{.CSRF}}">
   <button type="submit" class="primary">Anmelden</button>
 </form>
 <p class="note">Ersteinrichtung oder Passwort zurücksetzen: <a href="/setup">Setup-Code vom Host verwenden</a> (der Code kommt aus der Installer-Ausgabe oder von <code>aiployd operator setup-code</code>).</p>
+</div>
 </body>
 </html>

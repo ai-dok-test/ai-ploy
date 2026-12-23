@@ -16,7 +16,7 @@ import (
 //go:embed templates
 var templatesFS embed.FS
 
-//go:embed assets/static.css assets/components.css assets/app.js assets/pages-a.css assets/pages-b.css
+//go:embed assets/static.css assets/components.css assets/app.js
 var assetsFS embed.FS
 
 // templateRoot is the templates tree without its directory prefix.

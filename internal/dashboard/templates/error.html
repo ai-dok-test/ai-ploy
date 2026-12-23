@@ -5,10 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.Title}} – ai-ploy</title>
 <link rel="stylesheet" href="{{asset "static.css"}}">
+<link rel="stylesheet" href="{{asset "components.css"}}">
 </head>
-<body class="narrow">
+<body class="narrow auth">
+<div class="card auth-card">
 <h1>{{.Title}}</h1>
 <p class="flash error">{{.Message}}</p>
 <p><a href="/login">Zur Anmeldung</a></p>
+</div>
 </body>
 </html>

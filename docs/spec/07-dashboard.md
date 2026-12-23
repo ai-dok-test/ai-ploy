@@ -169,7 +169,7 @@ The surface is one design system in the shadcn language, hand-written in CSS
   |---|---|---|
   | Row actions | `<details>` menu with `aria-expanded`, Escape, click outside, arrow keys, focus return | the `<details>` opens natively |
   | Confirmation | native `<dialog>` with `showModal()` (focus trap, Escape, focus return) | a `<noscript>` block renders the same form |
-  | Tabs | ARIA `tablist`/`tab`/`tabpanel` with roving tabindex and arrow keys; the active tab comes from `?tab=` (server side) | all panels are visible, the content is complete |
+  | Tabs | ARIA `tablist`/`tab`/`tabpanel` with roving tabindex and arrow keys; the active tab comes from `?tab=` (server side); an unknown value falls back to the first tab | all panels are visible, the content is complete |
   | Messages | the flash box is lifted into a toast layer (`role="status"`, `aria-live="polite"`, auto-dismiss, close button) | the flash box stays in place |
 
 - **Semantics.** The redesign changes markup and the interaction shell only. The form
@@ -177,6 +177,13 @@ The surface is one design system in the shadcn language, hand-written in CSS
   URLs are taken over unchanged; the destructive actions keep `class="danger"`, the
   header cells keep `scope="col"`, the focusable scroll regions keep `tabindex="0"` and
   `role="region"`.
+- **State of the implementation (2026-12-23).** The redesign is delivered in five
+  commits (C1 design system and shell, C2 project and environment, C3 production, hosts,
+  logs, metrics and audit, C4 setup pages, C5 account, authentication and cleanup), each
+  revertible on its own. The two stylesheets of the old layout (`pages-a.css`,
+  `pages-b.css`) are gone; their classes live in `static.css` and `components.css`. The
+  `?tab=` parameter is read by the layout (`PageData.Tab`) and validated by the page
+  against its own tab names.
 - After a refused action the non-secret inputs are preserved on the server (shown
   once on the redirect target) so a correction does not start from an empty form;
   passwords and tokens are never preserved. The layout shows a breadcrumb trail, the

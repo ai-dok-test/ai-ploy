@@ -5,9 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Authenticator einrichten – ai-ploy</title>
 <link rel="stylesheet" href="{{asset "static.css"}}">
+<link rel="stylesheet" href="{{asset "components.css"}}">
 </head>
-<body class="narrow">
-<h1>ai-ploy</h1>
+<body class="narrow auth">
+<div class="card auth-card">
+<h1 class="auth-brand">ai-ploy</h1>
 {{template "flash" .}}
 {{if .Message}}<p class="flash error">{{.Message}}</p>{{end}}
 <p>Richten Sie einen Authenticator ein (z.&nbsp;B. Bitwarden, KeePassXC oder Vaultwarden): scannen Sie den QR-Code oder geben Sie den Schlüssel manuell ein. Bewahren Sie den Schlüssel sicher auf — ohne ihn brauchen Sie einen neuen Einrichtungstoken vom Host.</p>
@@ -15,11 +17,13 @@
 <p>Schlüssel (Base32): <strong>{{.TOTPSecret}}</strong></p>
 <p>URI: <code>{{.TOTPURI}}</code></p>
 <form method="post" action="/login/totp-setup">
-  <label>Code aus dem Authenticator
-    <input name="code" inputmode="numeric" autocomplete="one-time-code" required>
-  </label>
+  <div class="field">
+    <label class="field-label" for="totp-setup-code">Code aus dem Authenticator</label>
+    <input id="totp-setup-code" name="code" inputmode="numeric" autocomplete="one-time-code" required>
+  </div>
   <input type="hidden" name="_csrf" value="{{.CSRF}}">
   <button type="submit" class="primary">Aktivieren und anmelden</button>
 </form>
+</div>
 </body>
 </html>

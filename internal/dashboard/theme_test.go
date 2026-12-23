@@ -168,7 +168,7 @@ func TestAssetsAreVersionedAndStillServed(t *testing.T) {
 		t.Errorf("versioned stylesheet: %d %q", st, hdr.Get("Content-Type"))
 	}
 	// Every embedded asset has its own version; an unknown name stays plain.
-	for _, name := range []string{"static.css", "components.css", "pages-a.css", "pages-b.css", "app.js"} {
+	for _, name := range []string{"static.css", "components.css", "app.js"} {
 		if assetVersions[name] == "" {
 			t.Errorf("%s has no version", name)
 		}
@@ -198,7 +198,7 @@ var (
 	tokenLine = regexp.MustCompile(`^(--[a-z0-9-]+):\s*(#[0-9a-fA-F]{6});$`)
 )
 
-var stylesheets = []string{"static.css", "components.css", "pages-a.css", "pages-b.css"}
+var stylesheets = []string{"static.css", "components.css"}
 
 // TestColorsOnlyInTokenDeclarations: no colour literal outside the token
 // blocks — not in a stylesheet rule, not in a template, not in Go code.
