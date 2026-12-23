@@ -2,53 +2,71 @@
 {{define "content"}}
 <h1>Audit-Log</h1>
 
-<form method="get" action="/hosts/{{.HostID}}/audit">
-  <label>Action (exakt)
-    <input name="action" value="{{.Data.Action}}" maxlength="200">
-  </label>
-  <label>Resource (Präfix)
-    <input name="resource" value="{{.Data.Resource}}" maxlength="200">
-  </label>
-  <label>Von (RFC 3339)
-    <input name="from" value="{{.Data.From}}" maxlength="40">
-  </label>
-  <label>Bis (RFC 3339)
-    <input name="to" value="{{.Data.To}}" maxlength="40">
-  </label>
-  <button type="submit" class="primary">Filtern</button>
-</form>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Filter</h2>
+  </header>
+  <div class="card-body">
+    <form method="get" action="/hosts/{{.HostID}}/audit">
+      <div class="field">
+        <label class="field-label" for="audit-action">Action (exakt)</label>
+        <input id="audit-action" name="action" value="{{.Data.Action}}" maxlength="200">
+      </div>
+      <div class="field">
+        <label class="field-label" for="audit-resource">Resource (Präfix)</label>
+        <input id="audit-resource" name="resource" value="{{.Data.Resource}}" maxlength="200">
+      </div>
+      <div class="field">
+        <label class="field-label" for="audit-from">Von (RFC 3339)</label>
+        <input id="audit-from" name="from" value="{{.Data.From}}" maxlength="40">
+      </div>
+      <div class="field">
+        <label class="field-label" for="audit-to">Bis (RFC 3339)</label>
+        <input id="audit-to" name="to" value="{{.Data.To}}" maxlength="40">
+      </div>
+      <button type="submit" class="primary">Filtern</button>
+    </form>
+  </div>
+</section>
 
 {{if .Data.FormErr}}<p class="formerror">{{.Data.FormErr}}</p>{{end}}
 
 {{if and (not .Data.FormErr) (not .Data.Err)}}
-<p>
-  <a href="/hosts/{{.HostID}}/audit/download.csv?{{.Data.DownloadQuery}}">CSV</a> ·
-  <a href="/hosts/{{.HostID}}/audit/download.json?{{.Data.DownloadQuery}}">JSON</a>
-</p>
-<div class="table-scroll" tabindex="0" role="region" aria-label="Audit-Einträge">
-<table>
-  <caption>Audit-Einträge</caption>
-  <thead>
-    <tr><th scope="col">ID</th><th scope="col">Zeit</th><th scope="col">Token-ID</th><th scope="col">Action</th><th scope="col">Resource</th><th scope="col">Status</th><th scope="col">IP</th></tr>
-  </thead>
-  <tbody>
-    {{range .Data.Rows}}
-    <tr>
-      <td>{{.ID}}</td>
-      <td>{{.TS}}</td>
-      <td><code>{{.TokenID}}</code></td>
-      <td>{{.Action}}</td>
-      <td>{{.Resource}}</td>
-      <td>{{.Status}}</td>
-      <td>{{.IP}}</td>
-    </tr>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Audit-Einträge</h2>
+    <div class="card-actions">
+      <a href="/hosts/{{.HostID}}/audit/download.csv?{{.Data.DownloadQuery}}">CSV</a> ·
+      <a href="/hosts/{{.HostID}}/audit/download.json?{{.Data.DownloadQuery}}">JSON</a>
+    </div>
+  </header>
+  <div class="card-body">
+    <div class="table-scroll" tabindex="0" role="region" aria-label="Audit-Einträge">
+    <table>
+      <caption>Audit-Einträge</caption>
+      <thead>
+        <tr><th scope="col">ID</th><th scope="col">Zeit</th><th scope="col">Token-ID</th><th scope="col">Action</th><th scope="col">Resource</th><th scope="col">Status</th><th scope="col">IP</th></tr>
+      </thead>
+      <tbody>
+        {{range .Data.Rows}}
+        <tr>
+          <td>{{.ID}}</td>
+          <td>{{.TS}}</td>
+          <td><code>{{.TokenID}}</code></td>
+          <td>{{.Action}}</td>
+          <td>{{.Resource}}</td>
+          <td>{{.Status}}</td>
+          <td>{{.IP}}</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+    </div>
+    {{if .Data.NextAfter}}
+    <p><a href="{{.Data.OlderLink}}">Ältere</a></p>
     {{end}}
-  </tbody>
-</table>
-</div>
-{{if .Data.NextAfter}}
-<p><a href="{{.Data.OlderLink}}">Ältere</a></p>
-{{end}}
+  </div>
+</section>
 {{else if .Data.Err}}
 <p class="note">{{.Data.Err}}</p>
 {{end}}

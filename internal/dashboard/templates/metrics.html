@@ -2,29 +2,39 @@
 {{define "content"}}
 <h1>Metriken</h1>
 
-<p>Zeitraum:
-  {{$res := .Data.Resolution}}
-  <a href="/hosts/{{.HostID}}/metrics?range=24h&amp;resolution={{$res}}">24 Stunden</a> ·
-  <a href="/hosts/{{.HostID}}/metrics?range=7d&amp;resolution={{$res}}">7 Tage</a> ·
-  <a href="/hosts/{{.HostID}}/metrics?range=30d&amp;resolution={{$res}}">30 Tage</a> ·
-  <a href="/hosts/{{.HostID}}/metrics?range=90d&amp;resolution={{$res}}">90 Tage</a>
-</p>
-
-<form method="get" action="/hosts/{{.HostID}}/metrics">
-  <label>Von (RFC 3339, leer: aus dem Zeitraum)
-    <input name="from" value="{{.Data.From}}" maxlength="40">
-  </label>
-  <label>Bis (RFC 3339, leer: jetzt)
-    <input name="to" value="{{.Data.To}}" maxlength="40">
-  </label>
-  <label>Auflösung
-    <select name="resolution">
-      <option value="1m" {{if .Data.OneMDisabled}}disabled{{end}} {{if eq .Data.Resolution "1m"}}selected{{end}}>1 Minute</option>
-      <option value="1h" {{if eq .Data.Resolution "1h"}}selected{{end}}>1 Stunde</option>
-    </select>
-  </label>
-  <button type="submit" class="primary">Anzeigen</button>
-</form>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Filter</h2>
+  </header>
+  <div class="card-body">
+    <p>
+      Zeitraum:
+      {{$res := .Data.Resolution}}
+      <a href="/hosts/{{.HostID}}/metrics?range=24h&amp;resolution={{$res}}">24 Stunden</a> ·
+      <a href="/hosts/{{.HostID}}/metrics?range=7d&amp;resolution={{$res}}">7 Tage</a> ·
+      <a href="/hosts/{{.HostID}}/metrics?range=30d&amp;resolution={{$res}}">30 Tage</a> ·
+      <a href="/hosts/{{.HostID}}/metrics?range=90d&amp;resolution={{$res}}">90 Tage</a>
+    </p>
+    <form method="get" action="/hosts/{{.HostID}}/metrics">
+      <div class="field">
+        <label class="field-label" for="metrics-from">Von (RFC 3339, leer: aus dem Zeitraum)</label>
+        <input id="metrics-from" name="from" value="{{.Data.From}}" maxlength="40">
+      </div>
+      <div class="field">
+        <label class="field-label" for="metrics-to">Bis (RFC 3339, leer: jetzt)</label>
+        <input id="metrics-to" name="to" value="{{.Data.To}}" maxlength="40">
+      </div>
+      <div class="field">
+        <label class="field-label" for="metrics-resolution">Auflösung</label>
+        <select id="metrics-resolution" name="resolution">
+          <option value="1m" {{if .Data.OneMDisabled}}disabled{{end}} {{if eq .Data.Resolution "1m"}}selected{{end}}>1 Minute</option>
+          <option value="1h" {{if eq .Data.Resolution "1h"}}selected{{end}}>1 Stunde</option>
+        </select>
+      </div>
+      <button type="submit" class="primary">Anzeigen</button>
+    </form>
+  </div>
+</section>
 
 {{if .Data.FormErr}}<p class="formerror">{{.Data.FormErr}}</p>{{end}}
 
@@ -32,89 +42,134 @@
 {{if .Data.Err}}<p class="note">{{.Data.Err}}</p>{{end}}
 
 {{if .Data.HostNow}}
-<section>
-  <h2>Host aktuell</h2>
-  <div class="table-scroll">
-  <table>
-    <caption>Host aktuell</caption>
-    <thead>
-      <tr><th scope="col">Messgröße</th><th scope="col">Wert</th></tr>
-    </thead>
-    <tbody>
-      {{range .Data.HostNow}}
-      <tr><td>{{.K}}</td><td>{{.V}}</td></tr>
-      {{end}}
-    </tbody>
-  </table>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Host aktuell</h2>
+  </header>
+  <div class="card-body">
+    <div class="table-scroll">
+    <table>
+      <caption>Host aktuell</caption>
+      <thead>
+        <tr><th scope="col">Messgröße</th><th scope="col">Wert</th></tr>
+      </thead>
+      <tbody>
+        {{range .Data.HostNow}}
+        <tr><td>{{.K}}</td><td>{{.V}}</td></tr>
+        {{end}}
+      </tbody>
+    </table>
+    </div>
   </div>
 </section>
 {{end}}
 
-<section>
-  <h2>Host-Verlauf</h2>
-  {{template "svgchart" .Data.HostChart}}
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Host-Verlauf</h2>
+  </header>
+  <div class="card-body">
+    {{template "svgchart" .Data.HostChart}}
+  </div>
 </section>
 
 {{if .Data.EnvCharts}}
-<section>
-  <h2>Umgebungen</h2>
-  {{range .Data.EnvCharts}}
-  <h3>{{.Label}}</h3>
-  <p>Aktuell: CPU {{.CPU}}, RAM {{.Mem}}</p>
-  {{template "svgchart" .Chart}}
-  {{end}}
+<h2 class="section-title">Umgebungen</h2>
+{{range .Data.EnvCharts}}
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">{{.Label}}</h2>
+  </header>
+  <div class="card-body">
+    <p>Aktuell: CPU {{.CPU}}, RAM {{.Mem}}</p>
+    {{template "svgchart" .Chart}}
+  </div>
 </section>
+{{end}}
 {{end}}
 
 {{if .Data.Stats}}
-<section>
-  <h2>Deployments im Zeitraum</h2>
-  <div class="table-scroll">
-  <table>
-    <caption>Deployments im Zeitraum</caption>
-    <thead>
-      <tr><th scope="col">Kennzahl</th><th scope="col">Wert</th></tr>
-    </thead>
-    <tbody>
-      <tr><td>Gesamt</td><td>{{.Data.Stats.Total}}</td></tr>
-      {{range .Data.Stats.ByState}}<tr><td>Status {{.K}}</td><td>{{.V}}</td></tr>{{end}}
-      <tr><td>Dauer p50</td><td>{{.Data.Stats.P50}}</td></tr>
-      <tr><td>Dauer p95</td><td>{{.Data.Stats.P95}}</td></tr>
-      {{range .Data.Stats.Failures}}<tr><td>Fehler {{.K}}</td><td>{{.V}}</td></tr>{{end}}
-    </tbody>
-  </table>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Deployments im Zeitraum</h2>
+  </header>
+  <div class="card-body">
+    <div class="grid grid-3">
+      <div class="stat">
+        <span class="stat-label">Gesamt</span>
+        <span class="stat-value">{{.Data.Stats.Total}}</span>
+      </div>
+      <div class="stat">
+        <span class="stat-label">Dauer p50</span>
+        <span class="stat-value">{{.Data.Stats.P50}}</span>
+      </div>
+      <div class="stat">
+        <span class="stat-label">Dauer p95</span>
+        <span class="stat-value">{{.Data.Stats.P95}}</span>
+      </div>
+    </div>
+    <div class="table-scroll">
+    <table>
+      <caption>Deployments im Zeitraum</caption>
+      <thead>
+        <tr><th scope="col">Kennzahl</th><th scope="col">Wert</th></tr>
+      </thead>
+      <tbody>
+        {{range .Data.Stats.ByState}}<tr><td>Status {{.K}}</td><td>{{.V}}</td></tr>{{end}}
+        {{range .Data.Stats.Failures}}<tr><td>Fehler {{.K}}</td><td>{{.V}}</td></tr>{{end}}
+      </tbody>
+    </table>
+    </div>
   </div>
-  <h3>Pro Tag</h3>
-  <div class="table-scroll">
-  <table>
-    <caption>Deployments pro Tag</caption>
-    <thead>
-      <tr><th scope="col">Tag</th><th scope="col">Deployments</th></tr>
-    </thead>
-    <tbody>
-      {{range .Data.Stats.PerDay}}<tr><td>{{.K}}</td><td>{{.V}}</td></tr>{{end}}
-    </tbody>
-  </table>
+</section>
+
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Pro Tag</h2>
+  </header>
+  <div class="card-body">
+    <div class="table-scroll">
+    <table>
+      <caption>Deployments pro Tag</caption>
+      <thead>
+        <tr><th scope="col">Tag</th><th scope="col">Deployments</th></tr>
+      </thead>
+      <tbody>
+        {{range .Data.Stats.PerDay}}<tr><td>{{.K}}</td><td>{{.V}}</td></tr>{{end}}
+      </tbody>
+    </table>
+    </div>
   </div>
-  <h3>Pro Umgebung</h3>
-  <div class="table-scroll">
-  <table>
-    <caption>Deployments pro Umgebung</caption>
-    <thead>
-      <tr><th scope="col">Umgebung</th><th scope="col">Deployments</th></tr>
-    </thead>
-    <tbody>
-      {{range .Data.Stats.PerEnv}}<tr><td>{{.K}}</td><td>{{.V}}</td></tr>{{end}}
-    </tbody>
-  </table>
+</section>
+
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Pro Umgebung</h2>
+  </header>
+  <div class="card-body">
+    <div class="table-scroll">
+    <table>
+      <caption>Deployments pro Umgebung</caption>
+      <thead>
+        <tr><th scope="col">Umgebung</th><th scope="col">Deployments</th></tr>
+      </thead>
+      <tbody>
+        {{range .Data.Stats.PerEnv}}<tr><td>{{.K}}</td><td>{{.V}}</td></tr>{{end}}
+      </tbody>
+    </table>
+    </div>
   </div>
 </section>
 {{end}}
 
 {{if .Data.ExportLinks}}
-<section>
-  <h2>Export</h2>
-  <p>{{range .Data.ExportLinks}}<a href="{{.Href}}">{{.Label}}</a> · {{end}}</p>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Export</h2>
+  </header>
+  <div class="card-body">
+    <p>{{range .Data.ExportLinks}}<a href="{{.Href}}">{{.Label}}</a> · {{end}}</p>
+  </div>
 </section>
 {{end}}
 {{end}}

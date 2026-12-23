@@ -142,10 +142,10 @@ func TestTablesAreStructured(t *testing.T) {
 			}
 		}
 	})
-	if tables != 19 {
-		t.Errorf("%d tables in the templates, want 19 (update the count when a table is added or removed)", tables)
+	if tables != 18 {
+		t.Errorf("%d tables in the templates, want 18 (update the count when a table is added or removed)", tables)
 	}
-	if cards != 7 {
+	if cards != 6 {
 		t.Errorf("%d card tables in the templates, want 6", cards)
 	}
 }

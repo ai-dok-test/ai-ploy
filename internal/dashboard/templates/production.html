@@ -4,107 +4,156 @@
 <p class="muted">Host {{.HostID}} · <a href="{{.Data.Base}}">zum Projekt</a>{{if .Data.Exists}} · <a href="{{.Data.EnvPath}}">zur Umgebung</a>{{end}}</p>
 
 {{if not .Data.Exists}}
-<section>
-  <h2>Produktion anlegen</h2>
-  <p class="muted">Für dieses Projekt existiert noch keine Produktionsumgebung. Production wird nie automatisch deployment — der Operator befördert (promotet) stabile Tags (<code>v1.2.3</code>).</p>
-  <form method="post" action="{{.Data.Path}}/create">
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <label>Zugriff
-      <select name="access_mode">
-        {{range .Data.AccessModes}}<option value="{{.Value}}">{{.Label}}</option>{{end}}
-      </select>
-    </label>
-    <label>Passwort (leer: es wird erzeugt und einmal angezeigt) <input type="password" name="access_password" autocomplete="new-password"></label>
-    <button type="submit" class="primary">Anlegen</button>
-  </form>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Produktion anlegen</h2>
+  </header>
+  <div class="card-body">
+    <p class="muted">Für dieses Projekt existiert noch keine Produktionsumgebung. Production wird nie automatisch deployment — der Operator befördert (promotet) stabile Tags (<code>v1.2.3</code>).</p>
+    <form method="post" action="{{.Data.Path}}/create">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <div class="field">
+        <label class="field-label" for="production-access-mode">Zugriff</label>
+        <select id="production-access-mode" name="access_mode">
+          {{range .Data.AccessModes}}<option value="{{.Value}}">{{.Label}}</option>{{end}}
+        </select>
+      </div>
+      <div class="field">
+        <label class="field-label" for="production-access-password">Passwort (leer: es wird erzeugt und einmal angezeigt)</label>
+        <input id="production-access-password" type="password" name="access_password" autocomplete="new-password">
+      </div>
+      <button type="submit" class="primary">Anlegen</button>
+    </form>
+  </div>
 </section>
 {{else}}
 
-<section>
-  <h2>Aktuelle Freigabe</h2>
-  <p>Tag: <code>{{.Data.CurrentTag}}</code> · SHA: <code>{{.Data.CurrentSHA}}</code> · Zustand: <span class="badge {{.Data.StateClass}}">{{.Data.State}}</span>{{if .Data.Slot}} · Slot {{.Data.Slot}}{{end}} · seit {{.Data.CurrentSince}}</p>
-  <p>URL: {{if .Data.URL}}<a href="{{.Data.URL}}">{{.Data.URL}}</a>{{else}}–{{end}}</p>
-  <p>Neuester stabiler Tag: {{if .Data.NewestTag}}<code>{{.Data.NewestTag}}</code> <span class="muted">{{.Data.NewestSHA}}</span>{{else}}–{{end}}{{if .Data.UpdateAvailable}} <span class="badge warn">Update verfügbar</span>{{end}}</p>
-</section>
-
-<section>
-  <h2>Promoten</h2>
-  <form method="post" action="{{.Data.Path}}/promote">
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <label>Tag
-      <select name="tag">
-        {{range .Data.Releases}}<option value="{{.Tag}}">{{.Tag}}</option>{{else}}<option value="">– keine Tags –</option>{{end}}
-      </select>
-    </label>
-    <label>Backup vorher <input type="checkbox" name="backup" checked></label>
-    <button type="submit" class="primary">Promoten</button>
-  </form>
-</section>
-
-<section>
-  <h2>Zurücksetzen</h2>
-  <p class="muted">Nur zu Ständen, die in Production erfolgreich gelaufen sind; die Umgebung bleibt dort bis zum nächsten Promote.</p>
-  <form method="post" action="{{.Data.Path}}/rollback">
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <label>Ziel
-      <select name="to">
-        <option value="previous">previous (letzter erfolgreicher Stand)</option>
-        {{range .Data.Deployments}}<option value="{{.ID}}">{{.ID}} · {{.Ref}} · {{.SHA}}</option>{{end}}
-      </select>
-    </label>
-    <button type="submit" class="primary">Zurücksetzen</button>
-  </form>
-</section>
-
-<section>
-  <h2>Stabile Tags</h2>
-  <div class="table-scroll">
-  <table>
-    <caption>Stabile Tags</caption>
-    <thead>
-      <tr><th scope="col">Tag</th><th scope="col">SHA</th><th scope="col">Erstellt</th></tr>
-    </thead>
-    <tbody>
-      {{range .Data.Releases}}
-      <tr><td><code>{{.Tag}}</code></td><td><code>{{.SHA}}</code></td><td>{{.CreatedAt}}</td></tr>
-      {{else}}<tr><td colspan="3">Keine stabilen Tags gefunden (nicht jedes Repository hat welche — der Aufruf wird übergangen).</td></tr>{{end}}
-    </tbody>
-  </table>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Aktuelle Freigabe</h2>
+    <details class="menu">
+      <summary class="menu-trigger" aria-label="Aktionen der Produktionsumgebung">⋯</summary>
+      <div class="menu-items">
+        <form class="menu-item" method="post" action="{{.Data.Path}}/promote">
+          <input type="hidden" name="_csrf" value="{{.CSRF}}">
+          <label>Tag
+            <select name="tag">
+              {{range .Data.Releases}}<option value="{{.Tag}}">{{.Tag}}</option>{{else}}<option value="">– keine Tags –</option>{{end}}
+            </select>
+          </label>
+          <label>Backup vorher <input type="checkbox" name="backup" checked></label>
+          <button type="submit" class="primary">Promoten</button>
+        </form>
+        <form class="menu-item" method="post" action="{{.Data.Path}}/rollback">
+          <input type="hidden" name="_csrf" value="{{.CSRF}}">
+          <p class="muted">Nur zu Ständen, die in Production erfolgreich gelaufen sind; die Umgebung bleibt dort bis zum nächsten Promote.</p>
+          <label>Ziel
+            <select name="to">
+              <option value="previous">previous (letzter erfolgreicher Stand)</option>
+              {{range .Data.Deployments}}<option value="{{.ID}}">{{.ID}} · {{.Ref}} · {{.SHA}}</option>{{end}}
+            </select>
+          </label>
+          <button type="submit">Zurücksetzen</button>
+        </form>
+      </div>
+    </details>
+  </header>
+  <div class="card-body">
+    <p>Tag: <code>{{.Data.CurrentTag}}</code> · SHA: <code>{{.Data.CurrentSHA}}</code> · Zustand: <span class="badge {{.Data.StateClass}}">{{.Data.State}}</span>{{if .Data.Slot}} · Slot {{.Data.Slot}}{{end}} · seit {{.Data.CurrentSince}}</p>
+    <p>URL: {{if .Data.URL}}<a href="{{.Data.URL}}">{{.Data.URL}}</a>{{else}}–{{end}}</p>
   </div>
 </section>
 
-<section>
-  <h2>Backups</h2>
-  <div class="table-scroll">
-  <table class="cards">
-    <caption>Backups der Produktionsumgebung</caption>
-    <thead>
-      <tr><th scope="col">ID</th><th scope="col">Volume</th><th scope="col">Erstellt</th><th scope="col">Größe</th><th scope="col"></th></tr>
-    </thead>
-    <tbody>
-      {{range .Data.Backups}}
-      <tr>
-        <td data-label="ID"><code>{{.ID}}</code></td>
-        <td data-label="Volume">{{.Volume}}</td>
-        <td data-label="Erstellt">{{.CreatedAt}}</td>
-        <td data-label="Größe">{{.Size}}</td>
-        <td>
-          <form class="inline" method="post" action="{{$.Data.Path}}/backup/restore">
-            <input type="hidden" name="_csrf" value="{{$.CSRF}}">
-            <input type="hidden" name="id" value="{{.ID}}">
-            <label>bestätigen <input type="checkbox" name="confirm"></label>
-            <button type="submit" class="danger">Wiederherstellen</button>
-          </form>
-        </td>
-      </tr>
-      {{else}}<tr><td colspan="5">Keine Backups.</td></tr>{{end}}
-    </tbody>
-  </table>
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Neuester stabiler Tag</h2>
+  </header>
+  <div class="card-body">
+    <p>Neuester stabiler Tag: {{if .Data.NewestTag}}<code>{{.Data.NewestTag}}</code> <span class="muted">{{.Data.NewestSHA}}</span>{{else}}–{{end}}{{if .Data.UpdateAvailable}} <span class="badge warn">Update verfügbar</span>{{end}}</p>
   </div>
-  <form method="post" action="{{.Data.Path}}/backup">
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit" class="primary">Backup erstellen</button>
-  </form>
+</section>
+
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Stabile Tags</h2>
+  </header>
+  <div class="card-body">
+    <div class="table-scroll">
+    <table>
+      <caption>Stabile Tags</caption>
+      <thead>
+        <tr><th scope="col">Tag</th><th scope="col">SHA</th><th scope="col">Erstellt</th></tr>
+      </thead>
+      <tbody>
+        {{range .Data.Releases}}
+        <tr><td><code>{{.Tag}}</code></td><td><code>{{.SHA}}</code></td><td>{{.CreatedAt}}</td></tr>
+        {{else}}<tr><td colspan="3">Keine stabilen Tags gefunden (nicht jedes Repository hat welche — der Aufruf wird übergangen).</td></tr>{{end}}
+      </tbody>
+    </table>
+    </div>
+  </div>
+</section>
+
+<section class="card">
+  <header class="card-header">
+    <h2 class="card-title">Backups</h2>
+  </header>
+  <div class="card-body">
+    <div class="table-scroll">
+    <table class="cards">
+      <caption>Backups der Produktionsumgebung</caption>
+      <thead>
+        <tr><th scope="col">ID</th><th scope="col">Volume</th><th scope="col">Erstellt</th><th scope="col">Größe</th><th scope="col"></th></tr>
+      </thead>
+      <tbody>
+        {{range .Data.Backups}}
+        <tr>
+          <td data-label="ID"><code>{{.ID}}</code></td>
+          <td data-label="Volume">{{.Volume}}</td>
+          <td data-label="Erstellt">{{.CreatedAt}}</td>
+          <td data-label="Größe">{{.Size}}</td>
+          <td>
+            <button type="button" class="danger" data-dialog-open="backup-{{.ID}}">Wiederherstellen</button>
+            <noscript>
+              <form class="inline" method="post" action="{{$.Data.Path}}/backup/restore">
+                <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+                <input type="hidden" name="id" value="{{.ID}}">
+                <label>bestätigen <input type="checkbox" name="confirm"></label>
+                <button type="submit" class="danger">Wiederherstellen</button>
+              </form>
+            </noscript>
+          </td>
+        </tr>
+        {{else}}<tr><td colspan="5">Keine Backups.</td></tr>{{end}}
+      </tbody>
+    </table>
+    </div>
+    {{range .Data.Backups}}
+    <dialog class="dialog" id="backup-{{.ID}}">
+      <form method="post" action="{{$.Data.Path}}/backup/restore">
+        <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="id" value="{{.ID}}">
+        <div class="dialog-header">
+          <h3 class="dialog-title">Backup {{.ID}} wiederherstellen</h3>
+        </div>
+        <div class="dialog-body">
+          <p>Das Backup {{.ID}} (Volume {{.Volume}}) ersetzt die Daten der Produktionsumgebung. Der aktuelle Stand geht dabei verloren.</p>
+          <label>bestätigen <input type="checkbox" name="confirm"></label>
+        </div>
+        <div class="dialog-footer">
+          <button type="button" class="outline" data-dialog-close>Abbrechen</button>
+          <button type="submit" class="danger">Wiederherstellen</button>
+        </div>
+      </form>
+    </dialog>
+    {{end}}
+  </div>
+  <div class="card-footer">
+    <form method="post" action="{{.Data.Path}}/backup">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <button type="submit" class="primary">Backup erstellen</button>
+    </form>
+  </div>
 </section>
 {{end}}
 {{end}}

@@ -92,10 +92,18 @@ button.linklike:hover,
 
 .card-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: .75rem;
   padding: .8rem 1rem;
   border-bottom: 1px solid var(--border);
+}
+
+/* A toolbar inside a card header (the filter fields of the log page) must
+   be allowed to shrink, otherwise the header overflows the viewport. */
+.card-header form {
+  min-width: 0;
+  flex: 1 1 12rem;
 }
 
 .card-title {
