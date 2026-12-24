@@ -123,7 +123,9 @@ Runtime-Escape aus dem Container bedeutet Host-Root. Das ist im ADR 0004 festzuh
   (ein Brute-Force gegen `opencode.<domain>` sperrt **nicht** das Dashboard-Konto) und
   **eigenem Session-Scope** (`agentui`) → die Session-Populationen bleiben getrennt.
 - **Das OpenCode-Basic-Auth-Passwort sieht der Browser nie**: Caddy injiziert es als
-  `header_up Authorization "Basic {env.AIPLOY_AGENTUI_BASIC}"`. Der Browser kennt nur das
+  `header_up Authorization "{env.AIPLOY_AGENTUI_BASIC}"` — die Variable enthaelt den vollstaendigen
+  Header-Wert (`Basic <base64>`), ein zusaetzliches `Basic ` davor wuerde das Schema verdoppeln
+  und der Server wuerde mit 401 antworten. Der Browser kennt nur das
   TOTP-Gate.
 
 ---
@@ -455,7 +457,7 @@ https://opencode.<domain>:443 {
             uri /__aiploy/auth
         }
         reverse_proxy 127.0.0.1:4097 {
-            header_up Authorization "Basic {env.AIPLOY_AGENTUI_BASIC}"
+            header_up Authorization "{env.AIPLOY_AGENTUI_BASIC}"
         }
     }
 }

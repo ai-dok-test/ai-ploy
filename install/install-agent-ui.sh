@@ -686,13 +686,37 @@ fi
 
 # --- Caddy-Hinweis ---
 log "Caddy"
+# Der Drop-in muss die EnvironmentFile-Zeile tragen: Caddy liest die
+# Umgebung NUR beim Start (ein Reload liest sie nicht neu) — und ohne die
+# Zeile ist der Basic-Header des OpenCode-Servers leer, alle Aufrufe der
+# WebUI antworten mit 401.
 if [ -f "$CADDY_DROPIN" ] && grep -q 'EnvironmentFile=-/etc/aiploy/agent-ui.env' "$CADDY_DROPIN"; then
   info "the Caddy drop-in $CADDY_DROPIN already contains 'EnvironmentFile=-/etc/aiploy/agent-ui.env'"
-  info "Caddy needs a RESTART (the environment is read at the start, a reload does not re-read it): systemctl restart caddy"
 else
-  warn "the Caddy drop-in $CADDY_DROPIN does not contain 'EnvironmentFile=-/etc/aiploy/agent-ui.env' — add this line under [Service] and restart Caddy:"
-  printf '   [Service]\n   EnvironmentFile=-/etc/aiploy/agent-ui.env\n' >&2
-  printf '   systemctl restart caddy   (ein Reload liest die Umgebung nicht neu)\n' >&2
+  info "the line 'EnvironmentFile=-/etc/aiploy/agent-ui.env' is added to $CADDY_DROPIN"
+  if ! printf 'EnvironmentFile=-/etc/aiploy/agent-ui.env\n' >> "$CADDY_DROPIN"; then
+    die "the Caddy drop-in $CADDY_DROPIN could not be extended — add the line by hand: EnvironmentFile=-/etc/aiploy/agent-ui.env"
+  fi
+fi
+# systemd liest ein geaendertes Drop-in erst nach einem daemon-reload.
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl daemon-reload >/dev/null 2>&1 || warn "systemctl daemon-reload failed — the drop-in is read at the next start of Caddy"
+  if systemctl restart caddy >/dev/null 2>&1; then
+    info "Caddy neu gestartet (die Umgebung wird nur beim Start gelesen)"
+  else
+    warn "Caddy konnte nicht neu gestartet werden — bitte 'systemctl restart caddy' von Hand (die WebUI antwortet bis dahin mit 401)"
+  fi
+  # Pruefen, ob die Variable wirklich im Prozess angekommen ist.
+  CADDY_PID=$(pgrep -x caddy 2>/dev/null | head -1)
+  if [ -n "$CADDY_PID" ] && [ -r "/proc/$CADDY_PID/environ" ]; then
+    if tr '\0' '\n' < "/proc/$CADDY_PID/environ" | grep -q '^AIPLOY_AGENTUI_BASIC='; then
+      info "Caddy kennt AIPLOY_AGENTUI_BASIC (der Basic-Header wird gesetzt)"
+    else
+      warn "Caddy kennt AIPLOY_AGENTUI_BASIC NICHT — die WebUI antwortet mit 401. Ursache: die EnvironmentFile-Zeile fehlt oder Caddy laeuft noch mit dem alten Drop-in (systemctl daemon-reload && systemctl restart caddy)"
+    fi
+  fi
+else
+  warn "kein systemctl — der Caddy-Neustart (fuer die EnvironmentFile) muss von Hand erfolgen"
 fi
 
 echo

@@ -135,7 +135,7 @@ networked apart and published on the loopback only.
   the sign-in.
 - **Caddy.** The block rendered by `aiployd` carries the gate matcher and the
   `forward_auth`; the OpenCode password is injected by Caddy as
-  `header_up Authorization "Basic {env.AIPLOY_AGENTUI_BASIC}"` from the
+  `header_up Authorization "{env.AIPLOY_AGENTUI_BASIC}"` from the
   environment of Caddy — the browser never sees it. The block carries **no**
   `client_auth`: the access is a password and a TOTP code. `aiployd` verifies
   the persisted Caddyfile at start-up (`proxy.VerifyAgentUIRendered`) and

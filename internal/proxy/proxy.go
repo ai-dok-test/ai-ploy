@@ -209,7 +209,13 @@ func RenderGeneration(cfg config.Config, routes []Route, generation string) stri
 			} else {
 				b.WriteString("\t\t\theader_up -X-Aiploy-Proxy-Generation\n")
 			}
-			b.WriteString("\t\t\theader_up Authorization \"Basic {env." + agentUIBasicEnv + "}\"\n")
+			// The Basic header of the OpenCode server comes from the
+			// environment of Caddy (the browser never sees the
+			// password). The variable holds the COMPLETE header value
+			// ("Basic <base64>"), so it is used as it is — a "Basic "
+			// in front of it would double the scheme and the server
+			// would answer 401.
+			b.WriteString("\t\t\theader_up Authorization \"{env." + agentUIBasicEnv + "}\"\n")
 			// The cookies of the gate are the credential of the session:
 			// the container must not receive them. The header_up form with
 			// a regular expression removes them from the Cookie header
@@ -579,7 +585,7 @@ func VerifyAgentUIRendered(caddyfile string, cfg config.Config) error {
 		"uri " + agentUIAuthPath,
 		"reverse_proxy " + cfg.AgentUIUpstream,
 		"reverse_proxy " + cfg.AgentUIListen,
-		"header_up Authorization \"Basic {env." + agentUIBasicEnv + "}\"",
+		"header_up Authorization \"{env." + agentUIBasicEnv + "}\"",
 		"header_up X-Aiploy-Client-Serial {http.request.tls.client.serial}",
 		"header_up X-Aiploy-Client-Fingerprint {http.request.tls.client.fingerprint}",
 		"header_up X-Real-IP {remote_host}",

@@ -39,7 +39,7 @@ func TestRenderAgentUIRoute(t *testing.T) {
 		"uri /__aiploy/auth",
 		"reverse_proxy 127.0.0.1:4097",
 		"reverse_proxy 127.0.0.1:8083",
-		"header_up Authorization \"Basic {env.AIPLOY_AGENTUI_BASIC}\"",
+		"header_up Authorization \"{env.AIPLOY_AGENTUI_BASIC}\"",
 		"header_up X-Real-IP {remote_host}",
 		"header_up X-Aiploy-Client-Serial {http.request.tls.client.serial}",
 		"header_up X-Aiploy-Client-Fingerprint {http.request.tls.client.fingerprint}",
@@ -182,7 +182,7 @@ func TestVerifyAgentUIRendered(t *testing.T) {
 	}
 	// A Basic header with a secret in the file fails (the secret belongs
 	// into the environment of Caddy).
-	withSecret := strings.Replace(good, "header_up Authorization \"Basic {env.AIPLOY_AGENTUI_BASIC}\"",
+	withSecret := strings.Replace(good, "header_up Authorization \"{env.AIPLOY_AGENTUI_BASIC}\"",
 		"header_up Authorization \"Basic b3BlbmNvZGU6c2VjcmV0\"", 1)
 	if err := VerifyAgentUIRendered(withSecret, cfg); err == nil {
 		t.Fatal("an agent-UI block with a literal Basic header must not verify")
