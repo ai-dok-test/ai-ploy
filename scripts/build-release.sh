@@ -6,6 +6,8 @@
 #   aiployd-amd64, aiployd-arm64, aiploy-amd64, aiploy-arm64 (jeweils + .sha256)
 #   install-host.sh, install-agent.sh, firewall.sh, aiploy-firewall.service/.timer
 #   aiploy-state-backup.sh, aiploy-state-backup.service/.timer
+#   install-agent-ui.sh, agent-ui-compose.yaml, agent-ui-Dockerfile,
+#   agent-ui-entrypoint.sh (Agent-UI, optional)
 #   SHA256SUMS over ALL assets (first line: "# aiploy-release: <version>").
 # The manifest is signed afterwards with scripts/sign-release.sh (C2).
 set -euo pipefail
@@ -43,6 +45,18 @@ cp install/install-host.sh install/install-agent.sh install/firewall.sh \
 cp install/agents-snippet.md "$OUT/agents-snippet.md"
 cp install/skills/aiploy/SKILL.md "$OUT/aiploy-skill.md"
 cp install/orchestrator-append.md "$OUT/orchestrator-append.md"
+# Agent-UI assets (plan section 9.1): the installer plus the container files.
+# They are ordinary release assets — SHA256SUMS covers every file in the
+# directory (no second manifest mechanism). A missing source is a hard error:
+# a release without the agent-UI installer is incomplete.
+agent_ui_src="install/install-agent-ui.sh install/agent-ui/compose.yaml install/agent-ui/Dockerfile install/agent-ui/entrypoint.sh"
+for f in $agent_ui_src; do
+  [ -f "$f" ] || { echo "missing release source: $f" >&2; exit 1; }
+done
+cp install/install-agent-ui.sh "$OUT/install-agent-ui.sh"
+cp install/agent-ui/compose.yaml "$OUT/agent-ui-compose.yaml"
+cp install/agent-ui/Dockerfile "$OUT/agent-ui-Dockerfile"
+cp install/agent-ui/entrypoint.sh "$OUT/agent-ui-entrypoint.sh"
 # Per-binary checksums stay (legacy releases rely on them; the signed path
 # treats them as ordinary assets covered by the manifest).
 for f in aiployd-amd64 aiployd-arm64 aiploy-amd64 aiploy-arm64; do

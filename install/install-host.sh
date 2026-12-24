@@ -1095,6 +1095,10 @@ ExecStart=
 ExecStart=/usr/bin/caddy run --environ --config /var/lib/aiploy/caddy/Caddyfile
 ExecReload=
 ExecReload=/usr/bin/caddy reload --config /var/lib/aiploy/caddy/Caddyfile --force
+# Agent-UI (optional): the file is written by install/install-agent-ui.sh
+# (OPENCODE_PASSWORD, AIPLOY_AGENTUI_BASIC). The leading "-" keeps Caddy
+# starting when the agent-UI is not installed.
+EnvironmentFile=-/etc/aiploy/agent-ui.env
 DROPIN
 fi
 

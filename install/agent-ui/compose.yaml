@@ -1,0 +1,52 @@
+# Agent-UI: OpenCode + OMOS als Container auf dem Hosting-Host
+# (Plan docs/plan/agent-ui.md §4.2, Härtungsliste §3.2).
+#
+# Der Container kennt keinen Host-Pfad und keinen Docker-Socket; der
+# einzige Weg in die WebUI ist Caddy auf 127.0.0.1:4097.
+name: aiploy-agent-ui
+services:
+  opencode:
+    image: aiploy-agent-ui:latest          # lokal gebaut, nicht aus einer Registry
+    container_name: aiploy-agent-ui
+    hostname: agent-ui
+    restart: unless-stopped
+    init: true
+    user: "1000:1000"
+    working_dir: /workspace
+    environment:
+      HOME: /home/opencode
+    env_file:
+      - /etc/aiploy/agent-ui.env            # OPENCODE_PASSWORD, AIPLOY_PRESET (0600 root)
+    ports:
+      - "127.0.0.1:4097:4096"               # nur Loopback: Caddy ist der einzige Weg hinein
+    volumes:
+      - aiploy-agent-ui-data:/home/opencode/.local/share/opencode   # DB + Sessions
+      - aiploy-agent-ui-config:/home/opencode/.config/opencode      # opencode.json, OMOS, Skills
+      - aiploy-agent-ui-work:/workspace                            # Repos des Agenten
+      - aiploy-agent-ui-secrets:/home/opencode/.config/aiploy:ro    # config.json, ca.crt (nur lesbar)
+    networks:
+      - agent
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+      - /home/opencode/.cache:mode=0700,uid=1000,gid=1000
+    pids_limit: 512
+    mem_limit: 4g
+    cpus: 2.0
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+networks:
+  agent:
+    name: aiploy-agent-ui
+    ipam:
+      driver: default
+      config:
+        - subnet: 10.99.0.0/24            # außerhalb des gepinnten Pools 172.16.0.0/12
+volumes:
+  aiploy-agent-ui-data:
+  aiploy-agent-ui-config:
+  aiploy-agent-ui-work:
+  aiploy-agent-ui-secrets:

@@ -161,6 +161,18 @@ fi
 
 echo
 echo "== Part B: das Gate"
+# Das Konto wird zurueckgesetzt (Muster der Dashboard-Suite): das Passwort
+# kommt aus der Passwortdatei, der TOTP-Seed wird geloescht. Der Seed der
+# Einrichtung ist damit bekannt — das Gate und das Dashboard teilen ihn.
+# Mit AIPLOY_AGENTUI_NO_RESET=1 wird der Seed nicht zurueckgesetzt (dann
+# muss AIPLOY_AGENTUI_TOTP_SECRET gesetzt sein).
+if [ "${AIPLOY_AGENTUI_NO_RESET:-0}" != "1" ]; then
+  if "${AIPLOY_BIN:-/usr/local/bin/aiployd}" operator set --user "$USER_NAME" --password-file "$PWFILE" >/dev/null 2>&1; then
+    info "Konto zurueckgesetzt (Passwort aus der Passwortdatei, TOTP-Seed geloescht)"
+  else
+    info "das Konto konnte nicht zurueckgesetzt werden — der TOTP-Seed muss ueber AIPLOY_AGENTUI_TOTP_SECRET bekannt sein"
+  fi
+fi
 C=$(code "$BASE/")
 case "$C" in
   30[0-9]) ok "ohne Sitzung antwortet die WebUI mit $C (Weiterleitung auf die Anmeldung)" ;;

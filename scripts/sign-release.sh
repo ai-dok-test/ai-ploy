@@ -3,9 +3,9 @@
 #
 # Usage: scripts/sign-release.sh [release-dir]        (default: dist-release)
 #
-# Signs SHA256SUMS, install-host.sh and install-agent.sh in the release
-# directory, writing <file>.minisig next to each. Refuses to sign a manifest
-# without the '# aiploy-release: <version>' line written by
+# Signs SHA256SUMS, install-host.sh, install-agent.sh and install-agent-ui.sh
+# in the release directory, writing <file>.minisig next to each. Refuses to
+# sign a manifest without the '# aiploy-release: <version>' line written by
 # scripts/build-release.sh.
 #
 # Key: MINISIGN_SECRET_KEY (environment variable), either
@@ -54,4 +54,5 @@ sign() {
 sign SHA256SUMS
 sign install-host.sh
 sign install-agent.sh
-echo "Signed in $DIR: SHA256SUMS.minisig install-host.sh.minisig install-agent.sh.minisig"
+sign install-agent-ui.sh
+echo "Signed in $DIR: SHA256SUMS.minisig install-host.sh.minisig install-agent.sh.minisig install-agent-ui.sh.minisig"
