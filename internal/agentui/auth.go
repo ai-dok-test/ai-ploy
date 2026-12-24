@@ -90,18 +90,21 @@ func (s *Server) startPending(w http.ResponseWriter, row store.DashboardOperator
 		passwordHash: row.PasswordHash,
 		expires:      time.Now().Add(pendingTTL),
 	}
+	// The id of the pending login is the key of the candidate seed: two
+	// open sign-ins of the same account never share a seed.
+	id, err := randomToken()
+	if err != nil {
+		return "", err
+	}
 	if !enrolled {
 		seed, serr := newCandidateSeed()
 		if serr != nil {
 			return "", serr
 		}
-		p.candidateKey = "pend:" + row.Username + ":" + ip
+		p.candidateKey = "pend:" + id
 		s.cands.put(p.candidateKey, seed)
 	}
-	id, err := s.pending.put(p)
-	if err != nil {
-		return "", err
-	}
+	s.pending.putWithID(id, p)
 	setPendingCookie(w, id)
 	if enrolled {
 		return PathLoginTOTP, nil

@@ -34,13 +34,9 @@ func newPendingStore() *pendingStore {
 	return &pendingStore{entries: map[string]pendingLogin{}}
 }
 
-// put stores a pending login and returns its id. Abandoned entries are
+// putWithID stores a pending login under a known id. Abandoned entries are
 // swept opportunistically.
-func (p *pendingStore) put(e pendingLogin) (string, error) {
-	id, err := randomToken()
-	if err != nil {
-		return "", err
-	}
+func (p *pendingStore) putWithID(id string, e pendingLogin) {
 	p.mu.Lock()
 	now := time.Now()
 	for k, v := range p.entries {
@@ -50,7 +46,6 @@ func (p *pendingStore) put(e pendingLogin) (string, error) {
 	}
 	p.entries[id] = e
 	p.mu.Unlock()
-	return id, nil
 }
 
 // get returns the pending login of an id (false when it is unknown or
