@@ -19,7 +19,7 @@ optional dnsmasq). Between them only the HTTPS API — no SSH, no Docker socket.
 Hosting host (fresh Debian 13 / Ubuntu 24.04 machine):
 
 ```bash
-REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.4.0
+REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.5.0
 
 # Verify the installer itself before running it — in `curl | bash` mode a
 # self-check is impossible, so fetch, verify, then run (public key from the
@@ -56,7 +56,7 @@ puts the beta volume backups on a remote restic repository (credentials in
 Agent machine:
 
 ```bash
-REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.4.0
+REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.5.0
 
 # Verify first (curl | bash cannot self-check), then run:
 curl -fsSLO "$REL/install-agent.sh" && curl -fsSLO "$REL/install-agent.sh.minisig"
@@ -132,12 +132,20 @@ aiployd operator set --user ops --password-file secret.pw   # non-interactive ac
 aiployd operator revoke-sessions                            # end every session
 ```
 
-The published release **v0.4.0 contains the dashboard** (projects, environments,
+The published release **v0.5.0 contains the dashboard** (projects, environments,
 production, settings, attached hosts, logs, audit, metrics) and the **phase E
 changes**: the dashboard sign-in is password + TOTP (no browser certificate, no
 PKCS#12 import — every device needs only the platform root), and an agent is set
 up in one step (token + enrollment token together, `aiploy mtls enroll` unchanged
 for machines).
+
+**v0.5.0 redraws the dashboard** (spec 07 §3.1, ADR 0003): a dark sidebar in both
+themes, cards instead of table rows, an indigo accent, and four interactions that
+each keep a working path without JavaScript — a dropdown for the row actions, a
+native `<dialog>` for the confirmations (with a `<noscript>` fallback), ARIA tabs
+with a server-side `?tab=` deep link, and the flash message as a toast. The stack
+is unchanged: Go templates, hand-written CSS, one script file, no framework, no
+`npm`, no build step — the release stays one signed binary per architecture.
 
 The panel covers projects and environments (deploy, rollback, secrets, logs,
 backups), production (promote a stable tag, rollback, backups), settings with
