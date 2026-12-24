@@ -1,3 +1,0 @@
-# Das aiploy-Binary (aiploy-<arch>) legt der Installer in den
-# Build-Kontext; es wird nicht ins Repository committed.
-aiploy-*

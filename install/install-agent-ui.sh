@@ -540,6 +540,9 @@ done
 if [ "$READY" != 1 ]; then
   echo "--- last 20 log lines of $CONTAINER_NAME ---" >&2
   docker logs --tail 20 "$CONTAINER_NAME" >&2 || true
+  echo "--- Hinweis ---" >&2
+  echo "Die Container der Agent-UI koennen aus einem frueheren Lauf stammen (die Volumes gehoeren dann root, der uid-1000-Prozess kann nicht schreiben)." >&2
+  echo "Abhilfe: docker compose -f $COMPOSE_FILE down -v && docker network rm aiploy-agent-ui && den Installer erneut laufen lassen." >&2
   die "the container did not answer on http://$LISTEN_ADDR/api/info (60 attempts, ca. 60 s)"
 fi
 info "the container answers on http://$LISTEN_ADDR/api/info"

@@ -61,6 +61,22 @@ for d in "$HOME/.cache" "$HOME/.local/share/opencode" "$HOME/.config/opencode" "
     warn "das Verzeichnis $d konnte nicht angelegt werden (Volume oder Rechte)"
   fi
 done
+# Der Prozess laeuft als uid 1000 und darf kein chown: kann er in einem
+# Verzeichnis nicht schreiben, ist das Volume (noch) im Besitz von root —
+# der Agent startet dann nicht halb: ein Warnhinweis und ein Server, der
+# sein Log nicht schreiben kann, waere stiller Betrieb mit Fehlern.
+require_writable() {
+  for d in "$@"; do
+    if [ ! -d "$d" ]; then
+      die "das Verzeichnis $d fehlt — das Volume gehoert vermutlich root: die Volumes mit 'docker compose -f /etc/aiploy/agent-ui/compose.yaml down -v' entfernen und den Installer erneut laufen lassen"
+    fi
+    if ! ( : > "$d/.aiploy-write-probe" ) 2>/dev/null; then
+      die "das Verzeichnis $d ist fuer uid $(id -u) nicht beschreibbar — das Volume gehoert vermutlich root: die Volumes mit 'docker compose -f /etc/aiploy/agent-ui/compose.yaml down -v' entfernen und den Installer erneut laufen lassen"
+    fi
+    rm -f "$d/.aiploy-write-probe" 2>/dev/null || true
+  done
+}
+require_writable "$HOME/.local/share/opencode" "$HOME/.config/opencode" "$AI_STATE_DIR"
 
 # Die Client-Config wird in den beschreibbaren Bereich kopiert: das
 # Secrets-Volume ist read-only gemountet, das Client-Zertifikat entsteht
