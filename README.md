@@ -113,6 +113,7 @@ AIPLOY_BINARY=dist-release/aiployd-amd64 bash install/install-host.sh --domain t
 | CA | `https://ca.<domain>/root.crt` | root CA of the platform |
 | API | `https://api.<domain>/v1` | agent API |
 | Dashboard | `https://ai-ploy.<domain>` | operator panel (one account) |
+| Agent-UI | `https://opencode.<domain>` | web UI of the agent (optional, behind the gate) |
 
 Each environment is a docker-compose stack from the repository (`compose.yaml` plus
 `aiploy.yaml` for web service, port and health check).
@@ -166,6 +167,41 @@ Agents keep working over MCP, CLI and API only — they have no access to
 production (403, invisible). Details:
 `docs/spec/07-dashboard.md`, runbook section "Dashboard (phase D)".
 
+## Agent-UI (optional)
+
+The web UI of the agent — OpenCode + OMOS — can run as a **container on the
+hosting host** and be operated from the browser. The agent-UI is an *optional
+add-on*: the existing agent machine stays and keeps working, and the whole
+feature is switched off with an empty `agent_ui_listen`.
+
+| What | Where |
+|---|---|
+| Web UI | `https://opencode.<domain>` — behind the gate: password + TOTP (the operator account of the dashboard, but with an own session scope and an own lockout) |
+| Access of the agent itself | unchanged: `https://api.<domain>/v1` with token **and** mTLS client certificate — no SSH, no Docker socket, no host filesystem |
+
+```bash
+# on the hosting host:
+curl -fsSL <release-url>/install-agent-ui.sh | sudo bash -s -- \
+  --api https://api.example.com \
+  --ca-fingerprint sha256:<from-host-installer> \
+  --setup-file /root/agent.setup \
+  --release <release-url>
+```
+
+The installer is **additive and independent** of the host installer: the
+agent-UI can be installed later without running `install-host.sh` again, and it
+can be removed again without touching the platform. The container is hardened
+(uid 1000, read-only root filesystem, no capabilities, no Docker socket, no
+host path), is published on the loopback only and reaches the host over
+exactly one firewall exception (`10.99.0.0/24 → host:443`). The OpenCode
+password never reaches the browser — Caddy injects it.
+
+The price of the variant is the collapsed machine boundary: the container runs
+on the host that holds the CA, the master key, the deploy keys and the
+production containers. Details: `docs/plan/agent-ui.md`,
+`docs/adr/0004-agent-ui-container.md`, `docs/spec/06-sicherheit.md` (T13),
+runbook section "Agent-UI".
+
 ## Security in brief
 
 - Policy validator for compose files (60 malicious cases in the corpus, plus
@@ -211,6 +247,7 @@ Details: `docs/spec/06-sicherheit.md`, `docs/plan/phaseC.md`.
 | [`docs/plan/phaseD.md`](docs/plan/phaseD.md) | Phase D: dashboard, production, settings, attached hosts — spikes, decisions, results |
 | [`docs/plan/agent-ui.md`](docs/plan/agent-ui.md) | Agent-UI: OpenCode + OMOS als Container auf dem Hosting-Host, `opencode.<domain>` mit Passwort + TOTP |
 | [`docs/adr/0002-rootless-docker.md`](docs/adr/0002-rootless-docker.md) | Decision: rootless Docker evaluated, not adopted |
+| [`docs/adr/0004-agent-ui-container.md`](docs/adr/0004-agent-ui-container.md) | Decision: the agent-UI as a container on the hosting host (variant A) |
 | [`docs/runbook.md`](docs/runbook.md) | Operations: backup, rotation, incident response |
 | [`docs/research/`](docs/research/) | Research on Dokploy, alternatives, building blocks, agent machine |
 

@@ -18,6 +18,22 @@ Git, gh, Docker CLI optional            Docker Engine + Compose v2 + BuildKit
 
 No SSH, no Docker socket, no host shell access for the agent machine. The hosting host is the only place that starts containers.
 
+A third variant is optional and exists since 2026-12-24: the agent (OpenCode + OMOS) can run **as a container on the hosting host** and be operated from the browser under `https://opencode.<domain>` (ADR 0004, `docs/plan/agent-ui.md`). It does not change the channel between the agent machine and the platform — the access of the agent itself stays the API (token **and** mTLS client certificate) — but it collapses the machine boundary between the agent and the host: the guarantee "no host access" is then no longer **impossible by construction**, but **per configuration** (no Docker socket, no host path, a hardened container, exactly one firewall exception; spec 06 T13).
+
+```
+Third variant — the agent as a container on the hosting host (optional)
+
+Hosting machine
+──────────────────────────────────────────────────────────────────────────────
+Caddy :80/:443 ──► opencode.<domain>
+                     ├──► gate       127.0.0.1:8083   password + TOTP
+                     └──► container  127.0.0.1:4097   OpenCode + OMOS
+                        own network 10.99.0.0/24, uid 1000, no Docker socket,
+                        no host path, cap_drop ALL, read_only
+```
+
+The existing agent machine stays and keeps working; the agent-UI is an add-on that can be installed and removed again without touching the platform.
+
 ## Components
 
 ### aiployd — control
@@ -68,6 +84,16 @@ A Go binary with two tasks:
 
 Configuration in `~/.config/aiploy/config.json` (mode 0600): API URL, token, CA fingerprint.
 
+### OpenCode container — agent-UI (optional)
+
+A third variant of the agent, added on 2026-12-24 (ADR 0004): OpenCode + OMOS + the `aiploy` client in one Docker container on the hosting host, published on `127.0.0.1:4097` only and operated from the browser under `https://opencode.<domain>`.
+
+- Own bridge network `10.99.0.0/24` (outside the pinned pool `172.16.0.0/12`), `user: "1000:1000"`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, limits for processes, memory and CPU; four named volumes (the secrets volume read-only). No Docker socket, no host path, no privileged mode, no host namespaces.
+- In front of it a gate (`internal/agentui`): password + TOTP, own session scope (`agentui`), own cookies, own in-memory lockout. Caddy asks it via `forward_auth` before every request and injects the Basic header of the OpenCode server — the browser never sees it.
+- The access of the agent itself stays the API (`https://api.<domain>/v1` with token **and** client certificate). The private client key is created inside the container (mTLS enrollment) and never leaves it.
+- Exactly one network exception: `10.99.0.0/24 → host:443` (chain `AIPLOY-AGENT`). The LAN, the cloud metadata and foreign container networks stay blocked.
+- Switched off with an empty `agent_ui_listen` (start-up setting, default `127.0.0.1:8083`); `agent_ui_upstream` (default `127.0.0.1:4097`) points at the container, `agent_ui_host` (default `opencode.<domain>`) names the site.
+
 ## State on the hosting host
 
 | Path | Content |
@@ -107,6 +133,7 @@ The state is small and can be fully backed up with `aiploy backup-state` (databa
 | REST plus MCP server | REST as a stable contract, MCP for typed tools in the agent | CLI only |
 | Project-owned networks, loopback ports only | isolation by construction | shared proxy network |
 | Caddy configuration from the actual state | self-healing after a crash or restart | incremental route changes |
+| Agent-UI as a container on the hosting host (optional, ADR 0004) | no second machine to operate, the browser surface needs the agent's own context; the price is the collapsed machine boundary — "no host access" becomes per configuration (spec 06 T13) | the agent on a second machine (keeps the machine boundary, but another machine to operate); `network_mode: host` (would reach the loopback listeners of the host and the basic auth of the environments) |
 
 ## Failure and recovery behavior
 
@@ -124,11 +151,13 @@ internal/api/           HTTP handlers, authentication, permissions, rate limits
 internal/store/         SQLite access and migrations
 internal/deploy/        Git, Compose policy, override, build, start, health, rollback
 internal/proxy/         Generate and load Caddy JSON
+internal/agentui/       Gate in front of the agent-UI web UI (password + TOTP)
 internal/reconcile/     Desired-actual reconciliation for preview and beta
 internal/secrets/       Encryption and env files
 internal/backup/        restic for beta volumes
 internal/cleanup/       TTL, image and log cleanup
-install/                install-host.sh, install-agent.sh
+install/                install-host.sh, install-agent.sh, install-agent-ui.sh
+install/agent-ui/       Container assets of the agent-UI (compose, Dockerfile, entrypoint)
 test/e2e/               End-to-end tests on fresh VMs
 test/security/          Isolation, policy and permission tests
 test/compose-corpus/    Malicious Compose files

@@ -461,6 +461,29 @@ implemented.
 
 ---
 
+## Phase E — Agent-UI (implemented 24.12.2026; the live check is open)
+
+Plan: `docs/plan/agent-ui.md`; decision: `docs/adr/0004-agent-ui-container.md`;
+results per id: `docs/plan/verifikation.md` (SEC-19, SEC-20, OPS-17).
+
+**Status 2026-12-24: implemented** — the Go side (the start-up keys, the gate
+`internal/agentui`, the rendered Caddy route with `forward_auth`, the start-up
+verification), the firewall exception and the tests are done; the container
+assets and the installer belong to the same change set. The **live check on
+test-03 is still open** (the negative isolation probes, the sign-in, the route
+across a restart, the firewall exception exactly once) — the evidence rows are
+marked "live pending" until then.
+
+### E1. Agent-UI: OpenCode + OMOS as a container on the hosting host (L) — IMPLEMENTED (live check open)
+
+- **Goal:** the web UI of the agent is operated from the browser under `https://opencode.<domain>`, behind a gate with password + TOTP. The access of the agent itself stays the API (token **and** mTLS client certificate) — no SSH, no Docker socket, no host filesystem.
+- **Scope:** variant A of the plan — the agent runs as a container on the **hosting host**, not on a second machine. In: the gate with its own session scope, own cookies and own lockout; the Caddy route with `forward_auth` and the Basic header from the environment of Caddy (the browser never sees the password); the container with its own network `10.99.0.0/24`, uid 1000, read-only root filesystem, `cap_drop: [ALL]`, no Docker socket, no host path; the firewall exception with exactly one rule; the installer `install/install-agent-ui.sh` with the signed release assets; the hermetic firewall drill and the E2E suite. Out: the dashboard card (plan §10 — see below), the autonomous operation of the agent (no timers in the container), the `public` exposure.
+- **Acceptance:** `https://opencode.<domain>` delivers the web UI; the sign-in works only with password **and** TOTP; from inside the container the loopback of the host, the LAN, the cloud metadata and foreign container networks are unreachable; the API answers only with token **and** client certificate; the firewall exception exists exactly once and stays idempotent over repeated runs.
+- **Implemented (2026-12-24):** config keys `agent_ui_listen` (default `127.0.0.1:8083`, empty = off), `agent_ui_upstream` (default `127.0.0.1:4097`) and `agent_ui_host` (default `opencode.<domain>`) as start-up settings, both listeners loopback-only; the gate `internal/agentui` (password + TOTP, session scope `agentui` with the store migration v11, own lockout, own cookies, CSRF and origin check, rate limit, argon2id with the dummy verification, 12 h absolute / 60 min idle); the Caddy block with the matcher `@gate path /__aiploy/*`, the `forward_auth` and the injected Basic header — without `client_auth`, verified at the start (`proxy.VerifyAgentUIRendered`); the reserved project names `opencode`, `agent-ui` and `agentui`; the firewall chain `AIPLOY-AGENT` with exactly one rule, controlled by the marker file `/etc/aiploy/agent-ui.conf`; the Caddy drop-in with `EnvironmentFile=-/etc/aiploy/agent-ui.env`; the release assets `install-agent-ui.sh`, `agent-ui-compose.yaml`, `agent-ui-Dockerfile`, `agent-ui-entrypoint.sh` (added in the same change set; covered by the signed checksum manifest like every other asset); the hermetic drill `test/firewall-agent-ui.sh` and the E2E suite `test/e2e/agent-ui.sh`. The price of the variant is documented in ADR 0004: the machine boundary between the agent and the host collapses — "no host access" becomes a matter of configuration, and a kernel or runtime escape from the container is root on the hosting host.
+- **Open:** the live check on test-03 (the rows SEC-19, SEC-20 and OPS-17 in `docs/plan/verifikation.md`). The **dashboard card of the plan §10 is not implemented** — the status of the container, the hint to the URL and the password reset of the gate access are still operator commands; it is a possible later step. The gate shares the operator account of the dashboard: a reset over the setup code (`aiployd operator setup-code`) resets the password of both and clears the TOTP seed.
+
+---
+
 ## Recommended Order
 
 **Done (2026-12-20):** A4, A5, A6, A7 (released as v0.1.1). **Deferred:** A1, A2, A3.
@@ -488,3 +511,9 @@ dashboard 69/69, browser certificate 30/30), test-04 attached. Since 23.12.: the
 browser setup needs no command on the operator's machine (the platform issues the
 browser certificate as PKCS#12, OPS-14). Open: the manifest registration of the GitHub
 App (spike S-D1) and the release decision.
+
+**Implemented (24.12.2026):** the agent-UI as an optional container on the hosting host
+(E1) — an add-on, not a migration: the agent machine stays and keeps working. The Go
+side, the firewall exception and the tests are done, the container assets and the
+installer belong to the same change set; the live check on test-03 is open (ADR 0004,
+`docs/plan/verifikation.md` SEC-19, SEC-20, OPS-17).

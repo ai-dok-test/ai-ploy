@@ -203,6 +203,7 @@ against the signed manifest.
 | Task | Command / Path |
 |---|---|
 | Dashboard | `https://ai-ploy.<domain>` (login with the setup code, see "Dashboard (phase D)") |
+| Agent-UI (optional) | `https://opencode.<domain>` (sign in with password + TOTP, see "Agent-UI") |
 | Platform status | `aiploy doctor` (client) or `GET /v1/health` |
 | Overview of all projects | `GET /v1/overview` (operator) |
 | Who did what? | `GET /v1/audit` (operator), retained for 180 days; filters and CSV/JSON export since Phase D |
@@ -529,6 +530,175 @@ running. Remedy: `systemctl restart caddy` — Caddy then starts from the
 persisted Caddyfile (admin address and routes); if the routes are stale,
 restart `aiployd` as well, whose first reload re-renders them. Then re-run the
 installer if the socket check failed during an upgrade.
+
+## Agent-UI (optional)
+
+The web UI of the agent (OpenCode + OMOS) runs as a container on the hosting
+host and is served under `https://opencode.<domain>` behind the gate (password
++ TOTP). It is optional: without it the platform works exactly as before, and
+the agent machine is unaffected. Plan: `docs/plan/agent-ui.md`; decision:
+`docs/adr/0004-agent-ui-container.md`.
+
+### Installation
+
+```bash
+# on the hosting host:
+curl -fsSL <release-url>/install-agent-ui.sh | sudo bash -s -- \
+  --api https://api.example.com \
+  --ca-fingerprint sha256:<from-host-installer> \
+  --setup-file /root/agent.setup \
+  --release <release-url>
+```
+
+The installer is independent of the host installer (it may be run later). It
+writes `/etc/aiploy/agent-ui.env` (0600 root: `OPENCODE_PASSWORD`,
+`AIPLOY_AGENTUI_BASIC`, `AIPLOY_PRESET`), the compose file
+`/etc/aiploy/agent-ui/compose.yaml` (from the signed release asset, checked
+against the hardening list) and the staged secrets under
+`/var/lib/aiploy/agent-ui/secrets`, builds the image, creates the network
+`aiploy-agent-ui` (subnet `10.99.0.0/24`), starts the container, probes
+`http://127.0.0.1:4097/api/info`, writes the marker file
+`/etc/aiploy/agent-ui.conf` and names the URL.
+
+Afterwards the Caddy drop-in must carry the line
+`EnvironmentFile=-/etc/aiploy/agent-ui.env` (the host installer writes it; when
+the agent-UI is installed later it has to be added by hand):
+
+```bash
+grep -q '^EnvironmentFile=' /etc/systemd/system/caddy.service.d/aiploy.conf || \
+  echo 'EnvironmentFile=-/etc/aiploy/agent-ui.env' >> /etc/systemd/system/caddy.service.d/aiploy.conf
+systemctl restart caddy
+```
+
+`aiployd` must know the agent-UI — start-up settings in
+`/etc/aiploy/config.yaml`:
+
+```yaml
+agent_ui_listen: 127.0.0.1:8083       # empty = the agent-UI is off
+agent_ui_upstream: 127.0.0.1:4097    # the published port of the container
+agent_ui_host: opencode.example.com  # the hostname of the site
+```
+
+After a change of these keys: `systemctl restart aiployd`. The route is
+rendered from the configuration, and the persisted Caddyfile is verified at the
+start — a missing block or a `client_auth` block refuses the start with a
+message naming the missing part.
+
+### Update of the container
+
+The image is built locally from the release assets; the update is a new run of
+the installer (it is idempotent):
+
+```bash
+curl -fsSL <release-url>/install-agent-ui.sh | sudo bash -s -- \
+  --api https://api.example.com --ca-fingerprint sha256:<hex> \
+  --setup-file /root/agent.setup --release <new-release-url>
+docker ps --filter name=aiploy-agent-ui
+docker logs --tail 50 aiploy-agent-ui
+```
+
+The compose project lives in `/etc/aiploy/agent-ui/compose.yaml`:
+
+```bash
+docker compose -f /etc/aiploy/agent-ui/compose.yaml ps
+docker compose -f /etc/aiploy/agent-ui/compose.yaml logs --tail 50 opencode
+```
+
+The container alone is restarted with `docker restart aiploy-agent-ui` (the
+volumes — data, config, work, secrets — stay untouched); a new image needs the
+installer run above.
+
+### Rotation of the password
+
+Two passwords are involved:
+
+- **The gate** — the operator account of the dashboard (same password, same
+  TOTP seed, but an own lockout and an own session scope). The reset is the
+  setup code on the host:
+  ```bash
+  aiployd operator setup-code --ttl 24h   # shown once
+  ```
+  The code sets a new password and clears the TOTP seed; the next login
+  enrolls afresh (the dashboard and the gate share the account).
+- **The OpenCode password** of the container — the Basic auth that Caddy
+  injects; the browser never sees it. It lives in
+  `/etc/aiploy/agent-ui.env` together with the matching Basic header. The
+  installer rotates it:
+  ```bash
+  curl -fsSL <release-url>/install-agent-ui.sh | sudo bash -s -- \
+    --api https://api.example.com --ca-fingerprint sha256:<hex> \
+    --setup-file /root/agent.setup --release <release-url> --rotate-password
+  ```
+  A re-run without `--rotate-password` keeps the existing password. After a
+  manual change of the file (both lines `OPENCODE_PASSWORD` and
+  `AIPLOY_AGENTUI_BASIC` must match) the container and Caddy have to read it
+  again:
+  ```bash
+  docker restart aiploy-agent-ui    # the server reads the new password
+  systemctl restart caddy           # Caddy reads the new Basic header
+  ```
+  The file stays 0600 root; the password appears in no output.
+
+### Restart
+
+```bash
+docker restart aiploy-agent-ui   # the container
+systemctl restart aiployd        # the gate and the route (re-rendered from the configuration)
+systemctl restart caddy          # only after a change of the env file or of the drop-in
+```
+
+### Emergency stop
+
+The agent-UI is a surface, not a dependency: stopping the container leaves the
+platform untouched — the API stays reachable, the environments keep running,
+the agent machine keeps working. The agent loses only its work surface.
+
+```bash
+docker stop aiploy-agent-ui
+```
+
+Caddy then answers 502 for the web UI (the gate still signs in, the container is
+gone). The firewall exception stays as long as the marker file exists; to close
+it as well:
+
+```bash
+rm -f /etc/aiploy/agent-ui.conf
+systemctl restart aiploy-firewall.service   # the unit is RemainAfterExit: restart re-applies the rules
+```
+
+### Removal of the agent-UI
+
+```bash
+# stop and remove the container, the network and the four volumes
+# (the env file must still exist for compose — remove it below):
+docker compose -f /etc/aiploy/agent-ui/compose.yaml down --volumes
+rm -f /etc/aiploy/agent-ui.conf      # the firewall exception disappears with it
+rm -rf /var/lib/aiploy/agent-ui       # the staged secrets of the container
+```
+
+Then switch the feature off in `/etc/aiploy/config.yaml` (`agent_ui_listen: ""`
+— empty means off) and reload the proxy:
+
+```bash
+systemctl restart aiployd             # the route disappears (it is rendered from the configuration)
+systemctl restart caddy               # safety net: the Caddyfile is re-rendered without the site block
+rm -f /etc/aiploy/agent-ui.env        # optional: the Basic header of the container
+```
+
+The line `EnvironmentFile=-/etc/aiploy/agent-ui.env` in the Caddy drop-in can
+stay: the leading `-` keeps Caddy starting when the file is gone.
+
+### Troubleshooting
+
+| Symptom | Cause | Remedy |
+|---|---|---|
+| 502 on `https://opencode.<domain>` | the container does not run, or the published port does not match `agent_ui_upstream` | `docker ps --filter name=aiploy-agent-ui`; `docker logs --tail 50 aiploy-agent-ui`; the port must be `127.0.0.1:4097` (default) in the compose file **and** in `agent_ui_upstream` |
+| The sign-in comes up, but the web UI does not load (401 from the container) | the Caddy drop-in lacks the `EnvironmentFile` line, or Caddy was not restarted after the file was written — `{env.AIPLOY_AGENTUI_BASIC}` is then empty | `grep '^EnvironmentFile=' /etc/systemd/system/caddy.service.d/aiploy.conf`; add the line if it is missing; `systemctl restart caddy` |
+| The sign-in does not come up at all (502) | the gate is not running: `agent_ui_listen` is empty or `aiployd` is not | `systemctl status aiployd`; `agent_ui_listen` in `/etc/aiploy/config.yaml`; `ss -ltnp \| grep 8083` |
+| `aiployd` refuses to start | the persisted Caddyfile has no agent-UI block or carries a `client_auth` block | the message names the missing part; correct the configuration and restart `aiployd` (it re-renders the file) |
+| 429 at the sign-in | more than 10 sign-in attempts per minute from one address | wait a minute; the rate limit is per source address |
+| 401 at the sign-in | wrong password or wrong TOTP code | the gate is the operator account of the dashboard — the same password and the same authenticator app |
+| `agent_ui.login_failed` in the audit | a failed sign-in attempt (every attempt is audited) | the lockout of the gate is its own: the dashboard account stays usable |
 
 ## Backup and Restoration
 

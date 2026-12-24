@@ -228,6 +228,73 @@ The token is not passed as a flag, but via the environment variable `AIPLOY_TOKE
 10. **Check.** `aiploy ping` and `aiploy whoami`; output result.
 11. **Output.** Next steps: without `--provider-auth`, set the provider key as environment variable or run `opencode auth login`; then the first agent can start.
 
+## Agent-UI Container on the Hosting Host (optional)
+
+```
+curl -fsSL https://github.com/<org>/ai-ploy/releases/download/<version>/install-agent-ui.sh \
+  | sudo bash -s -- --api https://api.example.com --setup-file /root/agent.setup \
+      --ca-fingerprint sha256:<hex> --release <release-url>
+```
+
+The installer runs **on the hosting host**, not on the agent machine. It is
+additive and independent of the host installer: the agent-UI can be installed
+later without running `install-host.sh` again. The one line the Caddy drop-in
+needs (`EnvironmentFile=-/etc/aiploy/agent-ui.env`) is written by the host
+installer; when the agent-UI is installed afterwards, the installer points out
+that the line has to be added to
+`/etc/systemd/system/caddy.service.d/aiploy.conf` by hand.
+
+Plan: `docs/plan/agent-ui.md` §9; decision: `docs/adr/0004-agent-ui-container.md`.
+
+### Parameters
+
+| Flag | Meaning |
+|---|---|
+| `--api URL` | API base URL (e.g. `https://api.example.com`) |
+| `--setup-file F` | File (mode 0600) with `token=` and `enroll_token=` — the pattern of the dashboard setup file |
+| `--token-file F` | only the token |
+| `--enroll-token-file F` | only the enrollment token |
+| `--ca-fingerprint FP` | SHA-256 of the platform root; mandatory unless `--insecure-ca` |
+| `--provider-auth PATH` | Provider credentials (JSON, `opencode auth export` format) → imported into the OpenCode credential store inside the container; the key never appears in an argument or in the output |
+| `--preset NAME` | OMOS preset (default `openai`) |
+| `--git-ssh-key PATH` | SSH key of the agent, mounted read-only into the container |
+| `--git-token TOKEN` | alternative to the SSH key |
+| `--release URL` | Release base URL |
+| `--binary PATH` | local `aiploy` binary (not taken from the release channel) |
+| `--verify-only` | verify only, change nothing (exit 0/1) |
+| `--dry-run` | print the plan, change nothing |
+| `--insecure-ca` | skip the fingerprint check (tests only) |
+| `--rotate-password` | rotate the OpenCode password; a re-run without it keeps the existing one |
+
+### Steps
+
+1. **Release verification.** Manifest + Minisign signature + checksums of every asset, against the pinned public keys (`install/release-keys.pub`) — the pattern of `install-agent.sh`. The installer refuses a release without a valid signature (there is no unsigned fallback); `--verify-only` stops here and installs nothing.
+2. **CA and fingerprint.** Fetch `http://ca.<domain>/root.crt` over plain HTTP and compare its SHA-256 with `--ca-fingerprint`; on a mismatch the run aborts with the warning that the connection could have been tampered with. `--insecure-ca` skips the comparison (tests only).
+3. **Secrets file.** `/etc/aiploy/agent-ui.env` (0600 root) with `OPENCODE_PASSWORD` (random, at least 24 characters), `AIPLOY_AGENTUI_BASIC=Basic <base64(opencode:password)>` and `AIPLOY_PRESET`. The password appears in no argument and in no output; a re-run keeps the existing password unless `--rotate-password` is given. Caddy reads the file through `EnvironmentFile=-/etc/aiploy/agent-ui.env` in the systemd drop-in; the browser never sees it.
+4. **Client configuration.** `/var/lib/aiploy/agent-ui/secrets/` (0600, uid 1000) with `config.json` (API URL, token, CA file, enrollment URL), `ca.crt` and, when they are given, the enrollment token and the provider credentials. The directory is mounted read-only as the secrets volume of the container. The mTLS enrollment runs **inside** the container: the private client key is created there and never leaves it.
+5. **Compose file.** The signed release asset `agent-ui-compose.yaml` is written to `/etc/aiploy/agent-ui/compose.yaml`, and the installer checks it against the hardening list of the plan (§3.2): no Docker socket, no host path, `read_only`, `cap_drop: [ALL]` — a violation aborts the run.
+6. **Image build.** `docker build` from the verified assets (Dockerfile, entrypoint) and the statically linked `aiploy` binary of the verified release. The base image is `oven/bun:1-alpine` (OMOS needs `bunx`), the OpenCode binary is copied from the pinned `ghcr.io/anomalyco/opencode:2.6.4`.
+7. **Network and start.** `docker compose up -d`: the own bridge network `aiploy-agent-ui` with the subnet `10.99.0.0/24` — outside the pinned pool `172.16.0.0/12`, so it cannot collide with a later pool allocation. The service runs with `user: "1000:1000"`, `read_only: true`, `cap_drop: [ALL]`, `security_opt: ["no-new-privileges:true"]`, `init: true`, limits for processes (512), memory (4g) and CPU (2.0), json-file logging (10m/3) and four named volumes (data, config, work, secrets — the secrets volume read-only). Published on `127.0.0.1:4097` only.
+8. **Readiness probe.** `GET http://127.0.0.1:4097/api/info` with the Basic auth must answer (at most 60 s). The published port must match `agent_ui_upstream` of `aiployd` — a mismatch shows up as 502 in the browser.
+9. **Marker file.** `/etc/aiploy/agent-ui.conf` (0600 root) with `subnet=10.99.0.0/24` and `enabled=1`. It is the state the firewall reads: the chain `AIPLOY-AGENT` with its single rule (`-s 10.99.0.0/24 -p tcp --dport 443 -j ACCEPT`) exists only while this file exists and is not empty.
+10. **Caddy.** The output names `https://opencode.<domain>` and checks the drop-in `/etc/systemd/system/caddy.service.d/aiploy.conf`: if the line `EnvironmentFile=-/etc/aiploy/agent-ui.env` is missing, the installer prints it and asks for a reload of Caddy (`systemctl restart caddy`). `aiployd` renders the site block and verifies it at the next start (`proxy.VerifyAgentUIRendered`).
+
+### Trust anchors of the agent-UI
+
+| Anchor | Where | What it protects |
+|---|---|---|
+| Minisign public key (`install/release-keys.pub`) | in the installer | the installer and the container assets against a tampered release |
+| Platform root CA (`root.crt`) | in the secrets volume of the container | the connection to `api.<domain>` — the fingerprint is the first-contact check |
+| Client certificate (mTLS) | in the container; the private key never leaves it | the second factor of the API: the agent needs token **and** certificate |
+| `OPENCODE_PASSWORD`, `AIPLOY_AGENTUI_BASIC` | `/etc/aiploy/agent-ui.env` (0600 root) | the OpenCode server itself; the browser sees only the gate |
+| Operator account and TOTP seed | the platform database | the access to the web UI — the same seed as the dashboard, but own lockout and own session scope |
+
+### What the Agent-UI Installer Does Not Do
+
+- It does not touch the platform: no project, no environment and no platform token is created or changed. The agent-UI is a client of the platform like the agent machine.
+- It does not change the exposure: the web UI is served under `lan` only.
+- It does not replace the agent machine — the existing agent setup stays and keeps working.
+
 ## Trust Anchor on First Contact
 
 The client cannot verify the CA before it knows it. The host installer therefore outputs the root CA fingerprint, and the agent installer requires it as a parameter. An attacker in the LAN who redirects the first query over HTTP is caught by the fingerprint check. The token is sent to the API only after successful verification.

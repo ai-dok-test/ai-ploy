@@ -159,6 +159,16 @@ Residual risks (accepted, spec 07 §7.3): on a LAN host password + TOTP protect 
 
 Evidence: SEC-17 (password, CSRF, CSP, dispatch), OPS-09 (login, sessions).
 
+### T13: Agent Container on the Hosting Host (Agent-UI)
+
+Scenario: an attacker wins the web UI session (password + TOTP compromised) or a prompt injection makes the agent execute arbitrary commands in the container. The container runs on the same machine as production, the CA intermediate, the master key of the secret storage, the deploy keys and the Docker socket.
+
+Measures (ADR 0004, plan `docs/plan/agent-ui.md` §3.2): the hardening list of the container — no Docker socket, no host path (`/var/lib/aiploy`, `/etc/aiploy`, `/var/run/caddy`, host `/proc` and `/sys`), no `privileged`, no `cap_add`, no host namespaces, `user: "1000:1000"` (not root), `cap_drop: [ALL]`, `no-new-privileges`, `read_only: true` with tmpfs for `/tmp` and the cache, limits for processes (512), memory (4g) and CPU (2.0), json-file log rotation, four named volumes with the secrets volume read-only; **exactly one** firewall exception (chain `AIPLOY-AGENT` with the single rule `-s 10.99.0.0/24 -p tcp --dport 443 -j ACCEPT`, existing only while the marker file `/etc/aiploy/agent-ui.conf` exists) — the LAN, the cloud metadata and foreign container networks stay blocked (`AIPLOY-FWD` unchanged); the **TOTP gate** in front of the web UI (password + TOTP, argon2id with 64 MiB and a dummy verification for unknown names, rate limit of 10 sign-in attempts per minute and source address, CSRF token per form, exact `Origin` check against `https://<agent_ui_host>`, strict CSP, `X-Frame-Options: DENY`, `nosniff`, `Cache-Control: no-store`, session 12 h absolute / 60 min idle with only the SHA-256 in the database, no `client_auth` on the site); the **separate session scope** (`agentui`, store migration v11) — a cookie of one scope is no session of the other, also not when its value is copied; the **own in-memory lockout** — a brute-force attack against the gate never locks the dashboard account; the **audit rows** `agent_ui.login`, `agent_ui.login_failed`, `agent_ui.totp_failed` and `agent_ui.logout` for every sign-in attempt; and no access to production: the role check in the API answers 403, the agent token sees no production environment.
+
+Residual risk: a kernel or runtime escape from the container is **root on the hosting host** — exactly the machine boundary variant A gives up (ADR 0004). The guarantee "no host access" is no longer impossible by construction, but per configuration. Not covered: vulnerabilities in OpenCode itself (the web UI agent executes arbitrary commands) and in Bun/OMOS. The gate protects the access, not the container: whoever is inside the web UI is inside the agent.
+
+Evidence: SEC-19 (the isolation of the agent container, the negative tests from inside the container), SEC-20 (the gate: password + TOTP, session scope, origin/CSRF, rate limit, own lockout, the forward_auth answers 204/302), OPS-17 (the live operation of the agent-UI).
+
 ## Access Protection for Environments
 
 | Mode | Meaning |
@@ -173,6 +183,7 @@ The password is available to the agent via the API; it protects against unauthor
 - **production.** It ran on another server in the original plan; since Phase D it is the fourth environment on the same instance (operator only, agents excluded) — its isolation from agents rests on the role checks of spec 07 §4.3, not on a machine boundary.
 - **The agent from itself.** In dev and preview it may modify and delete its own code and its own data.
 - **The host from the operator.** root on the host bypasses every platform rule, including the dashboard account and the operator password.
+- **The host from the agent-UI.** The container of the agent runs on the hosting host (ADR 0004, T13). "No host access" is not impossible by construction any more, but per configuration — no Docker socket, no host path, `cap_drop: [ALL]`, `read_only`, uid 1000 — and a kernel or runtime escape from the container is host root. Neither the container itself nor the agent running in it is protected against a prompt injection.
 - **Clients without an installed CA.** They see certificate errors and cannot get in.
 
 ## Hardening Options for Later
