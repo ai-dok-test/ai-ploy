@@ -86,6 +86,8 @@ log()  { printf '\n== %s\n' "$*"; }
 info() { printf '   %s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
 die()  { printf 'FEHLER: %s\n' "$*" >&2; exit 1; }
+# Das Verzeichnis dieses Skripts (die Firewall liegt neben ihm im Release).
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
 
 # Privates Arbeitsverzeichnis (0700): alles Geladene landet hier und wird
 # im selben Lauf verbraucht; nichts, was der Installer spaeter braucht,
@@ -506,6 +508,44 @@ aiploy_set_config agent_ui_upstream "$UPSTREAM"
 aiploy_set_config agent_ui_host "$AGENT_HOST"
 info "aiployd neu starten, damit das Gate und die Route aktiv werden: systemctl restart aiployd"
 
+# --- Marker-Datei für die Firewall-Ausnahme ---
+# Sie entsteht VOR dem Start des Containers: das Enrollment im Container
+# braucht den Host (enroll.<domain>) — ohne die Ausnahme blockiert die
+# Firewall den Zugriff (AIPLOY-INPUT verwirft alles aus dem Agent-Netz).
+log "Marker-Datei"
+case "$API_HOST" in
+  api.*) ;;
+  *) warn "the API host '$API_HOST' does not follow the api.<domain> scheme — the agent-ui host must match aiployd's agent_ui_host setting" ;;
+esac
+(umask 077; {
+  printf '# Agent-UI marker file: the firewall chain AIPLOY-AGENT exists only while this file is present and enabled.\n'
+  printf 'subnet=%s\n' "$AGENT_SUBNET"
+  printf 'enabled=1\n'
+  printf 'container=%s\n' "$CONTAINER_NAME"
+  printf 'image=%s\n' "$IMAGE_NAME"
+  printf 'listen=%s\n' "$LISTEN_ADDR"
+  printf 'domain=%s\n' "$DOMAIN"
+} > "$CONF_FILE")
+chmod 0600 "$CONF_FILE"
+info "$CONF_FILE written (0600 root): subnet=$AGENT_SUBNET, enabled=1"
+
+# Die Firewall-Ausnahme aktivieren: die Kette AIPLOY-AGENT erlaubt dem
+# Agent-Netz genau den Host auf TCP 443. Ohne sie kommt der Container
+# nicht an den Enrollment-Host.
+FIREWALL_SCRIPT=""
+for f in /etc/aiploy/firewall.sh "$SCRIPT_DIR/firewall.sh"; do
+  [ -x "$f" ] && FIREWALL_SCRIPT="$f" && break
+done
+if [ -n "$FIREWALL_SCRIPT" ]; then
+  if "$FIREWALL_SCRIPT" >/dev/null 2>&1; then
+    info "die Firewall-Ausnahme ist aktiv (chain AIPLOY-AGENT, $FIREWALL_SCRIPT)"
+  else
+    warn "das Firewall-Skript $FIREWALL_SCRIPT meldete einen Fehler — die Ausnahme wird vom Timer (alle 10 Minuten) gesetzt; das Enrollment im Container kann dann erst danach laufen"
+  fi
+else
+  warn "kein Firewall-Skript gefunden (/etc/aiploy/firewall.sh) — die Ausnahme muss von Hand gesetzt werden, sonst erreicht der Container den Enrollment-Host nicht"
+fi
+
 # --- compose-Datei ablegen ---
 mkdir -p "$COMPOSE_DIR"
 install -m 0644 "$AIPLOY_VERIFY_DIR/agent-ui-compose.yaml" "$COMPOSE_FILE"
@@ -578,24 +618,6 @@ if [ "$READY" != 1 ]; then
   die "the container did not answer on http://$LISTEN_ADDR/api/info (60 attempts, ca. 60 s)"
 fi
 info "the container answers on http://$LISTEN_ADDR/api/info"
-
-# --- Marker-Datei für die Firewall-Ausnahme ---
-log "Marker-Datei"
-case "$API_HOST" in
-  api.*) ;;
-  *) warn "the API host '$API_HOST' does not follow the api.<domain> scheme — the agent-ui host must match aiployd's agent_ui_host setting" ;;
-esac
-(umask 077; {
-  printf '# Agent-UI marker file: the firewall chain AIPLOY-AGENT exists only while this file is present and enabled.\n'
-  printf 'subnet=%s\n' "$AGENT_SUBNET"
-  printf 'enabled=1\n'
-  printf 'container=%s\n' "$CONTAINER_NAME"
-  printf 'image=%s\n' "$IMAGE_NAME"
-  printf 'listen=%s\n' "$LISTEN_ADDR"
-  printf 'domain=%s\n' "$DOMAIN"
-} > "$CONF_FILE")
-chmod 0600 "$CONF_FILE"
-info "$CONF_FILE written (0600 root): subnet=$AGENT_SUBNET, enabled=1"
 
 # --- Caddy-Hinweis ---
 log "Caddy"

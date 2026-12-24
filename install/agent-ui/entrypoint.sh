@@ -55,8 +55,12 @@ log "Preflight ok (uid $CONTAINER_UID, kein Docker-Socket, kein Host-Pfad)"
 # bunx (OMOS) und opencode nicht gegen das read-only-FS arbeiten.
 export TMPDIR=/tmp
 export XDG_CACHE_HOME="$HOME/.cache"
+# XDG_STATE_HOME zeigt in das Daten-Volume: das Root-Dateisystem ist
+# read-only, und der Server (und OMOS) legen dort ihr Zustandsverzeichnis
+# an ("EROFS: read-only file system, mkdir '/home/opencode/.local/state'").
+export XDG_STATE_HOME="$HOME/.local/share/opencode/state"
 export BUN_INSTALL_CACHE_DIR=/tmp/bun-cache
-for d in "$HOME/.cache" "$HOME/.local/share/opencode" "$HOME/.config/opencode" "$AI_STATE_DIR" /tmp/bun-cache; do
+for d in "$HOME/.cache" "$HOME/.local/share/opencode" "$HOME/.config/opencode" "$AI_STATE_DIR" "$XDG_STATE_HOME" /tmp/bun-cache; do
   if ! mkdir -p "$d" 2>/dev/null; then
     warn "das Verzeichnis $d konnte nicht angelegt werden (Volume oder Rechte)"
   fi
@@ -76,7 +80,7 @@ require_writable() {
     rm -f "$d/.aiploy-write-probe" 2>/dev/null || true
   done
 }
-require_writable "$HOME/.local/share/opencode" "$HOME/.config/opencode" "$AI_STATE_DIR" /workspace
+require_writable "$HOME/.local/share/opencode" "$HOME/.config/opencode" "$AI_STATE_DIR" "$XDG_STATE_HOME" /workspace
 
 # Die Client-Config wird in den beschreibbaren Bereich kopiert: das
 # Secrets-Volume ist read-only gemountet, das Client-Zertifikat entsteht
