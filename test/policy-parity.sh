@@ -26,6 +26,13 @@
 # implementations, a summary. Exit 1 on any difference (or compose/config
 # failure, or manifest drift).
 #
+# The case list is written to a FILE first and the generator is checked: an
+# empty corpus (a broken generator, a truncated manifest) must never end in
+# "cases compared: 0, differences: 0, result: PARITY OK" — the parity proof
+# (SEC-16, 75 corpus files) would be vacuous while CI is green. The suite
+# therefore fails when the list is empty, when it holds fewer cases than
+# MIN_CASES or when a case of the list was not executed.
+#
 # Comparison rules: "service" and "rule" exactly; "value" semantically
 # (numbers by value regardless of int/float spelling, strings exactly,
 # nested structures recursively). The single documented exception: for rule
@@ -39,6 +46,11 @@ CORPUS="${AIPLOY_PARITY_CORPUS:-$REPO_ROOT/test/compose-corpus}"
 PYCHECK="${AIPLOY_POLICYCHECK_PY:-$REPO_ROOT/spikes/s2-policy/policycheck.py}"
 SSH_TARGET="${AIPLOY_PARITY_SSH:-test-03}"
 PROJECT="aiploy-parity"
+# The corpus of this repository holds 75 cases (60 malicious, 15 benign).
+# A smaller corpus means a missing file or a broken generator — the parity
+# proof would no longer cover the whole corpus. The minimum can be lowered
+# only for a deliberately smaller corpus (AIPLOY_PARITY_MIN_CASES).
+MIN_CASES="${AIPLOY_PARITY_MIN_CASES:-75}"
 
 WORK="$(mktemp -d /tmp/aiploy-policy-parity.XXXXXX)"
 REMOTE_DIR=""
@@ -210,6 +222,41 @@ TOTAL=0 DIFFS=0 CASE=0
 MAL_TOTAL=0 MAL_OK=0 BEN_TOTAL=0 BEN_OK=0
 declare -a FAIL_LINES=()
 
+# --- the case list ----------------------------------------------------------
+# The list is generated into a FILE and the status of the generator is
+# checked. A failure there was invisible until now: the process substitution
+# swallowed it and the suite compared zero cases and reported "PARITY OK".
+CASE_LIST="$WORK/cases.tsv"
+echo "== Fallliste erzeugen (Mindestzahl: $MIN_CASES)"
+if ! python3 - "$CORPUS/manifest.json" > "$CASE_LIST" <<'PYLIST'
+import json, sys
+manifest = json.load(open(sys.argv[1]))
+for name, rule in sorted(manifest.get("malicious", {}).items()):
+    print(f"malicious\t{name}\t{rule}")
+for name in manifest.get("benign", []):
+    print(f"benign\t{name}\t")
+PYLIST
+then
+  echo "FAIL  die Fallliste liess sich nicht erzeugen"; exit 1
+fi
+CASE_COUNT=$(awk 'NF {n++} END {print n+0}' "$CASE_LIST")
+EXPECT_CASES=$(python3 - "$CORPUS/manifest.json" <<'PYEXPECT'
+import json, sys
+manifest = json.load(open(sys.argv[1]))
+print(len(manifest.get("malicious", {})) + len(manifest.get("benign", [])))
+PYEXPECT
+) || { echo "FAIL  das Manifest liess sich nicht lesen"; exit 1; }
+if [ "$CASE_COUNT" -eq 0 ]; then
+  echo "FAIL  die Fallliste ist leer — der Paritaetsnachweis waere nichtig"; exit 1
+fi
+if [ "$CASE_COUNT" -lt "$MIN_CASES" ]; then
+  echo "FAIL  nur $CASE_COUNT Faelle in der Fallliste (Minimum $MIN_CASES)"; exit 1
+fi
+if [ "$CASE_COUNT" -ne "$EXPECT_CASES" ]; then
+  echo "FAIL  $CASE_COUNT Faelle in der Fallliste, das Manifest kennt $EXPECT_CASES"; exit 1
+fi
+echo "   $CASE_COUNT Faelle (Manifest: $EXPECT_CASES)"
+
 run_case() { # $1 file, $2 project dir, $3 label, $4 expected rule ("" = benign)
   local file="$1" dir="$2" label="$3" expected="$4"
   TOTAL=$((TOTAL+1)); CASE=$((CASE+1))
@@ -291,25 +338,33 @@ PYCLEAN
 }
 
 while IFS=$'\t' read -r kind name rule; do
+  [ -n "${kind:-}" ] || continue
   case "$kind" in
     malicious) run_case "$MAL_DIR/$name" "$MAL_DIR" "malicious/$name" "$rule" ;;
     benign)    run_case "$BEN_DIR/$name" "$BEN_DIR" "benign/$name" "" ;;
+    *) echo "FAIL  unbekannte Fallart '$kind' in der Fallliste"; exit 1 ;;
   esac
-done < <(python3 - "$CORPUS/manifest.json" <<'PYLIST'
-import json, sys
-manifest = json.load(open(sys.argv[1]))
-for name, rule in sorted(manifest.get("malicious", {}).items()):
-    print(f"malicious\t{name}\t{rule}")
-for name in manifest.get("benign", []):
-    print(f"benign\t{name}\t")
-PYLIST
-)
+done < "$CASE_LIST"
+
+# --- the corpus must be covered completely ----------------------------------
+# Every case of the list must have been executed (a case that was skipped
+# must not look green) and both categories must be present.
+if [ "$TOTAL" -ne "$CASE_COUNT" ]; then
+  FAIL_LINES+=("FAIL  nur $TOTAL von $CASE_COUNT Faellen ausgefuehrt")
+  echo "${FAIL_LINES[-1]}"
+  DIFFS=$((DIFFS+1))
+fi
+if [ "$MAL_TOTAL" -lt 1 ] || [ "$BEN_TOTAL" -lt 1 ]; then
+  FAIL_LINES+=("FAIL  Fallkategorien unvollstaendig (malicious $MAL_TOTAL, benign $BEN_TOTAL)")
+  echo "${FAIL_LINES[-1]}"
+  DIFFS=$((DIFFS+1))
+fi
 
 echo
 python3 "$WORK/counts.py" "$WORK/cases"
 echo
 echo "=== parity summary ==="
-echo "cases compared:      $TOTAL"
+echo "cases compared:      $TOTAL (Fallliste: $CASE_COUNT, Minimum: $MIN_CASES)"
 echo "differences:         $DIFFS"
 echo "manifest (Go):       malicious rejected with expected rule: $MAL_OK/$MAL_TOTAL, benign accepted: $BEN_OK/$BEN_TOTAL"
 if [ "$DIFFS" -ne 0 ]; then

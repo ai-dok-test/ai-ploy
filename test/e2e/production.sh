@@ -27,10 +27,16 @@ AGENT=$(awk '/^agent:/{print $2}' /var/lib/aiploy/bootstrap-tokens.txt 2>/dev/nu
 OPER=$(awk '/^operator:/{print $2}' /var/lib/aiploy/bootstrap-tokens.txt 2>/dev/null)
 [ -n "$DOMAIN" ] || { echo "no domain in /etc/aiploy/config.yaml — runs on the hosting host"; exit 2; }
 [ -n "$AGENT" ] && [ -n "$OPER" ] || { echo "bootstrap tokens missing (/var/lib/aiploy/bootstrap-tokens.txt)"; exit 2; }
-PASS=0; FAIL=0
+PASS=0; FAIL=0; SKIP=0
+SKIPPED=""
 ok(){ echo "PASS  $*"; PASS=$((PASS+1)); }
 info(){ echo "   $*"; }
 bad(){ echo "FAIL  $*"; FAIL=$((FAIL+1)); }
+# skip PART REASON: der Teil konnte nicht laufen (eine Voraussetzung fehlt).
+# Er wird gezaehlt und in der Zusammenfassung genannt — ein stillschweigend
+# uebersprungener Teil darf nicht wie ein vollstaendiger Lauf aussehen.
+skip(){ echo "SKIP  $1: $2"; SKIP=$((SKIP+1)); SKIPPED="$SKIPPED
+  $1 ($2)"; }
 # api METHOD PATH [TOKEN] [BODY] -> setzt CODE und BODY_OUT
 api(){
   local method=$1 path=$2 token=${3:-$AGENT} body=${4:-} attempt=0
@@ -144,7 +150,11 @@ rm -rf "$REPO"; cp -a "$SRC" "$REPO"
   git tag v3.0.0-rc1; git tag v3.0.0-beta.1
 ) || { bad "Test-Repo $REPO konnte nicht angelegt werden"; echo; echo "PRODUCTION: $PASS passed, $FAIL failed"; exit 1; }
 grep -q 'state:' "$REPO/compose.yaml" 2>/dev/null && HAS_VOLUME=1
-[ "$HAS_VOLUME" = 1 ] && info "Stack mit benanntem Volume (state) — Backup-Teil läuft" || info "Stack ohne benanntes Volume — Backup-Teil wird übersprungen"
+if [ "$HAS_VOLUME" = 1 ]; then
+  info "Stack mit benanntem Volume (state) — Backup-Teil läuft"
+else
+  skip "Backup-Teil (benanntes Volume)" "der Stack hat kein benanntes Volume"
+fi
 
 echo "== Projekt + Production-Rechte"
 api POST /projects "$AGENT" "{\"name\":\"$PROJ\",\"repo_url\":\"$REPO\"}"; expect "$CODE" 201 "project $PROJ created"
@@ -246,7 +256,7 @@ if [ "$HAS_VOLUME" = 1 ]; then
     bad "worker container of aiploy-$PROJ-production not found"
   fi
 else
-  info "kein benanntes Volume im Stack — Backup-Teil übersprungen"
+  skip "Backup-Teil (benanntes Volume)" "kein benanntes Volume im Stack"
 fi
 
 echo "== Destroy und Projekt-Löschung (Operator only)"
@@ -277,5 +287,8 @@ PY
 info "Repo, Container, Volumes, Networks und Projektzeile entfernt"
 
 echo
-echo "PRODUCTION: $PASS passed, $FAIL failed"
+echo "PRODUCTION: $PASS passed, $FAIL failed, $SKIP skipped"
+if [ -n "$SKIPPED" ]; then
+  echo "SKIPPED PARTS:$SKIPPED"
+fi
 [ "$FAIL" -eq 0 ]

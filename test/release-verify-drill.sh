@@ -139,7 +139,11 @@ run_case() { # run_case NR INSTALLER EXPECT(0|nonzero) DESC [MUST_MATCH_REGEX] C
   else
     [ "$rc" -ne 0 ] || verdict=MISMATCH
   fi
-  if [ -n "$must" ] && ! printf '%s' "$out" | grep -qE -- "$must"; then
+  # Das Muster wird gegen eine Datei geprueft: ein 'grep -q' in einer
+  # Pipeline bricht bei 'set -o pipefail' nach dem Treffer ab (SIGPIPE,
+  # Status 141) — eine lange Ausgabe wuerde als MISMATCH gemeldet.
+  printf '%s' "$out" > "$TMP/case.out"
+  if [ -n "$must" ] && ! grep -qE -- "$must" "$TMP/case.out"; then
     verdict=MISMATCH   # exit code alone is not enough: the pattern is part of the contract
   fi
   printf '| %2s | %-5s | %-58s | %8s | %6s | %-8s |\n' "$nr" "$inst" "$desc" "$expect" "$rc" "$verdict"
@@ -193,6 +197,10 @@ run_case 7 agent 0 'legacy layout + --allow-unsigned --release-version' 'WARNING
   "${AGENT[@]}" --allow-unsigned --release-version "$TAG" --release "$URL/legacy"
 
 # --- Case 8: URL without a v… segment, no --release-version -> non-zero
+# Das Release wird vorher wiederhergestellt: sonst liefe der Fall gegen
+# das von Fall 4 manipulierte Release und wuerde ueber die Pruefsumme
+# fehlschlagen — eine kaputte URL-Segmentpruefung bliebe unbemerkt.
+restore_release
 run_case 8 host  nonzero 'URL without v… segment, no --release-version' "${HOST[@]}"  --release "$URL/release"
 run_case 8 agent nonzero 'URL without v… segment, no --release-version' "${AGENT[@]}" --release "$URL/release"
 
@@ -210,6 +218,10 @@ if [ -e "${TMPDIR:-/tmp}/evil" ]; then
 fi
 
 # --- Case 11: wrong AIPLOY_TEST_MINISIGN_PUBKEY (valid, different key) -> non-zero
+# Eigenes Release: der Fall prueft den Anker des Vertrauens, nicht die
+# Pruefsumme (ein manipuliertes Release wuerde auch hier fehlschlagen und
+# die Pruefung des Ankers verdecken).
+restore_release
 run_case 11 host  nonzero 'wrong AIPLOY_TEST_MINISIGN_PUBKEY'           env AIPLOY_TEST_MINISIGN_PUBKEY="$TMP/other.pub" "${HOST[@]}"  --release "$URL/release" --release-version "$TAG"
 run_case 11 agent nonzero 'wrong AIPLOY_TEST_MINISIGN_PUBKEY'           env AIPLOY_TEST_MINISIGN_PUBKEY="$TMP/other.pub" "${AGENT[@]}" --release "$URL/release" --release-version "$TAG"
 

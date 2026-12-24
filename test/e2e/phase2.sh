@@ -60,7 +60,7 @@ echo "== Defekten Commit auf main pushen -> Auto-Rollback erwartet"
 printf '\nRUN exit 1\n' >> Dockerfile
 git add -A; git commit -qm "break build"
 # warte auf ein fehlgeschlagenes Deployment und danach einen erfolgreichen Rollback
-DEADLINE=$((SECONDS+180)); SEEN_FAIL=0
+DEADLINE=$((SECONDS+180)); SEEN_FAIL=0; SEEN_RB=0
 while [ $SECONDS -lt $DEADLINE ]; do
   DEP=$(api GET /projects/p7shop/environments/preview/deployments)
   if printf '%s' "$DEP" | grep -q '"code": "build_failed"\|"code": *"build_failed"\|build_failed'; then SEEN_FAIL=1; fi
@@ -75,6 +75,7 @@ srcs=[x.get('source') for x in ds]
 ok_rb=any(s=='succeeded' and src=='rollback' for s,src in zip(states,srcs))
 print('RB_OK' if ok_rb else '')
 " "$DEP" | grep -q RB_OK; then
+    SEEN_RB=1
     # The environment status can lag the deployment status briefly: wait until ready.
     RB_OK=0; RBDL=$((SECONDS+60))
     while [ $SECONDS -lt $RBDL ]; do
@@ -88,6 +89,10 @@ print('RB_OK' if ok_rb else '')
   sleep 5
 done
 [ "$SEEN_FAIL" = 1 ] && ok "fehlgeschlagenes Deployment sichtbar" || bad "kein fehlgeschlagenes Deployment gesehen"
+# Der Rollback muss gesehen worden sein: ohne diese Zeile endete die
+# Schleife nach 180 s ohne eine Fehlermeldung — der Test meldete Erfolg,
+# obwohl der Auto-Rollback nie stattgefunden hatte.
+[ "$SEEN_RB" = 1 ] && ok "Auto-Rollback als Deployment gesehen" || bad "kein Auto-Rollback gesehen (die Schleife endete nach 180 s)"
 
 echo "== Fix auf main -> preview zieht nach"
 git checkout -q HEAD~1 -- Dockerfile

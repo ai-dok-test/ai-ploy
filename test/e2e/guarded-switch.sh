@@ -36,8 +36,12 @@ api_code(){ curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $O
 # stamps it.
 via_caddy(){ curl -sS --cacert "$ROOT" --cert "$CERT" --key "$KEY" --max-time 15 \
   --resolve "api.$DOMAIN:443:127.0.0.1" -H "Authorization: Bearer $OPER" "$@"; }
-via_caddy_code(){ curl -sS -o /dev/null -w '%{http_code}' --cacert "$ROOT" --cert "$CERT" --key "$KEY" --max-time 15 \
-  --resolve "api.$DOMAIN:443:127.0.0.1" -H "Authorization: Bearer $OPER" "$@"; }
+# via_caddy_code gives the HTTP status AND the exit code of curl back
+# ("<code> <rc>"): the status "000" alone does not prove that the platform
+# is unreachable — a certificate problem (curl 60) or an unresolvable name
+# (6) looks the same, and the check would pass for the wrong reason.
+via_caddy_code(){ local rc=0 code; code=$(curl -sS -o /dev/null -w '%{http_code}' --cacert "$ROOT" --cert "$CERT" --key "$KEY" --max-time 15 \
+  --resolve "api.$DOMAIN:443:127.0.0.1" -H "Authorization: Bearer $OPER" "$@") || rc=$?; echo "$code $rc"; }
 setting(){ api "$API/settings" | python3 -c "import json,sys; s=[x for x in json.load(sys.stdin)['settings'] if x['key']=='$1']; print(s[0]['value'], s[0]['source'])"; }
 pending_gen(){ api "$API/settings/pending" | python3 -c "import json,sys; p=json.load(sys.stdin).get('pending'); print(p['generation'] if p else '')"; }
 # The audits of the switch live in the audit table (not in the journal):
@@ -57,7 +61,7 @@ sys.exit(1)"; }
 H0=$(sha256sum "$CF" | cut -c1-16)
 echo "== Preconditions"
 [ -z "$(pending_gen)" ] && ok "no switch pending" || { bad "a switch is already pending"; exit 1; }
-C=$(via_caddy_code "https://api.$DOMAIN/v1/ping"); expect "$C" 200 "API reachable through Caddy before the drill"
+read -r C RC <<< "$(via_caddy_code "https://api.$DOMAIN/v1/ping")"; expect "$C" 200 "API reachable through Caddy before the drill (curl rc=$RC)"
 read -r CUR_CIDR CUR_SRC < <(setting mtls_enroll_cidrs)
 info "current mtls_enroll_cidrs: $CUR_CIDR ($CUR_SRC)"
 NEW_CIDR="$CUR_CIDR,$EXTRA_CIDR"
@@ -81,14 +85,23 @@ sleep 2
 [ "$(sha256sum "$CF" | cut -c1-16)" = "$H0" ] && ok "Caddyfile not written while pending" || bad "Caddyfile changed during a pending switch"
 P=$(pending_gen); [ "$P" = "$GEN" ] && ok "GET /settings/pending shows the switch" || bad "pending = '$P', want the generation"
 audit_has settings.proxy_pending 2m && ok "audit settings.proxy_pending" || bad "settings.proxy_pending not audited"
-C=$(via_caddy_code "https://api.$DOMAIN/v1/ping"); [ "$C" = "000" ] && ok "platform unreachable through the switched configuration (as expected)" || bad "API still answers through the switched configuration ($C)"
+# Die Plattform muss unter der gewechselten Konfiguration nicht antworten.
+# Der Fehler muss ein Verbindungs-/TLS-Fehler sein (7 = keine Verbindung,
+# 28 = Zeitueberschreitung, 35 = TLS-Fehler, 52 = leere Antwort) — ein
+# Zertifikatsproblem (60) waere ein Fehler des Tests, nicht der Schalter.
+read -r C RC <<< "$(via_caddy_code "https://api.$DOMAIN/v1/ping")"
+case "$RC" in
+  7|28|35|52) [ "$C" = "000" ] && ok "platform unreachable through the switched configuration (as expected, curl rc=$RC)" || bad "the platform answered ($C) although the switch is pending" ;;
+  60) bad "the client certificate was rejected (curl rc=60) — the check would pass for the wrong reason" ;;
+  *) bad "unexpected curl result (code=$C rc=$RC) — the platform could not be tested" ;;
+esac
 C=$(api_code -X POST "$API/settings/pending/confirm"); expect "$C" 409 "confirm without the generation marker does not count (409)"
 audit_has settings.pending_reloaded 2m && ok "audit settings.pending_reloaded (marker-less confirm)" || bad "settings.pending_reloaded not audited"
 info "waiting for the deadline (60 s) …"
 sleep 63
 audit_has settings.reverted 2m && ok "audit settings.reverted (timer)" || bad "settings.reverted not audited at the deadline"
 [ -z "$(pending_gen)" ] && ok "nothing pending after the revert" || bad "still pending after the deadline"
-C=$(via_caddy_code "https://api.$DOMAIN/v1/ping"); expect "$C" 200 "API reachable again after the revert"
+read -r C RC <<< "$(via_caddy_code "https://api.$DOMAIN/v1/ping")"; expect "$C" 200 "API reachable again after the revert (curl rc=$RC)"
 [ "$(sha256sum "$CF" | cut -c1-16)" = "$H0" ] && ok "Caddyfile byte-identical over the whole failed switch" || bad "Caddyfile changed"
 
 echo "== (b) a switch that succeeds: enrollment CIDR list, with a Caddy restart in between"
@@ -101,10 +114,10 @@ read -r V S < <(setting mtls_enroll_cidrs); [ "$V" = "$CUR_CIDR" ] && ok "handle
 systemctl restart caddy
 for _ in $(seq 1 50); do [ -S /run/caddy/admin.sock ] && break; sleep 0.2; done; sleep 1
 info "Caddy restarted: it runs the file (the previous configuration)"
-C=$(via_caddy_code -X POST "https://api.$DOMAIN/v1/settings/pending/confirm")
+read -r C RC <<< "$(via_caddy_code -X POST "https://api.$DOMAIN/v1/settings/pending/confirm")"
 expect "$C" 409 "confirmation after a Caddy restart does not count (409, marker missing)"
 sleep 2
-C=$(via_caddy_code -X POST "https://api.$DOMAIN/v1/settings/pending/confirm")
+read -r C RC <<< "$(via_caddy_code -X POST "https://api.$DOMAIN/v1/settings/pending/confirm")"
 expect "$C" 200 "second confirmation through the re-loaded switched configuration (200)"
 audit_has settings.confirmed 2m && ok "audit settings.confirmed" || bad "settings.confirmed not audited"
 read -r V S < <(setting mtls_enroll_cidrs)
@@ -118,7 +131,7 @@ echo "== (b2) back to the original value"
 RESP=$(api -X PUT -d '{"settings":{"mtls_enroll_cidrs":"'"$CUR_CIDR"'"},"confirm_seconds":120}' -w ' %{http_code}' "$API/settings/proxy")
 CODE=${RESP##* }; expect "$CODE" 202 "switch back accepted"
 sleep 1
-C=$(via_caddy_code -X POST "https://api.$DOMAIN/v1/settings/pending/confirm"); expect "$C" 200 "switch back confirmed"
+read -r C RC <<< "$(via_caddy_code -X POST "https://api.$DOMAIN/v1/settings/pending/confirm")"; expect "$C" 200 "switch back confirmed"
 read -r V S < <(setting mtls_enroll_cidrs); [ "$V" = "$CUR_CIDR" ] && ok "mtls_enroll_cidrs back to $V (source $S)" || bad "mtls_enroll_cidrs = '$V'"
 
 echo "== (c) a leftover pending switch at daemon start"
@@ -131,7 +144,7 @@ audit_has settings.reverted 2m && ok "audit settings.reverted at daemon start" |
 [ -z "$(pending_gen)" ] && ok "nothing pending after the daemon restart" || bad "pending adopted or kept at daemon start"
 read -r V S < <(setting mtls_enroll_cidrs); [ "$V" = "$CUR_CIDR" ] && ok "confirmed value intact ($V)" || bad "value after restart = '$V'"
 grep -q "$EXTRA_CIDR" "$CF" && bad "the file carries the never confirmed value" || ok "Caddyfile carries the confirmed configuration only"
-C=$(via_caddy_code "https://api.$DOMAIN/v1/ping"); expect "$C" 200 "API reachable after the daemon restart"
+read -r C RC <<< "$(via_caddy_code "https://api.$DOMAIN/v1/ping")"; expect "$C" 200 "API reachable after the daemon restart (curl rc=$RC)"
 
 echo
 echo "GUARDED-SWITCH: $PASS passed, $FAIL failed"

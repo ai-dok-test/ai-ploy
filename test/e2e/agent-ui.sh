@@ -18,6 +18,20 @@
 # The TOTP seed is either given in AIPLOY_AGENTUI_TOTP_SECRET or taken from
 # the enrollment page of the gate (the gate and the dashboard share the
 # seed of the operator account).
+#
+# Discipline (a check that was never executed must not look green):
+#   * a part that cannot run is counted as SKIP and named in the summary;
+#   * the MANDATORY parts (A: the isolation of the container, B: the gate,
+#     C: the agent over the API, D: the firewall exception) must run — a
+#     skipped mandatory part is a FAIL; only the restart of aiployd is
+#     optional (it is counted and named, but not a FAIL);
+#   * the suite asserts a minimum number of executed checks (MIN_CHECKS), so
+#     a half-skipped run cannot look green;
+#   * no 'grep -q' in a pipeline: with 'set -o pipefail' grep leaves the
+#     pipeline early, the SIGPIPE makes the pipeline fail with 141 and the
+#     branch would be taken for the wrong reason. The lists are written to
+#     a file and the file is searched.
+#
 # Result: PASS/FAIL lines and a summary; exit != 0 on FAIL.
 set -uo pipefail
 DOMAIN=$(awk -F': ' '/^domain:/{print $2}' /etc/aiploy/config.yaml)
@@ -31,11 +45,27 @@ CERT=${AIPLOY_CLIENT_CERT:-}; KEY=${AIPLOY_CLIENT_KEY:-}
 USER_NAME=${AIPLOY_DASHBOARD_USER:-admin}
 PWFILE=${AIPLOY_DASHBOARD_PASSWORD_FILE:-}
 TOTP_SECRET=${AIPLOY_AGENTUI_TOTP_SECRET:-}
-PASS=0; FAIL=0
+# A complete run executes about 32 checks; a run below this limit was
+# incomplete (a part was skipped).
+MIN_CHECKS=20
+PASS=0; FAIL=0; SKIP=0
+SKIPPED=""
 ok(){ echo "PASS  $*"; PASS=$((PASS+1)); }
 bad(){ echo "FAIL  $*"; FAIL=$((FAIL+1)); }
 info(){ echo "   $*"; }
+# skip PART REASON: the part could not run. A skipped MANDATORY part is a
+# FAIL — the suite must not look green with a hole in it.
+skip(){ echo "SKIP  $1: $2"; SKIP=$((SKIP+1)); SKIPPED="$SKIPPED
+  $1 ($2)"; FAIL=$((FAIL+1)); }
+# skip_optional PART REASON: the part is optional (it needs a tool that the
+# host may not have). It is counted and named, but it is not a FAIL.
+skip_optional(){ echo "SKIP  $1: $2"; SKIP=$((SKIP+1)); SKIPPED="$SKIPPED
+  $1 ($2, optional)"; }
 expect(){ [ "$1" = "$2" ] && ok "$3" || bad "$3 (got $1, want $2)"; }
+# container_running: the list of the containers is written to a file and the
+# file is searched — a 'grep -q' in a pipeline would abort the pipeline with
+# 141 (pipefail) and the branch would be taken for the wrong reason.
+container_running(){ docker ps --format '{{.Names}}' > "$D/ps.names" 2>/dev/null; grep -qx "$CONTAINER" "$D/ps.names"; }
 
 [ -f "$ROOT" ] || { echo "the CA root $ROOT is missing"; exit 2; }
 [ -n "$PWFILE" ] && [ -f "$PWFILE" ] || { echo "AIPLOY_DASHBOARD_PASSWORD_FILE (0600) with the operator password is required"; exit 2; }
@@ -64,7 +94,7 @@ PYEOF
 }
 
 echo "== Part A: die Isolation des Containers (Negativtests §12.3)"
-if ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
+if ! container_running; then
   bad "der Container $CONTAINER laeuft nicht"
   info "docker ps: $(docker ps -a --format '{{.Names}}\t{{.Status}}' | grep -i agent || echo '(kein Container)')"
 else
@@ -252,11 +282,12 @@ fi
 
 echo
 echo "== Part C: der Agent arbeitet ueber die API"
-if docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
+if container_running; then
   # Ein Projekt anlegen und ausrollen (der Agent arbeitet mit Token und
   # mTLS, ohne SSH und ohne Docker-Socket).
   PROJ="agentui$(date +%s | tail -c 5)"
   OUT=$(docker exec "$CONTAINER" sh -c "AIPLOY_CONFIG=/home/opencode/.local/share/opencode/aiploy/config.json aiploy project create $PROJ /tmp/agentui-probe" 2>&1 | tr -d '\r')
+  RC=$?
   # Das Testprojekt wieder entfernen: es steht sonst im Seiten-Sweep des
   # Dashboards (dort wird das erste Projekt geprueft) und ohne Umgebungen
   # fehlen drei Checks in der Dashboard-Suite.
@@ -265,12 +296,19 @@ if docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
     curl -sS -m 10 -X DELETE -H "Authorization: Bearer $OPER" "http://127.0.0.1:8080/v1/projects/$PROJ" >/dev/null 2>&1 || true
     info "das Testprojekt $PROJ ist wieder entfernt"
   fi
-  case "$OUT" in
-    *"project_create"*|*"created"*|*"ok"*|*"aiploy_"*) ok "aiploy project_create: $OUT" ;;
-    *) bad "aiploy project_create: $OUT" ;;
-  esac
+  # Der Exit-Code entscheidet, nicht ein Teilstring: das Muster '*"ok"*'
+  # trifft auch "br**ok**en" und "b**ok**" — ein Fehler, der 'ok' erwaehnt,
+  # waere als PASS gemeldet worden.
+  if [ "$RC" -ne 0 ]; then
+    bad "aiploy project_create ist fehlgeschlagen (rc=$RC): $OUT"
+  else
+    case "$OUT" in
+      *"project_create"*|*"created"*|*"aiploy_"*) ok "aiploy project_create: $OUT" ;;
+      *) bad "aiploy project_create: unerwartete Ausgabe: $OUT" ;;
+    esac
+  fi
 else
-  info "uebersprungen (kein Container)"
+  skip "Part C (der Agent ueber die API)" "kein Container $CONTAINER"
 fi
 
 echo
@@ -293,11 +331,13 @@ if command -v iptables >/dev/null 2>&1; then
     bad "der Sprung steht nicht vor dem DROP (Sprung=$AG Drop=$DR)"
   fi
   # Idempotenz: der Firewall-Timer laeuft alle 10 Minuten.
-  /etc/aiploy/firewall.sh >/dev/null 2>&1 || install/firewall.sh >/dev/null 2>&1
+  if ! /etc/aiploy/firewall.sh >/dev/null 2>&1 && ! install/firewall.sh >/dev/null 2>&1; then
+    bad "das Firewall-Skript laeuft nicht durch"
+  fi
   N2=$(iptables -S AIPLOY-AGENT 2>/dev/null | grep -c -- '-j ACCEPT')
   expect "$N2" "1" "die Regel bleibt nach einem weiteren Lauf genau einmal ($N2)"
 else
-  info "uebersprungen (kein iptables auf diesem Host)"
+  skip "Part D (die Firewall-Ausnahme)" "kein iptables auf diesem Host"
 fi
 # Der Neustart von aiployd darf die Route nicht verlieren.
 # Achtung: kein 'grep -q' in einer Pipeline — bei 'set -o pipefail' bricht
@@ -309,9 +349,18 @@ if [ "$(systemctl list-unit-files 2>/dev/null | grep -c '^aiployd\.service')" -g
   C=$(code "$BASE/__aiploy/login")
   expect "$C" "200" "die Route ueberlebt den Neustart von aiployd"
 else
-  info "uebersprungen (kein aiployd.service)"
+  skip_optional "der Neustart von aiployd" "kein aiployd.service"
 fi
 
 echo
-echo "SUMMARY: $PASS passed, $FAIL failed"
+echo "SUMMARY: $PASS passed, $FAIL failed, $SKIP skipped"
+if [ -n "$SKIPPED" ]; then
+  echo "SKIPPED PARTS:$SKIPPED"
+fi
+# Ein Lauf mit weniger als MIN_CHECKS Pruefungen war unvollstaendig: die
+# Suite darf nicht gruen sein, wenn ein Pflichtteil fehlt.
+if [ $((PASS + FAIL)) -lt "$MIN_CHECKS" ]; then
+  echo "FAIL  nur $((PASS + FAIL)) Pruefungen ausgefuehrt (want at least $MIN_CHECKS) — der Lauf war unvollstaendig"
+  FAIL=$((FAIL+1))
+fi
 [ "$FAIL" -eq 0 ] || exit 1

@@ -173,7 +173,17 @@ for h in "x-frame-options: DENY" "referrer-policy: same-origin" "x-content-type-
   grep -qi "^$h" "$D/h" && ok "header ${h%%:*}" || bad "header missing: $h"
 done
 grep -qi '^set-cookie: __Host-aiploy_csrf_login=.*; Path=/; HttpOnly; Secure; SameSite=Lax' "$D/h" && ok "pre-session cookie __Host-aiploy_csrf_login (Secure, HttpOnly, Lax, Path=/, no Domain)" || bad "pre-session cookie flags"
-grep -i "^set-cookie" "$D/h" | grep -qi "domain=" && bad "a cookie carries a Domain attribute" || ok "no cookie carries a Domain"
+# Die Cookie-Pruefung und die Inline-Pruefungen lesen eine Datei: sie
+# duerfen nicht "gruen" melden, wenn die Datei ueberhaupt keine passende
+# Zeile enthaelt (vorher loeste die leere Pipeline den PASS-Zweig aus).
+grep -i "^set-cookie" "$D/h" > "$D/cookies" || true
+if [ ! -s "$D/cookies" ]; then
+  bad "die Antwort traegt kein Set-Cookie — die Cookie-Pruefung pruefte nichts"
+elif grep -qi "domain=" "$D/cookies"; then
+  bad "a cookie carries a Domain attribute"
+else
+  ok "no cookie carries a Domain"
+fi
 grep -qi '<script>[^<]' "$D/page" && bad "inline script in the login page" || ok "no inline script"
 grep -qi ' style=' "$D/page" && bad "inline style in the login page" || ok "no inline style"
 C=$(req -o /dev/null -w '%{http_code} %{redirect_url}' "$BASE/hosts/local"); expect "$C" "303 $BASE/login" "unauthenticated request redirects to /login"
@@ -194,9 +204,28 @@ grep -q "aiploy_csrf" "$J" && bad "pre-session cookie survived the login" || ok 
 echo "== Seiten-Sweep (lokal + angebundener Host) und Marker-Test"
 MARKER="dash-e2e-marker-$(date +%s)"
 PROJ=$(curl -sS -H "Authorization: Bearer $OPER" "$API/projects" | python3 -c "import json,sys; ps=[p['name'] for p in json.load(sys.stdin)['projects']]; print(ps[0] if ps else '')")
+# Der Marker-Test prueft NICHTS, wenn es kein Projekt gibt (vorher wurde
+# der Marker nie gesetzt, keine Seite geputzt — und trotzdem PASS gemeldet).
+if [ -z "$PROJ" ]; then
+  bad "kein Projekt fuer den Marker-Test (der Secret-Leck-Test pruefte nichts)"
+fi
 ENVS=""
-[ -n "$PROJ" ] && ENVS=$(curl -sS -H "Authorization: Bearer $OPER" "$API/projects/$PROJ" | python3 -c "import json,sys; print(' '.join(e['env'] for e in json.load(sys.stdin)['project']['environments']))")
-[ -n "$PROJ" ] && curl -sS -o /dev/null -X PUT -H "Authorization: Bearer $OPER" -H 'Content-Type: application/json' -d "{\"secrets\":{\"E2E_MARKER\":\"$MARKER\"}}" "$API/projects/$PROJ/environments/dev/secrets"
+[ -n "$PROJ" ] && ENVS=$(curl -sS -H "Authorization: Bearer $OPER" "$API/projects/$PROJ" | python3 -c "import json,sys; print(' '.join(e['env'] for e in json.load(sys.stdin)['project']['environments'])))")
+# Der Marker wird gesetzt und danach nachgelesen: die API gibt nur die
+# NAMEN der Geheimnisse zurueck, der gesetzte NAME beweist aber, dass der
+# Schreibpfad gearbeitet hat (vorher konnte der Marker nie gesetzt
+# worden sein und der Sweep pruefte nichts).
+PUT_CODE=0
+if [ -n "$PROJ" ]; then
+  PUT_CODE=$(curl -sS -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $OPER" -H 'Content-Type: application/json' -d "{\"secrets\":{\"E2E_MARKER\":\"$MARKER\"}}" "$API/projects/$PROJ/environments/dev/secrets")
+fi
+STORED=0
+if [ -n "$PROJ" ]; then
+  STORED=$(curl -sS -H "Authorization: Bearer $OPER" "$API/projects/$PROJ/environments/dev/secrets" | python3 -c "import json,sys; print(1 if 'E2E_MARKER' in json.load(sys.stdin).get('keys',[]) else 0)" 2>/dev/null || echo 0)
+fi
+if [ "$PUT_CODE" != "200" ] || [ "$STORED" != "1" ]; then
+  bad "der Marker wurde nicht gespeichert (PUT=$PUT_CODE, zurueckgelesen=$STORED) — der Sweep pruefte nichts"
+fi
 HOSTID=$(curl -sS -H "Authorization: Bearer $OPER" "$API/hosts" | python3 -c "import json,sys; hs=json.load(sys.stdin)['hosts']; print(hs[0]['id'] if hs else '')")
 PAGES=(/hosts /hosts/local /hosts/local/tokens /hosts/local/mtls /hosts/local/github-app /hosts/local/settings /hosts/local/logs /hosts/local/audit /hosts/local/metrics /account)
 [ -n "$PROJ" ] && { PAGES+=("/hosts/local/projects/$PROJ" "/hosts/local/projects/$PROJ/production"); for e in $ENVS; do PAGES+=("/hosts/local/projects/$PROJ/environments/$e"); done; }

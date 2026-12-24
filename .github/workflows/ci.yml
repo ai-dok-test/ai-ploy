@@ -39,6 +39,11 @@ jobs:
         run: go vet ./...
       - name: go test
         run: go test ./... -count=1
+      - name: go test (race detector)
+        # The race detector finds the data races of the background loops of
+        # the daemon and of the test fixtures (two races in the fixtures were
+        # invisible without it). The step is a hard gate: a race is a bug.
+        run: go test -race ./... -count=1
       - name: Shell syntax
         run: |
           find . -path ./.git -prune -o -type f -name '*.sh' -print0 | xargs -0 -n 1 bash -n

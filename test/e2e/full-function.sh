@@ -49,10 +49,16 @@ if [ -n "${AIPLOY_CLIENT_CERT:-}" ] && [ -n "${AIPLOY_CLIENT_KEY:-}" ]; then
 fi
 AGENT=$(awk '/^agent:/{print $2}' /var/lib/aiploy/bootstrap-tokens.txt)
 OPER=$(awk '/^operator:/{print $2}' /var/lib/aiploy/bootstrap-tokens.txt)
-PASS=0; FAIL=0
+PASS=0; FAIL=0; SKIP=0
+SKIPPED=""
 ok(){ echo "PASS  $*"; PASS=$((PASS+1)); }
 info(){ echo "   $*"; }
 bad(){ echo "FAIL  $*"; FAIL=$((FAIL+1)); }
+# skip PART REASON: der Teil konnte nicht laufen (ein Werkzeug fehlt). Er
+# wird gezaehlt und in der Zusammenfassung genannt — ein stillschweigend
+# uebersprungener Teil darf nicht wie ein vollstaendiger Lauf aussehen.
+skip(){ echo "SKIP  $1: $2"; SKIP=$((SKIP+1)); SKIPPED="$SKIPPED
+  $1 ($2)"; }
 # api METHOD PATH TOKEN BODY -> setzt CODE und BODY_OUT
 api(){
   local method=$1 path=$2 token=${3:-$AGENT} body=${4:-} attempt=0
@@ -222,7 +228,7 @@ if command -v dig >/dev/null; then
   A=$(dig @10.10.10.31 +short example.com | head -1)
   [ -n "$A" ] && ok "dns recursion via upstream" || bad "dns recursion empty"
 else
-  info "dig missing, DNS check skipped"
+  skip "die DNS-Pruefungen" "dig fehlt auf diesem Host"
 fi
 
 echo "== Backups (beta mit Volume: p9shop, operator)"
@@ -265,5 +271,8 @@ done
 api GET /tokens "$OPER" >/dev/null
 
 echo
-echo "FULL-FUNCTION: $PASS passed, $FAIL failed"
+echo "FULL-FUNCTION: $PASS passed, $FAIL failed, $SKIP skipped"
+if [ -n "$SKIPPED" ]; then
+  echo "SKIPPED PARTS:$SKIPPED"
+fi
 [ "$FAIL" -eq 0 ]
