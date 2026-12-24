@@ -63,7 +63,9 @@ type DashboardOperatorRow struct {
 
 // DashboardSessionRow is one dashboard session. The id is the SHA-256 of
 // the raw session id; CSRF is the token of the session (per-session, not a
-// secret of the same value class as the session id).
+// secret of the same value class as the session id). Scope names the
+// population the session belongs to: the dashboard and the agent-UI gate
+// keep separate populations (docs/plan/agent-ui.md §6.3).
 type DashboardSessionRow struct {
 	IDHash     string
 	OperatorID int
@@ -73,7 +75,17 @@ type DashboardSessionRow struct {
 	LastSeenAt string
 	ExpiresAt  string
 	RevokedAt  string
+	Scope      string
 }
+
+// The session scopes (docs/plan/agent-ui.md §6.3).
+const (
+	// SessionScopeDashboard is the scope of the dashboard's own sessions.
+	SessionScopeDashboard = "dashboard"
+	// SessionScopeAgentUI is the scope of the sessions of the gate in
+	// front of the OpenCode container.
+	SessionScopeAgentUI = "agentui"
+)
 
 // DashboardOperator returns the dashboard account; ok is false when no
 // account exists (first run — the setup page shows).
@@ -109,10 +121,12 @@ func (s *Store) DeleteDashboardOperator() error {
 }
 
 // CreateDashboardSession inserts a session row. idHash is the SHA-256 of
-// the raw session id — the plaintext never reaches this call.
-func (s *Store) CreateDashboardSession(idHash, csrf string, operatorID int, ip, createdAt, lastSeenAt, expiresAt string) error {
-	_, err := s.db.Exec(`INSERT INTO dashboard_sessions(id_hash,operator_id,csrf,ip,created_at,last_seen_at,expires_at,revoked_at) VALUES(?,?,?,?,?,?,?,'')`,
-		idHash, operatorID, csrf, ip, createdAt, lastSeenAt, expiresAt)
+// the raw session id — the plaintext never reaches this call. The scope
+// names the population the session belongs to (an empty scope is the
+// dashboard's).
+func (s *Store) CreateDashboardSession(idHash, csrf string, operatorID int, ip, createdAt, lastSeenAt, expiresAt, scope string) error {
+	_, err := s.db.Exec(`INSERT INTO dashboard_sessions(id_hash,operator_id,csrf,ip,created_at,last_seen_at,expires_at,revoked_at,scope) VALUES(?,?,?,?,?,?,?,'',?)`,
+		idHash, operatorID, csrf, ip, createdAt, lastSeenAt, expiresAt, normalizeScope(scope))
 	return err
 }
 
@@ -123,7 +137,7 @@ func (s *Store) CreateDashboardSession(idHash, csrf string, operatorID int, ip, 
 // between the verification of the password and this insert, and the
 // session of the old password must not survive the reset. Nothing is
 // written then.
-func (s *Store) CreateDashboardSessionForHash(idHash, csrf, ip, createdAt, lastSeenAt, expiresAt, expectedPasswordHash string) (bool, error) {
+func (s *Store) CreateDashboardSessionForHash(idHash, csrf, ip, createdAt, lastSeenAt, expiresAt, expectedPasswordHash, scope string) (bool, error) {
 	ctx := context.Background()
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
@@ -139,9 +153,9 @@ func (s *Store) CreateDashboardSessionForHash(idHash, csrf, ip, createdAt, lastS
 			_, _ = conn.ExecContext(ctx, "ROLLBACK")
 		}
 	}()
-	res, err := conn.ExecContext(ctx, `INSERT INTO dashboard_sessions(id_hash,operator_id,csrf,ip,created_at,last_seen_at,expires_at,revoked_at)
-		SELECT ?,1,?,?,?,?,?,'' WHERE EXISTS(SELECT 1 FROM dashboard_operator WHERE id=1 AND password_hash=?)`,
-		idHash, csrf, ip, createdAt, lastSeenAt, expiresAt, expectedPasswordHash)
+	res, err := conn.ExecContext(ctx, `INSERT INTO dashboard_sessions(id_hash,operator_id,csrf,ip,created_at,last_seen_at,expires_at,revoked_at,scope)
+		SELECT ?,1,?,?,?,?,?,'',? WHERE EXISTS(SELECT 1 FROM dashboard_operator WHERE id=1 AND password_hash=?)`,
+		idHash, csrf, ip, createdAt, lastSeenAt, expiresAt, normalizeScope(scope), expectedPasswordHash)
 	if err != nil {
 		return false, err
 	}
@@ -156,11 +170,20 @@ func (s *Store) CreateDashboardSessionForHash(idHash, csrf, ip, createdAt, lastS
 	return n == 1, nil
 }
 
+// normalizeScope maps an empty scope to the dashboard's — a session
+// without a scope belongs to the population that existed first.
+func normalizeScope(scope string) string {
+	if scope == "" {
+		return SessionScopeDashboard
+	}
+	return scope
+}
+
 // DashboardSessionByIDHash returns a session row by the hash of its id.
 func (s *Store) DashboardSessionByIDHash(idHash string) (DashboardSessionRow, bool, error) {
 	var row DashboardSessionRow
-	err := s.db.QueryRow(`SELECT id_hash,operator_id,csrf,ip,created_at,last_seen_at,expires_at,revoked_at FROM dashboard_sessions WHERE id_hash=?`, idHash).
-		Scan(&row.IDHash, &row.OperatorID, &row.CSRF, &row.IP, &row.CreatedAt, &row.LastSeenAt, &row.ExpiresAt, &row.RevokedAt)
+	err := s.db.QueryRow(`SELECT id_hash,operator_id,csrf,ip,created_at,last_seen_at,expires_at,revoked_at,scope FROM dashboard_sessions WHERE id_hash=?`, idHash).
+		Scan(&row.IDHash, &row.OperatorID, &row.CSRF, &row.IP, &row.CreatedAt, &row.LastSeenAt, &row.ExpiresAt, &row.RevokedAt, &row.Scope)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DashboardSessionRow{}, false, nil
 	}
@@ -184,17 +207,20 @@ func (s *Store) TouchDashboardSession(idHash, at, minAge string) (int64, error) 
 }
 
 // RevokeDashboardSession ends one session. Revoking an already revoked
-// session is not an error.
-func (s *Store) RevokeDashboardSession(idHash string) error {
-	_, err := s.db.Exec(`UPDATE dashboard_sessions SET revoked_at=? WHERE id_hash=? AND revoked_at=''`, now(), idHash)
+// session is not an error. The scope limits the revocation to one
+// population: a session of the agent-UI gate is never ended by the
+// dashboard's logout (an empty scope is the dashboard's).
+func (s *Store) RevokeDashboardSession(idHash, scope string) error {
+	_, err := s.db.Exec(`UPDATE dashboard_sessions SET revoked_at=? WHERE id_hash=? AND scope=? AND revoked_at=''`, now(), idHash, normalizeScope(scope))
 	return err
 }
 
 // RevokeDashboardSessions ends every session of the account except
-// exceptIDHash (empty revokes all). It returns the number of revoked rows.
-func (s *Store) RevokeDashboardSessions(operatorID int, exceptIDHash string) (int64, error) {
-	res, err := s.db.Exec(`UPDATE dashboard_sessions SET revoked_at=? WHERE operator_id=? AND revoked_at='' AND id_hash != ?`,
-		now(), operatorID, exceptIDHash)
+// exceptIDHash (empty revokes all) — of one scope only. It returns the
+// number of revoked rows.
+func (s *Store) RevokeDashboardSessions(operatorID int, exceptIDHash, scope string) (int64, error) {
+	res, err := s.db.Exec(`UPDATE dashboard_sessions SET revoked_at=? WHERE operator_id=? AND scope=? AND revoked_at='' AND id_hash != ?`,
+		now(), operatorID, normalizeScope(scope), exceptIDHash)
 	if err != nil {
 		return 0, err
 	}

@@ -204,6 +204,10 @@ var ReservedNames = map[string]bool{
 	// Phase D (spec 07 §1): the dashboard is served as ai-ploy.<domain>;
 	// "dashboard" and "console" are the obvious names for it and stay free.
 	"ai-ploy": true, "dashboard": true, "console": true,
+	// The agent-UI (docs/plan/agent-ui.md §6.2): the web UI of the agent
+	// is served as opencode.<domain>. A project of that name would shadow
+	// it in production — the names stay reserved.
+	"opencode": true, "agent-ui": true, "agentui": true,
 }
 
 // EnsureDeployKey creates (if needed) a deploy key per project and stores

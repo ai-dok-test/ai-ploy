@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"strings"
 	"sync"
 	"time"
@@ -62,6 +63,20 @@ func newTOTPSecret() (string, error) {
 	}
 	return b32.EncodeToString(b), nil
 }
+
+// NewTOTPSecret returns a fresh seed in base32 (no padding). It is the
+// exported form of newTOTPSecret: the gate of the agent-UI runs its own
+// enrollment (with its own candidate store) and needs a seed of the same
+// shape.
+func NewTOTPSecret() (string, error) { return newTOTPSecret() }
+
+// TOTPURI returns the otpauth:// URI of a seed for an authenticator app.
+// It is the exported form of totpURI.
+func TOTPURI(username, secretB32 string) string { return totpURI(username, secretB32) }
+
+// TOTPSetupSVG renders an otpauth:// URI as an SVG QR code. It is the
+// exported form of totpQRSVG.
+func TOTPSetupSVG(uri string) (template.HTML, error) { return totpQRSVG(uri) }
 
 // totpURI builds the otpauth:// URI for authenticator apps (Bitwarden,
 // KeePassXC, Vaultwarden and any RFC 6238 app import it from the text).

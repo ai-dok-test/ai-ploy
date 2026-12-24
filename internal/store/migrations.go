@@ -159,6 +159,21 @@ var migrations = []migration{
 			`CREATE TABLE IF NOT EXISTS metrics_samples(resolution TEXT, scope TEXT, key TEXT, ts TEXT, cpu_avg REAL, cpu_max REAL, mem_avg INTEGER, mem_max INTEGER, mem_limit INTEGER, pids INTEGER, disk INTEGER, disk_limit INTEGER, extra TEXT, PRIMARY KEY(resolution, scope, key, ts))`,
 		},
 	},
+	{
+		// The scope of a session (docs/plan/agent-ui.md §6.3): the gate in
+		// front of the OpenCode container uses its own session population
+		// ("agentui"), the dashboard keeps "dashboard". The two stay
+		// separate even when the same operator account signs in: a cookie
+		// of one scope is not a session of the other. The default of the
+		// existing rows is "dashboard" — they were created before the
+		// agent-UI existed.
+		Version: 11,
+		Name:    "dashboard-session-scope",
+		Stmts: []string{
+			`ALTER TABLE dashboard_sessions ADD COLUMN scope TEXT NOT NULL DEFAULT 'dashboard'`,
+			`CREATE INDEX IF NOT EXISTS idx_dashboard_sessions_scope ON dashboard_sessions(scope)`,
+		},
+	},
 }
 
 // schemaMigrationsDDL creates the bookkeeping table that records which

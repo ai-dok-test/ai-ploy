@@ -38,19 +38,48 @@ type Route struct {
 	// RoutesFromStore). Render skips environment routes whose host equals a
 	// platform host; the platform's own routes must never be skipped.
 	Platform bool
+	// AgentUI marks the agent-UI site (docs/plan/agent-ui.md §6.2): the
+	// web UI of the OpenCode container, behind the gate (password + TOTP).
+	// The block is rendered with the gate matcher and the forward_auth of
+	// the gate — and, like the dashboard, WITHOUT a client_auth block: the
+	// access is a password and a TOTP code, not a client certificate.
+	AgentUI bool
+	// GateUpstream is the loopback listener of the gate (agent_ui_listen).
+	// It is only used by an AgentUI route.
+	GateUpstream string
 }
+
+// The path prefix of the gate (docs/plan/agent-ui.md §6.3). The whole
+// prefix belongs to the gate: the sign-in forms, the logout and the
+// forward_auth endpoint — and, with it, the stylesheet of the gate.
+const agentUIGatePrefix = "/__aiploy"
+
+// The path of the forward_auth endpoint of the gate: Caddy asks it before
+// it proxies a request to the OpenCode container.
+const agentUIAuthPath = agentUIGatePrefix + "/auth"
+
+// The environment variable that carries the Basic header of the OpenCode
+// server. Caddy runs with --environ, so the Caddyfile can read it; the
+// browser never sees it (Caddy overwrites the header of the request).
+const agentUIBasicEnv = "AIPLOY_AGENTUI_BASIC"
 
 // platformHosts returns the hosts the platform itself serves. An
 // environment route with one of these hosts is skipped by Render: a
 // project name reserved since phase D (e.g. "ai-ploy") must not shadow a
 // platform site.
 func platformHosts(cfg config.Config) map[string]bool {
-	return map[string]bool{
+	hosts := map[string]bool{
 		"api." + cfg.Domain:     true,
 		"enroll." + cfg.Domain:  true,
 		"ca." + cfg.Domain:      true,
 		"ai-ploy." + cfg.Domain: true,
 	}
+	// The agent-UI (opencode.<domain>) is a platform site as well: a
+	// project must not shadow the web UI of the agent.
+	if cfg.AgentUIEnabled() {
+		hosts[cfg.AgentUIHostname()] = true
+	}
+	return hosts
 }
 
 func Render(cfg config.Config, routes []Route) string {
@@ -132,7 +161,50 @@ func RenderGeneration(cfg config.Config, routes []Route, generation string) stri
 			continue
 		}
 		operator := r.Operator || r.APIRoute
+		if r.AgentUI && !cfg.AgentUIEnabled() {
+			// The gate is switched off: the agent-UI has no site (the
+			// route list of the store never carries one, but a hand-made
+			// list must not resurrect it).
+			log.Printf("proxy: skipping the agent-UI route for %s: the gate is switched off (agent_ui_listen is empty)", r.Host)
+			continue
+		}
 		b.WriteString("\nhttps://" + r.Host + ":443 {\n")
+		if r.AgentUI {
+			// The agent-UI site (docs/plan/agent-ui.md §7): the gate
+			// answers the sign-in and the forward_auth, everything else
+			// goes to the OpenCode container — with the Basic header of
+			// the container, which the browser never sees.
+			//
+			// The matcher covers the whole gate prefix: the forms, the
+			// logout, the forward_auth endpoint and the stylesheet of the
+			// gate. A path outside of it needs a valid session, otherwise
+			// the forward_auth sends the browser to the sign-in.
+			b.WriteString("\t@gate path " + agentUIGatePrefix + "/*\n")
+			b.WriteString("\thandle @gate {\n")
+			b.WriteString("\t\treverse_proxy " + r.GateUpstream + " {\n")
+			b.WriteString("\t\t\theader_up X-Real-IP {remote_host}\n")
+			b.WriteString("\t\t}\n")
+			b.WriteString("\t}\n")
+			b.WriteString("\thandle {\n")
+			b.WriteString("\t\tforward_auth " + r.GateUpstream + " {\n")
+			b.WriteString("\t\t\turi " + agentUIAuthPath + "\n")
+			b.WriteString("\t\t}\n")
+			b.WriteString("\t\treverse_proxy " + r.Upstream + " {\n")
+			b.WriteString("\t\t\theader_up X-Aiploy-Client-Serial {http.request.tls.client.serial}\n")
+			b.WriteString("\t\t\theader_up X-Aiploy-Client-Fingerprint {http.request.tls.client.fingerprint}\n")
+			b.WriteString("\t\t\theader_up X-Real-IP {remote_host}\n")
+			if generation != "" {
+				b.WriteString("\t\t\theader_up X-Aiploy-Proxy-Generation \"" + generation + "\"\n")
+			} else {
+				b.WriteString("\t\t\theader_up -X-Aiploy-Proxy-Generation\n")
+			}
+			b.WriteString("\t\t\theader_up Authorization \"Basic {env." + agentUIBasicEnv + "}\"\n")
+			b.WriteString("\t\t}\n")
+			b.WriteString("\t}\n")
+			b.WriteString("}\n\n")
+			b.WriteString("http://" + r.Host + ":80 {\n\tredir https://{host}{uri} 308\n}\n")
+			continue
+		}
 		if r.AuthHash != "" {
 			b.WriteString("\tbasic_auth {\n\t\taiploy " + r.AuthHash + "\n\t}\n")
 		}
@@ -355,6 +427,18 @@ func RoutesFromStore(cfg config.Config, st *store.Store) ([]Route, error) {
 			Operator: true, Platform: true,
 		})
 	}
+	// The agent-UI site (docs/plan/agent-ui.md §6.2): the web UI of the
+	// OpenCode container behind the gate. It is rendered only when the
+	// gate listener is configured (an empty agent_ui_listen switches the
+	// whole agent-UI off). The route carries no client_auth: the access is
+	// a password and a TOTP code.
+	if cfg.AgentUIEnabled() {
+		routes = append(routes, Route{
+			Host: cfg.AgentUIHostname(), Upstream: cfg.AgentUIUpstream,
+			GateUpstream: cfg.AgentUIListen,
+			Operator:     true, Platform: true, AgentUI: true,
+		})
+	}
 	return routes, nil
 }
 
@@ -446,6 +530,49 @@ func VerifyMTLSRendered(caddyfile string, cfg config.Config) error {
 		if strings.Contains(block, "header_up X-Aiploy-Proxy-Generation \"") {
 			return fmt.Errorf("the dashboard site block carries a pending generation marker; the persisted file must never contain one")
 		}
+	}
+	return nil
+}
+
+// VerifyAgentUIRendered checks a persisted Caddyfile against the
+// expectations of the agent-UI (docs/plan/agent-ui.md §6.2). It runs
+// independently of the mTLS mode: the gate is a password + TOTP gate and
+// its block must exist as soon as the gate is switched on.
+//
+// The block must carry the forward_auth of the gate, the Basic header of
+// the OpenCode server (from the environment — never a secret in the
+// file), the identity stamps, the X-Real-IP stamp and the generation
+// deletion rule. It must NOT carry a client_auth block: a persisted file
+// that demands a browser certificate would lock the operator out of the
+// sign-in.
+func VerifyAgentUIRendered(caddyfile string, cfg config.Config) error {
+	if !cfg.AgentUIEnabled() {
+		return nil
+	}
+	host := cfg.AgentUIHostname()
+	block := siteBlock(caddyfile, "https://"+host+":443")
+	if block == "" {
+		return fmt.Errorf("the Caddyfile has no agent-UI site block for %s", host)
+	}
+	if strings.Contains(block, "client_auth") {
+		return fmt.Errorf("the agent-UI site block carries a client_auth block; the sign-in is password + TOTP, not a client certificate — re-render the proxy configuration")
+	}
+	for _, want := range []string{
+		"forward_auth " + cfg.AgentUIListen,
+		"uri " + agentUIAuthPath,
+		"reverse_proxy " + cfg.AgentUIUpstream,
+		"header_up Authorization \"Basic {env." + agentUIBasicEnv + "}\"",
+		"header_up X-Aiploy-Client-Serial {http.request.tls.client.serial}",
+		"header_up X-Aiploy-Client-Fingerprint {http.request.tls.client.fingerprint}",
+		"header_up X-Real-IP {remote_host}",
+		generationDeletionRule,
+	} {
+		if !strings.Contains(block, want) {
+			return fmt.Errorf("the agent-UI site block is missing %q", want)
+		}
+	}
+	if strings.Contains(block, "header_up X-Aiploy-Proxy-Generation \"") {
+		return fmt.Errorf("the agent-UI site block carries a pending generation marker; the persisted file must never contain one")
 	}
 	return nil
 }

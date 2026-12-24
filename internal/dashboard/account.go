@@ -312,14 +312,36 @@ type Accounts struct {
 	st    *store.Store
 	clock func() time.Time
 	lock  *lockout
+	// scope names the session population this instance owns: the
+	// dashboard's own sessions or the sessions of the agent-UI gate
+	// (docs/plan/agent-ui.md §6.3). A session of another scope is not
+	// found by Lookup and is not ended by Logout/RevokeAll — even when
+	// the cookie value is copied.
+	scope string
 }
 
 // New builds an Accounts on a store. One instance per process (the daemon
 // and each CLI command create their own; the lockout counters are not
-// shared between processes).
+// shared between processes). The instance owns the dashboard's session
+// scope.
 func New(st *store.Store) *Accounts {
-	return &Accounts{st: st, clock: time.Now, lock: newLockout()}
+	return NewScoped(st, store.SessionScopeDashboard)
 }
+
+// NewScoped builds an Accounts for a session scope. The gate of the
+// agent-UI uses its own instance (scope "agentui"): the password and the
+// TOTP seed come from the same store (the same operator account), but the
+// lockout and the session population are separate — a brute-force attack
+// against the gate never locks the dashboard account.
+func NewScoped(st *store.Store, scope string) *Accounts {
+	if scope == "" {
+		scope = store.SessionScopeDashboard
+	}
+	return &Accounts{st: st, clock: time.Now, lock: newLockout(), scope: scope}
+}
+
+// Scope returns the session scope of this instance.
+func (a *Accounts) Scope() string { return a.scope }
 
 // SetClock replaces the clock (tests).
 func (a *Accounts) SetClock(now func() time.Time) { a.clock = now }
@@ -329,6 +351,14 @@ func (a *Accounts) SetClock(now func() time.Time) { a.clock = now }
 func (a *Accounts) Exists() (bool, error) {
 	_, ok, err := a.st.DashboardOperator()
 	return ok, err
+}
+
+// OperatorRow returns the operator account row (the name and the password
+// hash). The gate of the agent-UI needs it to finish a sign-in: the
+// session belongs to the account, and the hash it carries is the one the
+// login verified against.
+func (a *Accounts) OperatorRow() (store.DashboardOperatorRow, bool, error) {
+	return a.st.DashboardOperator()
 }
 
 // DefaultSetupCodeTTL is the lifetime of a setup code (spec 07 §2.1).
@@ -620,14 +650,16 @@ func (a *Accounts) ChangePassword(s Session, oldPassword, newPassword string) er
 	return nil
 }
 
-// Logout ends one session.
+// Logout ends one session (of this instance's scope).
 func (a *Accounts) Logout(id string) error {
-	return a.st.RevokeDashboardSession(store.HashToken(id))
+	return a.st.RevokeDashboardSession(store.HashToken(id), a.scope)
 }
 
-// RevokeAll ends every session ("log out everywhere").
+// RevokeAll ends every session of the account except the current one — of
+// this instance's scope only ("log out everywhere" on the dashboard does
+// not end the sessions of the agent-UI gate and the other way round).
 func (a *Accounts) RevokeAll() error {
-	_, err := a.st.RevokeDashboardSessions(operatorRowID, "")
+	_, err := a.st.RevokeDashboardSessions(operatorRowID, "", a.scope)
 	return err
 }
 

@@ -95,6 +95,19 @@ type Config struct {
 	// spec 07): the API and the dashboard run behind the same Caddy. Empty
 	// switches the dashboard off. The default is 127.0.0.1:8082.
 	DashboardListen string `yaml:"dashboard_listen"`
+	// AgentUIListen is the loopback listener of the gate in front of the
+	// agent-UI (the OpenCode container, docs/plan/agent-ui.md §6.1): the
+	// gate answers the sign-in (password + TOTP) and the forward_auth
+	// request of Caddy. Empty switches the agent-UI off.
+	AgentUIListen string `yaml:"agent_ui_listen"`
+	// AgentUIUpstream is the loopback port of the OpenCode container that
+	// serves the web UI (127.0.0.1:4097 by default). The gate never sees
+	// it: Caddy proxies past the gate to it.
+	AgentUIUpstream string `yaml:"agent_ui_upstream"`
+	// AgentUIHost is the hostname of the web UI (opencode.<domain> by
+	// default). Empty means the derived default; a value must be a valid
+	// hostname and must not be a platform host.
+	AgentUIHost string `yaml:"agent_ui_host"`
 	// ReconcileIntervalSec is the interval of the preview/beta
 	// reconciliation loop in seconds (default 120, minimum 5). Before
 	// phase D it existed only as the environment variable
@@ -165,6 +178,16 @@ const (
 // a start-up setting: an empty value switches the dashboard off.
 const DefaultDashboardListen = "127.0.0.1:8082"
 
+// The defaults of the agent-UI (docs/plan/agent-ui.md §6.1): the gate
+// listens on 8083, the OpenCode container publishes 4097 on the loopback.
+const (
+	DefaultAgentUIListen   = "127.0.0.1:8083"
+	DefaultAgentUIUpstream = "127.0.0.1:4097"
+	// DefaultAgentUIHostPrefix is the hostname the web UI gets when
+	// agent_ui_host is not configured: opencode.<domain>.
+	DefaultAgentUIHostPrefix = "opencode"
+)
+
 // MinMonitorIntervalSec and MinMonitorFailThreshold are the bounds below
 // which the monitor normalizes (and ApplySetting rejects).
 const (
@@ -201,6 +224,8 @@ func Defaults() Config {
 		GitHubAPIURL: "https://api.github.com",
 
 		DashboardListen:        DefaultDashboardListen,
+		AgentUIListen:          DefaultAgentUIListen,
+		AgentUIUpstream:        DefaultAgentUIUpstream,
 		ReconcileIntervalSec:   DefaultReconcileIntervalSec,
 		PortRefreshIntervalSec: DefaultPortRefreshIntervalSec,
 		MetricsIntervalSec:     DefaultMetricsIntervalSec,
@@ -345,6 +370,12 @@ func applyFileValue(c *Config, key, value string) {
 		c.StateDir = value
 	case "dashboard_listen":
 		c.DashboardListen = value
+	case "agent_ui_listen":
+		c.AgentUIListen = value
+	case "agent_ui_upstream":
+		c.AgentUIUpstream = value
+	case "agent_ui_host":
+		c.AgentUIHost = value
 	case "caddy_admin_socket":
 		c.CaddyAdminSock = value
 	case "caddy_config_path":
@@ -423,6 +454,36 @@ func ApplyEnv(c *Config, getenv func(string) string) {
 		}
 		applyFileValue(c, sk.Key, v)
 	}
+	// The alternative names of the agent-UI keys (the plan names them
+	// AIPLOY_AGENTUI_…): they apply only when the generic name is unset.
+	for env, key := range envAliases {
+		if getenv(settingEnvOf(key)) != "" {
+			continue
+		}
+		v := getenv(env)
+		if v == "" {
+			continue
+		}
+		applyFileValue(c, key, v)
+	}
+}
+
+// envAliases are alternative environment variable names of registered keys.
+// The registry rule is AIPLOY_<KEY UPPER CASED>; the plan of the agent-UI
+// (docs/plan/agent-ui.md §6.1) names its keys AIPLOY_AGENTUI_…. Both are
+// accepted, the generic name wins when both are set.
+var envAliases = map[string]string{
+	"AIPLOY_AGENTUI_LISTEN":   "agent_ui_listen",
+	"AIPLOY_AGENTUI_UPSTREAM": "agent_ui_upstream",
+	"AIPLOY_AGENTUI_HOST":     "agent_ui_host",
+}
+
+// settingEnvOf returns the environment variable of a registered key.
+func settingEnvOf(key string) string {
+	if sk, ok := SettingByKey(key); ok {
+		return sk.Env
+	}
+	return ""
 }
 
 // Normalize turns the lenient values of file and environment into usable
@@ -587,6 +648,29 @@ func (c Config) Validate() error {
 	if c.DashboardListen != "" && !isLoopbackListen(c.DashboardListen) {
 		return fmt.Errorf("dashboard_listen must be a loopback IP address (127.0.0.0/8 or ::1) or empty, got %q", c.DashboardListen)
 	}
+	// The agent-UI (docs/plan/agent-ui.md §6.1): the gate and the upstream
+	// of the OpenCode container are loopback like every other listener —
+	// Caddy is the only way in. An empty agent_ui_listen switches the whole
+	// agent-UI off (no gate, no route).
+	if c.AgentUIListen != "" && !isLoopbackListen(c.AgentUIListen) {
+		return fmt.Errorf("agent_ui_listen must be a loopback IP address (127.0.0.0/8 or ::1) or empty, got %q", c.AgentUIListen)
+	}
+	if !isLoopbackListen(c.AgentUIUpstream) {
+		return fmt.Errorf("agent_ui_upstream must be a loopback IP address (127.0.0.0/8 or ::1), got %q", c.AgentUIUpstream)
+	}
+	// The hostname of the web UI: a valid hostname and never a platform
+	// host — the agent-UI must not take the API, the enrollment, the CA or
+	// the dashboard site.
+	if c.AgentUIHost != "" {
+		if !validHostname(c.AgentUIHost) {
+			return fmt.Errorf("agent_ui_host %q is not a valid hostname (labels of letters, digits and hyphens)", c.AgentUIHost)
+		}
+		for _, reserved := range []string{"api." + c.Domain, "enroll." + c.Domain, "ca." + c.Domain, "ai-ploy." + c.Domain, c.Domain} {
+			if c.AgentUIHost == reserved {
+				return fmt.Errorf("agent_ui_host %q is a platform host — the agent-UI needs its own hostname", c.AgentUIHost)
+			}
+		}
+	}
 
 	// --- Volume quotas (phase C4) ---
 	switch c.VolumeQuotaAction {
@@ -728,6 +812,19 @@ func (c Config) CertTTL() time.Duration {
 // overlap the protected ranges (the platform-side opt-in; an unknown raw
 // value never enables it, Validate rejects those).
 func (c Config) EgressAllowPrivateEnabled() bool { return c.EgressAllowPrivate == "true" }
+
+// AgentUIHostname returns the hostname of the agent-UI web UI: the
+// configured agent_ui_host, or opencode.<domain> when it is not set.
+func (c Config) AgentUIHostname() string {
+	if strings.TrimSpace(c.AgentUIHost) != "" {
+		return strings.TrimSpace(c.AgentUIHost)
+	}
+	return DefaultAgentUIHostPrefix + "." + c.Domain
+}
+
+// AgentUIEnabled reports whether the agent-UI is switched on: the gate
+// listener is configured (an empty agent_ui_listen switches it off).
+func (c Config) AgentUIEnabled() bool { return strings.TrimSpace(c.AgentUIListen) != "" }
 
 // parseIntOrZero parses an integer. An invalid value becomes 0, which the
 // normalizers of the monitoring settings turn into the default.

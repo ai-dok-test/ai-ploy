@@ -48,7 +48,7 @@ func TestDashboardOperatorUpsert(t *testing.T) {
 func TestDashboardSessions(t *testing.T) {
 	st := testStore(t)
 	t0 := time.Now().UTC().Truncate(time.Second)
-	if err := st.CreateDashboardSession("h1", "csrf1", 1, "10.0.0.1", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour))); err != nil {
+	if err := st.CreateDashboardSession("h1", "csrf1", 1, "10.0.0.1", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour)), SessionScopeDashboard); err != nil {
 		t.Fatal(err)
 	}
 	row, ok, err := st.DashboardSessionByIDHash("h1")
@@ -71,16 +71,16 @@ func TestDashboardSessions(t *testing.T) {
 		t.Fatalf("last_seen_at: %q", row.LastSeenAt)
 	}
 	// Revoke one of two sessions, except the other.
-	if err := st.CreateDashboardSession("h2", "csrf2", 1, "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour))); err != nil {
+	if err := st.CreateDashboardSession("h2", "csrf2", 1, "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour)), SessionScopeDashboard); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := st.RevokeDashboardSessions(1, "h2"); err != nil || n != 1 {
+	if n, err := st.RevokeDashboardSessions(1, "h2", SessionScopeDashboard); err != nil || n != 1 {
 		t.Fatalf("revoke except: n=%d err=%v", n, err)
 	}
 	if row, _, _ := st.DashboardSessionByIDHash("h2"); row.RevokedAt != "" {
 		t.Fatalf("excepted session revoked: %+v", row)
 	}
-	if err := st.RevokeDashboardSession("h2"); err != nil {
+	if err := st.RevokeDashboardSession("h2", SessionScopeDashboard); err != nil {
 		t.Fatal(err)
 	}
 	if row, _, _ := st.DashboardSessionByIDHash("h2"); row.RevokedAt == "" {
@@ -88,13 +88,13 @@ func TestDashboardSessions(t *testing.T) {
 	}
 	// Prune: ended rows older than 24 h go, recent ones and live ones stay.
 	old := t0.Add(-25 * time.Hour)
-	if err := st.CreateDashboardSession("h3", "c", 1, "", rfc(old), rfc(old), rfc(old.Add(time.Hour))); err != nil {
+	if err := st.CreateDashboardSession("h3", "c", 1, "", rfc(old), rfc(old), rfc(old.Add(time.Hour)), SessionScopeDashboard); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.db.Exec(`UPDATE dashboard_sessions SET revoked_at=? WHERE id_hash='h3'`, rfc(old)); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.CreateDashboardSession("h4", "c", 1, "", rfc(t0), rfc(t0), rfc(old)); err != nil {
+	if err := st.CreateDashboardSession("h4", "c", 1, "", rfc(t0), rfc(t0), rfc(old), SessionScopeDashboard); err != nil {
 		t.Fatal(err)
 	}
 	if n, err := st.PruneDashboardSessions(rfc(t0)); err != nil || n != 2 {
@@ -227,7 +227,7 @@ func TestResetOperatorRotatesTokenAndRevokesSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.CreateDashboardSession("h1", "c", 1, "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour))); err != nil {
+	if err := st.CreateDashboardSession("h1", "c", 1, "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour)), SessionScopeDashboard); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.ResetOperator("operator", "hash2"); err != nil {
@@ -266,7 +266,7 @@ func TestResetOperatorIsAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.CreateDashboardSession("h1", "c", 1, "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour))); err != nil {
+	if err := st.CreateDashboardSession("h1", "c", 1, "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour)), SessionScopeDashboard); err != nil {
 		t.Fatal(err)
 	}
 	restore := injectEncryptionFailure()
@@ -356,10 +356,10 @@ func TestChangeOperatorPassword(t *testing.T) {
 	if err := st.SetDashboardOperator("operator", "hash1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.CreateDashboardSession("keep", "c", 1, "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour))); err != nil {
+	if err := st.CreateDashboardSession("keep", "c", 1, "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour)), SessionScopeDashboard); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.CreateDashboardSession("other", "c", 1, "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour))); err != nil {
+	if err := st.CreateDashboardSession("other", "c", 1, "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour)), SessionScopeDashboard); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.ChangeOperatorPassword("keep", "hash2"); err != nil {
@@ -418,7 +418,7 @@ func TestCreateDashboardSessionForHash(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The matching hash inserts exactly one row.
-	ok, err := st.CreateDashboardSessionForHash("h1", "c", "10.0.0.1", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour)), "hash1")
+	ok, err := st.CreateDashboardSessionForHash("h1", "c", "10.0.0.1", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour)), "hash1", SessionScopeDashboard)
 	if err != nil || !ok {
 		t.Fatalf("matching hash: ok=%v err=%v", ok, err)
 	}
@@ -427,7 +427,7 @@ func TestCreateDashboardSessionForHash(t *testing.T) {
 	}
 	// A hash that is not the account's (the reset already changed it)
 	// writes nothing.
-	ok, err = st.CreateDashboardSessionForHash("h2", "c", "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour)), "stale-hash")
+	ok, err = st.CreateDashboardSessionForHash("h2", "c", "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour)), "stale-hash", SessionScopeDashboard)
 	if err != nil || ok {
 		t.Fatalf("stale hash accepted: ok=%v err=%v", ok, err)
 	}
@@ -438,10 +438,10 @@ func TestCreateDashboardSessionForHash(t *testing.T) {
 	if err := st.SetDashboardOperator("operator", "hash2"); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := st.CreateDashboardSessionForHash("h3", "c", "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour)), "hash1"); err != nil || ok {
+	if ok, err := st.CreateDashboardSessionForHash("h3", "c", "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour)), "hash1", SessionScopeDashboard); err != nil || ok {
 		t.Fatalf("the old hash was accepted after the reset: ok=%v err=%v", ok, err)
 	}
-	ok, err = st.CreateDashboardSessionForHash("h4", "c", "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour)), "hash2")
+	ok, err = st.CreateDashboardSessionForHash("h4", "c", "", rfc(t0), rfc(t0), rfc(t0.Add(time.Hour)), "hash2", SessionScopeDashboard)
 	if err != nil || !ok {
 		t.Fatalf("new hash: ok=%v err=%v", ok, err)
 	}

@@ -52,7 +52,7 @@ func (a *Accounts) createSession(row store.DashboardOperatorRow, ip string, now 
 		return Session{}, err
 	}
 	expires := now.Add(SessionLifetime)
-	ok, err := a.st.CreateDashboardSessionForHash(store.HashToken(id), csrf, ip, rfc3339(now), rfc3339(now), rfc3339(expires), expectedPasswordHash)
+	ok, err := a.st.CreateDashboardSessionForHash(store.HashToken(id), csrf, ip, rfc3339(now), rfc3339(now), rfc3339(expires), expectedPasswordHash, a.scope)
 	if err != nil {
 		return Session{}, err
 	}
@@ -77,6 +77,12 @@ func (a *Accounts) Lookup(id string) (Session, error) {
 		return Session{}, err
 	}
 	if !ok || row.RevokedAt != "" {
+		return Session{}, ErrSession
+	}
+	// The scope separates the session populations: the session of the
+	// agent-UI gate is not a session of the dashboard (and the other way
+	// round), even when the cookie value is copied.
+	if row.Scope != a.scope {
 		return Session{}, ErrSession
 	}
 	created, errC := time.Parse(time.RFC3339, row.CreatedAt)
