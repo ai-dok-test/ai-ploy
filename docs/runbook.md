@@ -584,6 +584,41 @@ rendered from the configuration, and the persisted Caddyfile is verified at the
 start — a missing block or a `client_auth` block refuses the start with a
 message naming the missing part.
 
+### The web UI stays at the sign-in (401 on every request)
+
+Symptom: the browser shows the sign-in of the gate again and again, or
+the web UI shows the OpenCode **pairing page** ("Connect to a server")
+instead of the application. Both are the same cause: **the requests of the
+web UI reach the OpenCode server without a valid Basic header** (the
+server answers 401).
+
+Check (on the host):
+
+```bash
+# 1. Does Caddy know the variable? (the environment is only read at the start)
+PID=$(pgrep -x caddy | head -1)
+tr '\0' '\n' < /proc/$PID/environ | grep -c '^AIPLOY_AGENTUI_BASIC='
+
+# 2. Does the OpenCode server accept that header? (directly, without Caddy)
+curl -s -o /dev/null -w '%{http_code}\n' \
+  -H "Authorization: $(sed -n 's/^AIPLOY_AGENTUI_BASIC=//p' /etc/aiploy/agent-ui.env)" \
+  http://127.0.0.1:4097/api/info
+```
+
+Both must answer `1` and `200`. If the first answers `0`, the drop-in of
+Caddy was not re-read:
+
+```bash
+systemctl daemon-reload && systemctl restart caddy
+```
+
+**Never a reload** — a reload does not re-read the environment of the
+service. After every change of `/etc/aiploy/agent-ui.env` the same
+applies (a rotation of the OpenCode password).
+
+The variable holds the **complete header value** (`Basic <base64>`); the
+rendered Caddyfile must not put another `Basic ` in front of it.
+
 ### Name resolution of the web UI
 
 The hostname of the web UI (`opencode.<domain>`) is a **new** name — it
