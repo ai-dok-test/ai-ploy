@@ -36,10 +36,10 @@ const (
 
 // registerMetricsRoutes registers the routes of spec 07 §4.6.
 func (s *Server) registerMetricsRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /v1/metrics/now", s.auth(s.metricsNow, false))
-	mux.HandleFunc("GET /v1/metrics/series", s.auth(s.metricsSeries, false))
-	mux.HandleFunc("GET /v1/metrics/deployments", s.auth(s.metricsDeployments, false))
-	mux.HandleFunc("GET /v1/metrics/export", s.auth(s.metricsExport, false))
+	mux.HandleFunc("GET /v1/metrics/now", s.authRead("read.metrics.now", s.metricsNow))
+	mux.HandleFunc("GET /v1/metrics/series", s.authRead("read.metrics.series", s.metricsSeries))
+	mux.HandleFunc("GET /v1/metrics/deployments", s.authRead("read.metrics.deployments", s.metricsDeployments))
+	mux.HandleFunc("GET /v1/metrics/export", s.authRead("read.metrics.export", s.metricsExport))
 }
 
 // metricsRange validates from/to/resolution (RFC 3339, at most 90 days,

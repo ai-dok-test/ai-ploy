@@ -1,8 +1,9 @@
 {{define "page-title"}}Hosts{{end}}
 {{define "content"}}
 <h1>Hosts</h1>
-<p class="muted">Die lokale Installation ist immer dabei (<code>local</code>); jeder weitere Host ist eine eigenständige Installation mit eigenem Root und eigenem Operator-Token (spec 07 §4.7).</p>
+{{if .Data.Error}}<p class="flash error" role="alert">{{.Data.Error}}</p>{{end}}
 {{if .Data.ManagerNote}}<p class="banner warning">{{.Data.ManagerNote}}</p>{{end}}
+<p class="muted">Die lokale Installation ist immer dabei (<code>local</code>); jeder weitere Host ist eine eigenständige Installation mit eigenem Root und eigenem Operator-Token (spec 07 §4.7).</p>
 
 {{if not .Data.Hosts}}
 <p class="empty-state">Keine angebundenen Hosts.</p>

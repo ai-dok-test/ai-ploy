@@ -345,7 +345,9 @@ func (e *realEnv) seedFull() {
 	beta.State, beta.CurrentDeploymentID = "error", e.mkdep("shop", "beta", "", "v1.2.3", shaFailed, "failed", "build", "deploy_failed")
 	beta.PinnedSHA, beta.DesiredRef, beta.DesiredSHA = shaFailed, "v1.2.3", shaFailed
 	beta.LastErrorCode, beta.LastErrorMessage = "policy_violation", "Compose file violates the policy"
-	beta.AccessHash = markerAccessHash
+	// The access data is written with the column-scoped setter: the
+	// full-row write of the snapshot must not carry the access data.
+	must(st.SetEnvironmentAccess(beta.ID, beta.AccessMode, markerAccessHash))
 	must(st.UpdateEnvironment(beta))
 
 	if _, err := st.CreateEnvironment("shop", "production", "", "lan"); err != nil {

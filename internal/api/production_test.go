@@ -620,9 +620,15 @@ func TestProjectPatch(t *testing.T) {
 	e := setup(t)
 	seedProjectAndProduction(t, e, "shop", "/tmp/shop")
 
-	// Permission as on create: project-scoped tokens are out.
-	if code, _ := e.do(t, "PATCH", "/v1/projects/shop", e.scoped, map[string]any{"repo_url": "https://x/y.git"}); code != 403 {
-		t.Errorf("scoped agent patches project code=%d, want 403", code)
+	// Permission as on create — with the exception of spec 02: the role
+	// "agent (project)" is "like global, but only for one project", so the
+	// project agent may PATCH its OWN project (the scoped token of the
+	// test is scoped to "shop"). A foreign project stays 403.
+	if code, _ := e.do(t, "PATCH", "/v1/projects/shop", e.scoped, map[string]any{"repo_url": "https://x/y.git"}); code != 200 {
+		t.Errorf("scoped agent patches its own project code=%d, want 200", code)
+	}
+	if code, _ := e.do(t, "PATCH", "/v1/projects/other", e.scoped, map[string]any{"repo_url": "https://x/y.git"}); code != 403 {
+		t.Errorf("scoped agent patches a foreign project code=%d, want 403", code)
 	}
 	// Validation as on create.
 	code, m := e.do(t, "PATCH", "/v1/projects/shop", e.agent, map[string]any{"repo_url": "-evil"})

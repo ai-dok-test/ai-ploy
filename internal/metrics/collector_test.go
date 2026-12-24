@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,8 +19,12 @@ import (
 )
 
 // fakeRunner answers the external commands of the collector with canned
-// output and counts the calls (df is keyed by the queried path).
+// output and counts the calls (df is keyed by the queried path). The
+// counter is written by the collector goroutine and read by the test, so
+// it is guarded by a mutex (a data race in the fixture hides the real
+// ones).
 type fakeRunner struct {
+	mu      sync.Mutex
 	calls   []string
 	stats   string
 	ps      string
@@ -31,7 +36,9 @@ type fakeRunner struct {
 
 func (f *fakeRunner) run(name string, args ...string) ([]byte, error) {
 	key := name + " " + strings.Join(args, " ")
+	f.mu.Lock()
 	f.calls = append(f.calls, key)
+	f.mu.Unlock()
 	if f.failCmd != "" && strings.HasPrefix(key, f.failCmd) {
 		return nil, fmt.Errorf("command %s fails (test)", f.failCmd)
 	}
@@ -58,6 +65,8 @@ func (f *fakeRunner) run(name string, args ...string) ([]byte, error) {
 }
 
 func (f *fakeRunner) count(prefix string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	n := 0
 	for _, c := range f.calls {
 		if strings.HasPrefix(c, prefix) {
@@ -474,6 +483,10 @@ func TestStartLoop(t *testing.T) {
 	testEnvPair(t, st)
 
 	c.Start(func() time.Duration { return 20 * time.Millisecond })
+	// The loop ends before the store is closed (the cleanups run in the
+	// opposite order): a collector that keeps running against a closed
+	// database only logs errors.
+	t.Cleanup(c.Stop)
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -484,6 +497,38 @@ func TestStartLoop(t *testing.T) {
 	}
 	t.Fatalf("the loop ran only %d pass(es), want at least 3", r.count("docker ps"))
 	_ = st
+}
+
+// Stop ends the loop: after it returns, the collector runs no pass any
+// more — the store may be closed without a "sql: database is closed" in
+// the journal.
+func TestStartLoopStopsCleanly(t *testing.T) {
+	r := newFakeRunner()
+	r.stats = ""
+	r.ps = ""
+	proc := map[string]string{
+		"loadavg": "0.00 0.00 0.00 1/1 1\n", "meminfo": "MemTotal: 1000 kB\nMemAvailable: 500 kB\n",
+	}
+	c, st, cfg := newTestCollector(t, r, proc)
+	r.dfOut[cfg.StateDir] = "1B-blocks       Avail\n100 25\n"
+	testEnvPair(t, st)
+
+	c.Start(func() time.Duration { return 20 * time.Millisecond })
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && r.count("docker ps") == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if r.count("docker ps") == 0 {
+		t.Fatal("the loop ran no pass at all")
+	}
+	c.Stop()
+	after := r.count("docker ps")
+	time.Sleep(200 * time.Millisecond)
+	if now := r.count("docker ps"); now != after {
+		t.Errorf("the collector ran %d pass(es) after Stop", now-after)
+	}
+	// A second Stop must not block (the channel is closed once).
+	c.Stop()
 }
 
 // TestHostDirsMeasureEachFilesystemOnce: the state directory and the

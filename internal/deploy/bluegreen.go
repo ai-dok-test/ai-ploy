@@ -254,25 +254,28 @@ func externalResourceDefs(base string, defs map[string]map[string]any) string {
 // external network (the base stack is not started at all when the web
 // service is the only service: then the slot has its own network).
 //
-// The build secrets of the project (phase C7) travel as the optional last
-// parameter: when the web service builds in the slot, its build.secrets
-// references resolve against the same top-level secrets block as in the base
-// override. Existing callers may omit it.
-func (m *Manager) renderSlotOverride(project *store.Project, env *store.Environment, mf Manifest, webSvc map[string]any, sha, slot string, imageRefs map[string]string, dnsAddr string, networks, volumes map[string]map[string]any, otherServices bool, secretFiles ...map[string]string) string {
-	var files map[string]string
-	if len(secretFiles) > 0 {
-		files = secretFiles[0]
+// The options carry the build secrets of the project (phase C7): when the
+// web service builds in the slot, its build.secrets references resolve
+// against the same top-level secrets block as in the base override.
+// Existing callers may omit them.
+func (m *Manager) renderSlotOverride(project *store.Project, env *store.Environment, mf Manifest, webSvc map[string]any, sha, slot string, imageRefs map[string]string, dnsAddr string, networks, volumes map[string]map[string]any, otherServices bool, opts ...overrideOptions) string {
+	var o overrideOptions
+	if len(opts) > 0 {
+		o = opts[0]
 	}
 	base := BaseProjectName(project.Name, env.Kind, env.Branch)
 	projName := SlotProjectName(project.Name, env.Kind, env.Branch, slot)
 	short := shortSHA(sha)
 	var b strings.Builder
 	b.WriteString("name: " + projName + "\n")
-	writeSecretsBlock(&b, files)
+	writeSecretsBlock(&b, o.secretFiles)
 	b.WriteString("services:\n")
 	b.WriteString("  " + mf.Service + ":\n")
 	if img := serviceImage(base, mf.Service, webSvc, short, imageRefs); img != "" {
 		b.WriteString("    image: " + img + "\n")
+		if o.pinImages {
+			b.WriteString("    pull_policy: never\n")
+		}
 	}
 	b.WriteString(fmt.Sprintf("    ports: !override [\"127.0.0.1::%d\"]\n", mf.Port))
 	b.WriteString("    labels:\n")

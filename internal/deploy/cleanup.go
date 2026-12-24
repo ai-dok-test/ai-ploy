@@ -251,9 +251,12 @@ func (m *Manager) StartLoops() {
 // runCleanupLoop runs the TTL cleanup and the daily sweeps. The cleanup has
 // no configurable interval (24 h); the passes read the snapshot for their
 // own settings.
+//
+// The pass runs behind a panic barrier: a panic of the pass is logged and
+// the loop continues with the next pass — the daemon stays alive.
 func (m *Manager) runCleanupLoop() {
 	for {
-		m.CleanupOnce()
+		guardLoop("cleanup", func() { m.CleanupOnce() })
 		<-m.after(24 * time.Hour)
 	}
 }
@@ -261,17 +264,23 @@ func (m *Manager) runCleanupLoop() {
 // runBackupLoop runs the daily beta and production backups. The backup
 // settings (backup_repo and friends) are read per CreateBackupKind call
 // from the snapshot.
+//
+// The pass runs behind a panic barrier: a panic of the pass is logged and
+// the loop continues with the next pass — the daemon stays alive.
 func (m *Manager) runBackupLoop() {
 	for {
 		// Daily backups — first run only after 24 h (no spam on every restart).
 		<-m.after(24 * time.Hour)
-		m.BackupAll()
+		guardLoop("backup", func() { m.BackupAll() })
 	}
 }
 
 // runPortRefreshLoop refreshes the stored host ports. The interval is read
 // from the snapshot per iteration: a changed port_refresh_interval_sec is
 // effective in the next pass.
+//
+// The pass runs behind a panic barrier: a panic of the pass is logged and
+// the loop continues with the next pass — the daemon stays alive.
 func (m *Manager) runPortRefreshLoop() {
 	last := time.Duration(0)
 	for {
@@ -279,14 +288,16 @@ func (m *Manager) runPortRefreshLoop() {
 		intervalLoopLog("port refresh", last, interval)
 		last = interval
 		<-m.after(interval)
-		n, err := m.RefreshPorts()
-		if err != nil {
-			log.Printf("port refresh: %v", err)
-			continue
-		}
-		if n > 0 {
-			log.Printf("port refresh: %d environment(s) updated", n)
-		}
+		guardLoop("port refresh", func() {
+			n, err := m.RefreshPorts()
+			if err != nil {
+				log.Printf("port refresh: %v", err)
+				return
+			}
+			if n > 0 {
+				log.Printf("port refresh: %d environment(s) updated", n)
+			}
+		})
 	}
 }
 
@@ -294,20 +305,28 @@ func (m *Manager) runPortRefreshLoop() {
 // so a Docker restart that dropped or moved them is repaired (the firewall
 // script never flushes them). The loop interval is fixed (60 s); the passes
 // read egress_allow_private from the snapshot.
+//
+// The pass runs behind a panic barrier: a panic of the pass is logged and
+// the loop continues with the next pass — the daemon stays alive.
 func (m *Manager) runEgressLoop() {
 	for {
 		<-m.after(egressRefreshInterval())
-		if n, err := m.EgressReconcileAll(); err != nil {
-			log.Printf("egress reconcile: %v", err)
-		} else if n > 0 {
-			log.Printf("egress reconcile: %d environment(s) updated", n)
-		}
+		guardLoop("egress reconcile", func() {
+			if n, err := m.EgressReconcileAll(); err != nil {
+				log.Printf("egress reconcile: %v", err)
+			} else if n > 0 {
+				log.Printf("egress reconcile: %d environment(s) updated", n)
+			}
+		})
 	}
 }
 
 // runQuotaLoop measures the named volumes periodically. The interval is
 // read from the snapshot per iteration: a changed
 // volume_check_interval_sec is effective in the next pass.
+//
+// The pass runs behind a panic barrier: a panic of the pass is logged and
+// the loop continues with the next pass — the daemon stays alive.
 func (m *Manager) runQuotaLoop() {
 	last := time.Duration(0)
 	for {
@@ -315,11 +334,13 @@ func (m *Manager) runQuotaLoop() {
 		intervalLoopLog("volume quotas", last, interval)
 		last = interval
 		<-m.after(interval)
-		if n, err := m.QuotaOnce(); err != nil {
-			log.Printf("volume quotas: %v", err)
-		} else if n > 0 {
-			log.Printf("volume quotas: %d environment(s) over quota", n)
-		}
+		guardLoop("volume quotas", func() {
+			if n, err := m.QuotaOnce(); err != nil {
+				log.Printf("volume quotas: %v", err)
+			} else if n > 0 {
+				log.Printf("volume quotas: %d environment(s) over quota", n)
+			}
+		})
 	}
 }
 

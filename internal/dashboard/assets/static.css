@@ -509,6 +509,15 @@ textarea {
   color: var(--text);
 }
 
+/* A checkbox and a radio keep their own size: the rule of the fields
+   above would stretch them over the whole card (they sit in a label
+   next to their text). */
+input[type="checkbox"],
+input[type="radio"] {
+  display: inline-block;
+  width: auto;
+}
+
 textarea {
   min-height: 6rem;
   resize: vertical;
@@ -685,6 +694,12 @@ div.muted {
   white-space: nowrap;
 }
 
+/* A badge without a text (the drift marker of the overview, whose text the
+   polling writes) shows nothing — an empty pill would be noise. */
+.badge:empty {
+  display: none;
+}
+
 .badge.ok {
   border-color: var(--ok-fg);
   color: var(--ok-fg);
@@ -712,6 +727,33 @@ div.muted {
 .badge.sm {
   padding: 0 .4rem;
   font-size: .68rem;
+}
+
+/* ------------------------------------------- the polled values of a row -- */
+
+/* The values of an environment row (the ref, the SHA, the drift marker
+   and the error line) are always in the DOM: the polling writes their
+   text every three seconds. An empty value shows nothing — no empty
+   pill, no empty code box and no gap between the values of the row.
+
+   The drift marker is a badge: the badge hides itself while it is empty
+   (the rule above). The two lines below need :has() — a browser that
+   does not know it (before Chrome 105, Safari 15.4 and Firefox 121)
+   shows the same values, only with a wider gap in the row. */
+
+/* An empty leaf of a polled line: an empty code box would be a little
+   frame without a value in it. */
+.env-current code:empty,
+.env-error code:empty,
+.env-error > span:empty {
+  display: none;
+}
+
+/* A line whose values are all empty disappears as a whole — otherwise it
+   would leave an empty gap between the values of the row. */
+.env-current:has(.muted:empty):has(code:empty),
+.env-error:has(code:empty):has(span:empty) {
+  display: none;
 }
 
 /* ------------------------------------------------------------ the shell -- */
@@ -1083,6 +1125,58 @@ pre.oneshot {
   word-break: break-all;
 }
 
+/* A credential that the operator has to copy (the seed of the
+   authenticator and its URI): a quiet frame with the value in full. The
+   value stands in a monospace that wraps — never cut, never in a box
+   that scrolls the code out of sight. The coloured edge marks it as a
+   one-time secret (like the .oneshot box above). */
+.credential {
+  margin: 0 0 .75rem;
+  padding: .7rem .9rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--warn-fg);
+  border-radius: var(--radius-sm);
+}
+
+.credential-label {
+  margin: 0 0 .3rem;
+  color: var(--text-muted);
+  font-size: .72rem;
+  font-weight: 600;
+  letter-spacing: .09em;
+  text-transform: uppercase;
+}
+
+.credential-value {
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: .9rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* The value in the frame: the frame is the frame — the value needs no
+   second one around it. */
+.credential-value code {
+  background: none;
+  border: 0;
+  padding: 0;
+  font-size: inherit;
+}
+
+/* The enrollment of the authenticator: the QR code beside the values
+   that can be typed by hand. */
+.totp-setup {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 1rem 1.25rem;
+  align-items: start;
+  max-width: 34rem;
+  margin: 0 0 1.25rem;
+}
+
 /* The TOTP QR code (phase E): always dark on light — a scanner needs the
    contrast, in every theme. The colours are the tokens --qr-fg/--qr-bg. */
 .totp-qr {
@@ -1199,6 +1293,15 @@ svg[role="img"] {
   color: var(--chart-load);
 }
 
+/* ------------------------------------------------ the actions of a card -- */
+
+/* A small action form in the card header (the GitHub check of the
+   project page) keeps its own size: the rule of the filter forms — a
+   form in a card header grows — would stretch it over the header. */
+.card-header .card-actions form {
+  flex: 0 0 auto;
+}
+
 /* ----------------------------------------------------------- responsive -- */
 
 /* From 64rem the sidebar stands next to the content and stays in sight
@@ -1308,6 +1411,12 @@ svg[role="img"] {
 
   .hosts a {
     min-height: 2.75rem;
+  }
+
+  /* The enrollment of the authenticator: the QR code stands above the
+     values that can be typed by hand. */
+  .totp-setup {
+    grid-template-columns: 1fr;
   }
 
   table.cards td {

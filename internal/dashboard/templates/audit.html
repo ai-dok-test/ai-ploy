@@ -9,7 +9,7 @@
   <div class="card-body">
     <form method="get" action="/hosts/{{.HostID}}/audit">
       <div class="field">
-        <label class="field-label" for="audit-action">Action (exakt)</label>
+        <label class="field-label" for="audit-action">Action (Präfix)</label>
         <input id="audit-action" name="action" value="{{.Data.Action}}" maxlength="200">
       </div>
       <div class="field">

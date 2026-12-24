@@ -24,6 +24,7 @@
         <details class="menu">
           <summary class="menu-trigger" aria-label="Aktionen für {{.Data.Label}}">⋯</summary>
           <div class="menu-items">
+            {{if not .Data.IsProduction}}
             <form class="menu-item" method="post" action="{{.Data.Path}}/deploy">
               <input type="hidden" name="_csrf" value="{{.CSRF}}">
               {{if .Data.IsDev}}<label>Ref <input type="text" name="ref" value="{{$.Val "ref" ""}}"></label>{{end}}
@@ -33,6 +34,7 @@
               <input type="hidden" name="_csrf" value="{{.CSRF}}">
               <button type="submit">Zurücksetzen</button>
             </form>
+            {{end}}
             {{if .Data.RunningDeployment}}
             <form class="menu-item" method="post" action="{{.Data.Path}}/cancel">
               <input type="hidden" name="_csrf" value="{{.CSRF}}">
@@ -61,6 +63,7 @@
         </p>
         <p>URL: {{if .Data.URL}}<a href="{{.Data.URL}}">{{.Data.URL}}</a>{{else}}–{{end}}</p>
         {{if .Data.LastErrorCode}}<p>Fehler: <code data-poll="{{.Data.PollPath}}" data-poll-text="error_code">{{.Data.LastErrorCode}}</code> <span data-poll="{{.Data.PollPath}}" data-poll-text="error_message">{{.Data.LastErrorMessage}}</span></p>{{end}}
+        {{if .Data.IsProduction}}<p class="note">In der Produktion sind Deployen und Zurücksetzen nicht erlaubt — die <a href="{{.Data.Base}}/projects/{{.Data.Project}}/production">Produktionsseite</a> übernimmt Promote und Rollback.</p>{{end}}
       </div>
     </section>
     {{if .Data.DestroyConfirm}}

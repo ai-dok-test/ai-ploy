@@ -61,13 +61,21 @@ type Collector struct {
 	dockerRoot string // cached: `docker info` costs a daemon round trip and the root does not move
 	sysDFAt    time.Time
 	sysDF      systemDF
+
+	// stop ends the collection loop (Stop), done is closed when the loop
+	// has ended (the loop must not write to the store after it was
+	// closed).
+	stop    chan struct{}
+	stopOne sync.Once
+	done    chan struct{}
+	started bool
 }
 
 // New builds a collector. cfg is read once per pass — a changed
 // metrics_interval_sec or a moved work directory is effective in the next
 // pass without a restart.
 func New(st *store.Store, cfg func() config.Config) *Collector {
-	c := &Collector{st: st, cfg: cfg}
+	c := &Collector{st: st, cfg: cfg, stop: make(chan struct{}), done: make(chan struct{})}
 	c.Run = func(name string, args ...string) ([]byte, error) {
 		// A hung docker or df call must not stall the loop forever.
 		ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
@@ -481,9 +489,14 @@ func (c *Collector) RollUpOnce(now time.Time) error {
 // interval read once per iteration — a changed metrics_interval_sec is
 // effective in the next pass. Like the other loops the first pass runs
 // after one interval and an interval change is logged once
-// ("metrics: interval now 30s"; the live check greps the journal).
+// ("metrics: interval now 30s"; the live check greps the journal). The
+// loop runs until Stop.
 func (c *Collector) Start(interval func() time.Duration) {
+	c.mu.Lock()
+	c.started = true
+	c.mu.Unlock()
 	go func() {
+		defer close(c.done)
 		last := time.Duration(0)
 		for {
 			iv := interval()
@@ -498,7 +511,13 @@ func (c *Collector) Start(interval func() time.Duration) {
 				log.Printf("metrics: interval now %s", iv)
 			}
 			last = iv
-			<-time.After(iv)
+			t := time.NewTimer(iv)
+			select {
+			case <-c.stop:
+				t.Stop()
+				return
+			case <-t.C:
+			}
 			if err := c.CollectOnce(time.Now()); err != nil {
 				log.Printf("metrics: collect failed: %v", err)
 			}
@@ -507,4 +526,21 @@ func (c *Collector) Start(interval func() time.Duration) {
 			}
 		}
 	}()
+}
+
+// Stop ends the collection loop and waits for the running pass to finish:
+// the collector must not keep writing to a store that was closed (the
+// store answers "sql: database is closed" and the pass is lost).
+func (c *Collector) Stop() {
+	c.stopOne.Do(func() {
+		if c.stop != nil {
+			close(c.stop)
+		}
+	})
+	c.mu.Lock()
+	started := c.started
+	c.mu.Unlock()
+	if started {
+		<-c.done
+	}
 }

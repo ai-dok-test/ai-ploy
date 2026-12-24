@@ -20,15 +20,16 @@
         <div class="env-row">
           <div class="env-main">
             <a class="env-name" href="{{.Base}}/projects/{{.Project}}/environments/{{.Name}}">{{.Label}}</a>
-            <span class="badge {{.StateClass}}">{{.State}}</span>
+            <span class="badge {{.StateClass}}" data-poll="{{$.Data.PollPath}}" data-poll-text="{{.Project}}/{{.Name}}/state">{{.State}}</span>
             {{if .Slot}}<span class="muted">Slot {{.Slot}}</span>{{end}}
             {{if .IsProduction}}{{if .UpdateAvailable}} <span class="badge warn">Update verfügbar</span>{{end}}{{end}}
           </div>
           <div class="env-meta">
             <span class="env-url">{{if .URL}}<a href="{{.URL}}">{{.URL}}</a>{{else}}–{{end}}</span>
-            <span class="env-ref">{{if .CurrentSHA}}<span class="muted">{{.CurrentRef}}</span> <code>{{.CurrentSHA}}</code>{{else}}–{{end}}{{if .DesiredSHA}} → <span class="muted">{{.DesiredRef}}</span> <code>{{.DesiredSHA}}</code>{{end}}</span>
-            {{if .Drift}}<span class="env-drift"><span class="badge warn">Drift</span></span>{{end}}
-            {{if .LastErrorCode}}<span class="env-error"><code>{{.LastErrorCode}}</code> {{.LastErrorMessage}}</span>{{end}}
+            <span class="env-current"><span class="muted" data-poll="{{$.Data.PollPath}}" data-poll-text="{{.Project}}/{{.Name}}/ref">{{.CurrentRef}}</span> <code data-poll="{{$.Data.PollPath}}" data-poll-text="{{.Project}}/{{.Name}}/sha">{{.CurrentSHA}}</code></span>
+            {{if .DesiredSHA}}<span class="env-desired"> → <span class="muted">{{.DesiredRef}}</span> <code>{{.DesiredSHA}}</code></span>{{end}}
+            <span class="badge warn" data-poll="{{$.Data.PollPath}}" data-poll-text="{{.Project}}/{{.Name}}/drift">{{if .Drift}}Drift{{end}}</span>
+            <span class="env-error"><code data-poll="{{$.Data.PollPath}}" data-poll-text="{{.Project}}/{{.Name}}/error_code">{{.LastErrorCode}}</code> <span data-poll="{{$.Data.PollPath}}" data-poll-text="{{.Project}}/{{.Name}}/error_message">{{.LastErrorMessage}}</span></span>
           </div>
           <details class="menu">
             <summary class="menu-trigger" aria-label="Aktionen für {{.Label}}">⋯</summary>

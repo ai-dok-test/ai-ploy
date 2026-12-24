@@ -109,6 +109,21 @@ func formValue(cx *Context, name string) string {
 	return strings.TrimSpace(cx.R.PostForm.Get(name))
 }
 
+// formValueAny returns the first non-empty value of the named fields.
+//
+// The three forms of the tokens page carry a prefix per form (token_, setup_
+// enroll_): they share no key, so a failed submission of one form refills
+// only that form. The unprefixed name is still accepted (a form posted by
+// an older page or by a script).
+func formValueAny(cx *Context, names ...string) string {
+	for _, name := range names {
+		if v := formValue(cx, name); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 // jsonString encodes one string as a JSON string value.
 func jsonString(s string) string {
 	b, err := json.Marshal(s)
@@ -123,9 +138,9 @@ func jsonString(s string) string {
 // target.
 func tokenCreate(cx *Context) (string, error) {
 	back := "/hosts/" + cx.HostID() + "/tokens"
-	name := formValue(cx, "name")
-	role := formValue(cx, "role")
-	scope := formValue(cx, "scope_project")
+	name := formValueAny(cx, "token_name", "name")
+	role := formValueAny(cx, "token_role", "role")
+	scope := formValueAny(cx, "token_scope_project", "scope_project")
 	if name == "" || len(name) > 128 {
 		return back, cx.Fail(http.StatusBadRequest, "invalid_request", "Der Token-Name ist erforderlich (höchstens 128 Zeichen).", "")
 	}
@@ -204,8 +219,8 @@ var tokenIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 func enrollTokenMint(cx *Context) (string, error) {
 	back := "/hosts/" + cx.HostID() + "/tokens"
 	tokenID := formValue(cx, "token_id")
-	label := formValue(cx, "label")
-	ttlRaw := formValue(cx, "ttl_minutes")
+	label := formValueAny(cx, "enroll_label", "label")
+	ttlRaw := formValueAny(cx, "enroll_ttl_minutes", "ttl_minutes")
 	if !tokenIDRE.MatchString(tokenID) {
 		return back, cx.Fail(http.StatusBadRequest, "invalid_request", "Es muss ein gültiger API-Token ausgewählt sein.", "")
 	}
@@ -250,10 +265,10 @@ func enrollTokenMint(cx *Context) (string, error) {
 // (no half-ready agent). With mtls_mode off only the token is minted.
 func tokenSetupMint(cx *Context) (string, error) {
 	back := "/hosts/" + cx.HostID() + "/tokens"
-	name := formValue(cx, "name")
-	scope := formValue(cx, "scope_project")
-	label := formValue(cx, "label")
-	ttlRaw := formValue(cx, "ttl_minutes")
+	name := formValueAny(cx, "setup_name", "name")
+	scope := formValueAny(cx, "setup_scope_project", "scope_project")
+	label := formValueAny(cx, "setup_label", "label")
+	ttlRaw := formValueAny(cx, "setup_ttl_minutes", "ttl_minutes")
 	if name == "" || len(name) > 128 {
 		return back, cx.Fail(http.StatusBadRequest, "invalid_request", "Der Token-Name ist erforderlich (höchstens 128 Zeichen).", "")
 	}

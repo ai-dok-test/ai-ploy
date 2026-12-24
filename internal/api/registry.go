@@ -34,10 +34,10 @@ const maxBuildSecretsPerProject = 20
 
 func (s *Server) registerRegistryRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /v1/projects/{p}/registry", s.auth(s.putRegistryCredential, true))
-	mux.HandleFunc("GET /v1/projects/{p}/registry", s.auth(s.listRegistryCredentials, false))
+	mux.HandleFunc("GET /v1/projects/{p}/registry", s.authRead("read.registry.list", s.listRegistryCredentials))
 	mux.HandleFunc("DELETE /v1/projects/{p}/registry/{host}", s.auth(s.deleteRegistryCredential, true))
 	mux.HandleFunc("PUT /v1/projects/{p}/build-secrets", s.auth(s.putBuildSecrets, true))
-	mux.HandleFunc("GET /v1/projects/{p}/build-secrets", s.auth(s.listBuildSecrets, false))
+	mux.HandleFunc("GET /v1/projects/{p}/build-secrets", s.authRead("read.build_secret.list", s.listBuildSecrets))
 	mux.HandleFunc("DELETE /v1/projects/{p}/build-secrets/{name}", s.auth(s.deleteBuildSecret, true))
 }
 

@@ -92,8 +92,16 @@ func mtlsEnroll(args []string) int {
 	}
 	cfg, err := loadConfigLenient()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "fehler: %v\n", err)
-		return 2
+		// A broken configuration file is a warning here: the enrollment
+		// works on the environment configuration (the enrollment URL) and
+		// must not be blocked by it. The error is named, never hidden.
+		var cerr *configError
+		if errors.As(err, &cerr) {
+			fmt.Fprintf(os.Stderr, "warn: %v\n", err)
+		} else {
+			fmt.Fprintf(os.Stderr, "fehler: %v\n", err)
+			return 2
+		}
 	}
 	url := *enrollURL
 	if url == "" {
@@ -131,12 +139,13 @@ func mtlsEnroll(args []string) int {
 	base := strings.TrimSuffix(configPath(), filepath.Ext(configPath()))
 	keyPath := base + ".key"
 	certPath := base + ".crt"
-	if err := client.AtomicWriteFile(keyPath, res.KeyPEM, 0o600); err != nil {
+	// The key and the certificate belong together: they are written as one
+	// pair (both temporary files first, then both renames) — a crash in
+	// between cannot leave a new key next to an old certificate. The
+	// previous pair stays as a backup (<file>.bak) and repairs such a
+	// half-written pair on the next load.
+	if err := client.WriteFilePair(keyPath, res.KeyPEM, certPath, []byte(res.Certificate), 0o600, 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "fehler: write %s: %v\n", keyPath, err)
-		return 1
-	}
-	if err := client.AtomicWriteFile(certPath, []byte(res.Certificate), 0o644); err != nil {
-		fmt.Fprintf(os.Stderr, "fehler: write %s: %v\n", certPath, err)
 		return 1
 	}
 	if res.CACertificate != "" {

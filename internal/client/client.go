@@ -4,6 +4,15 @@
 // when less than a third of its lifetime remains), the enrollment call and
 // the small helpers around them (atomic writes, plain JSON POST).
 //
+// The client key pair belongs together: a certificate without its key loads
+// nowhere. The renewal therefore writes both files as one unit (both
+// temporary files first, then both renames, while the cross-process lock is
+// held) and keeps the previous valid pair as a backup (<file>.bak). A
+// crash between the two renames can still leave a new key next to the old
+// certificate — the load detects the mismatch and repairs the pair from the
+// backup instead of failing permanently (the operator is told about the
+// repair through Config.RepairHook).
+//
 // It is used by the aiploy CLI (credentials as files — the phase C2
 // behaviour, unchanged) and by the dashboard for attached hosts
 // (credentials in memory, decrypted from the store; phase D, spec 07 §9).
@@ -124,6 +133,11 @@ type Config struct {
 	// already happened (in memory and on the server), the next renewal
 	// persists again.
 	RenewHook func(certPEM, keyPEM []byte) error
+	// RepairHook is called after a client key pair was repaired from its
+	// backup (a crash between the two renames of the renewal left a new key
+	// next to the old certificate). The operator should learn about the
+	// repair — the pair works again, but it is the old one.
+	RepairHook func(certFile, keyFile string)
 	// DialContext overrides dialing (tests). nil dials normally.
 	DialContext DialFunc
 }
@@ -184,7 +198,21 @@ func New(cfg Config) (*Client, error) {
 		}
 		pair, err := tls.X509KeyPair(certPEM, keyPEM)
 		if err != nil {
-			return nil, fmt.Errorf("client certificate/key pair is invalid: %w", err)
+			// The pair does not load. A crash between the two renames of
+			// the renewal leaves a new key next to the old certificate;
+			// the backup of the last valid pair repairs it.
+			repairedCert, repairedKey, ok := restorePairBackup(cfg.CertFile, cfg.KeyFile)
+			if !ok {
+				return nil, fmt.Errorf("client certificate/key pair is invalid: %w", err)
+			}
+			certPEM, keyPEM = repairedCert, repairedKey
+			pair, err = tls.X509KeyPair(certPEM, keyPEM)
+			if err != nil {
+				return nil, fmt.Errorf("client certificate/key pair is invalid: %w", err)
+			}
+			if cfg.RepairHook != nil {
+				cfg.RepairHook(cfg.CertFile, cfg.KeyFile)
+			}
 		}
 		tr.TLSClientConfig.Certificates = []tls.Certificate{pair}
 	case len(cfg.CertPEM) > 0:
@@ -324,11 +352,11 @@ func (c *Client) renewFileLocked() error {
 	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
 		return fmt.Errorf("the renewed certificate does not match the new key: %w", err)
 	}
-	// Atomic replacement (temp + rename), both while holding the lock.
-	if err := AtomicWriteFile(c.cfg.KeyFile, keyPEM, 0o600); err != nil {
-		return err
-	}
-	if err := AtomicWriteFile(c.cfg.CertFile, certPEM, 0o644); err != nil {
+	// Atomic replacement: both temporary files are written first, then
+	// both are renamed — while the lock is held. The previous pair stays
+	// as a backup, so a crash between the two renames is repaired on the
+	// next load (see restorePairBackup).
+	if err := WriteFilePair(c.cfg.KeyFile, keyPEM, c.cfg.CertFile, certPEM, 0o600, 0o644); err != nil {
 		return err
 	}
 	// Rebuild the transport with the fresh pair for every following request.
@@ -462,6 +490,150 @@ func AtomicWriteFile(path string, data []byte, mode os.FileMode) error {
 	return nil
 }
 
+// PairBackupSuffix is the suffix of the backup files of a client key pair
+// (client.key.bak, client.crt.bak).
+const PairBackupSuffix = ".bak"
+
+// WriteFilePair replaces the key and the certificate of a client in one
+// step: both temporary files are written (and flushed to the disk) first,
+// then both are renamed. The caller holds the renewal lock, so no other
+// process writes the pair in between.
+//
+// The pair belongs together: a certificate without its key loads
+// nowhere. The previous (valid) pair is kept as a backup
+// (<file>.bak) before the first rename — a crash between the two renames
+// can still leave a new key next to the old certificate; the backup
+// repairs that on the next load (restorePairBackup).
+func WriteFilePair(keyPath string, keyPEM []byte, certPath string, certPEM []byte, keyMode, certMode os.FileMode) error {
+	if keyPath == "" || certPath == "" {
+		return errors.New("no path configured for a client credential")
+	}
+	// The backup of the current pair — the repair source. A pair that does
+	// not load is never backed up: an existing (valid) backup stays.
+	if err := backupPair(keyPath, certPath); err != nil {
+		return err
+	}
+	keyTmp, err := writeTempFile(keyPath, keyPEM, keyMode)
+	if err != nil {
+		return err
+	}
+	certTmp, err := writeTempFile(certPath, certPEM, certMode)
+	if err != nil {
+		_ = os.Remove(keyTmp)
+		return err
+	}
+	// Both temporary files exist: now the two renames, back to back.
+	if err := os.Rename(certTmp, certPath); err != nil {
+		_ = os.Remove(keyTmp)
+		_ = os.Remove(certTmp)
+		return err
+	}
+	if err := os.Rename(keyTmp, keyPath); err != nil {
+		_ = os.Remove(keyTmp)
+		return err
+	}
+	return nil
+}
+
+// writeTempFile writes data into a temporary file next to path (same
+// directory, same file system) and returns the name of it. The file is
+// flushed: a rename of a flushed file is durable.
+func writeTempFile(path string, data []byte, mode os.FileMode) (string, error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	tmp := filepath.Join(dir, fmt.Sprintf(".%s.tmp-%d", filepath.Base(path), os.Getpid()))
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return "", err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	if err := os.Chmod(tmp, mode); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return tmp, nil
+}
+
+// backupPair keeps the current (valid) key/cert pair as a backup. A pair
+// that does not load is not backed up — the existing backup stays, it is
+// the only repair source.
+func backupPair(keyPath, certPath string) error {
+	keyPEM, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil // nothing to back up (the first enrollment)
+	}
+	certPEM, err := os.ReadFile(certPath)
+	if err != nil {
+		return nil
+	}
+	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
+		return nil // the current pair is broken: keep the existing backup
+	}
+	keyInfo, err := os.Stat(keyPath)
+	if err != nil {
+		return nil
+	}
+	certInfo, err := os.Stat(certPath)
+	if err != nil {
+		return nil
+	}
+	if err := AtomicWriteFile(keyPath+PairBackupSuffix, keyPEM, keyInfo.Mode().Perm()); err != nil {
+		return err
+	}
+	return AtomicWriteFile(certPath+PairBackupSuffix, certPEM, certInfo.Mode().Perm())
+}
+
+// restorePairBackup repairs a client key pair that does not load from the
+// backup of the last valid pair: the backup is written back to the
+// configured files and returned. The second return value is false when
+// there is no usable backup — then the caller must report the error (the
+// agent has to be enrolled again).
+func restorePairBackup(certPath, keyPath string) (certPEM, keyPEM []byte, ok bool) {
+	backupCert, err := os.ReadFile(certPath + PairBackupSuffix)
+	if err != nil {
+		return nil, nil, false
+	}
+	backupKey, err := os.ReadFile(keyPath + PairBackupSuffix)
+	if err != nil {
+		return nil, nil, false
+	}
+	if _, err := tls.X509KeyPair(backupCert, backupKey); err != nil {
+		return nil, nil, false
+	}
+	// The backup is the repair source: write it back (key first, the
+	// certificate second — both belong to each other).
+	keyInfo, err := os.Stat(keyPath + PairBackupSuffix)
+	if err != nil {
+		return nil, nil, false
+	}
+	certInfo, err := os.Stat(certPath + PairBackupSuffix)
+	if err != nil {
+		return nil, nil, false
+	}
+	if err := AtomicWriteFile(keyPath, backupKey, keyInfo.Mode().Perm()); err != nil {
+		return nil, nil, false
+	}
+	if err := AtomicWriteFile(certPath, backupCert, certInfo.Mode().Perm()); err != nil {
+		return nil, nil, false
+	}
+	return backupCert, backupKey, true
+}
+
 // Do performs a request after the opportunistic certificate renewal.
 func (c *Client) Do(method, path string, body any) (Resp, error) {
 	if err := c.RenewIfNeeded(); err != nil {
@@ -478,6 +650,21 @@ func (c *Client) DoRaw(method, path string, body any) (Resp, error) {
 		data, _ = json.Marshal(body)
 	}
 	return c.send(method, path, nil, data, 0)
+}
+
+// DoQuery performs a request with an explicit query (url.Values): the
+// values are escaped by the transport, so a value with a space, an
+// ampersand or a hash can never break the request or inject a parameter.
+// The path itself stays free of a "?".
+func (c *Client) DoQuery(method, path string, query url.Values, body any) (Resp, error) {
+	if err := c.RenewIfNeeded(); err != nil {
+		return Resp{}, err
+	}
+	var data []byte
+	if body != nil {
+		data, _ = json.Marshal(body)
+	}
+	return c.send(method, path, query, data, 0)
 }
 
 // DoCapped is Do with an explicit query, raw JSON body and response size
@@ -531,6 +718,67 @@ func (c *Client) send(method, path string, query url.Values, body []byte, maxByt
 		return Resp{}, ErrResponseTooLarge
 	}
 	return Resp{Status: resp.StatusCode, Body: data}, nil
+}
+
+// CheckServerTrust opens a TLS connection to the host of rawURL and
+// verifies the served chain against the pinned root (nil: the system
+// roots). With a client certificate the handshake presents it (the mTLS of
+// the platform). The leaf certificate is returned.
+//
+// It is the explicit check of the self-test ("checks the HTTPS URL against
+// its own CA"): the transport verifies the chain on every request, this
+// helper reports the certificate of the platform.
+func CheckServerTrust(rawURL string, rootPEM []byte, certFile, keyFile string) (*x509.Certificate, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid URL %q: %w", rawURL, err)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return nil, fmt.Errorf("invalid URL %q: no host", rawURL)
+	}
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host}
+	if len(rootPEM) > 0 {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(rootPEM) {
+			return nil, errors.New("client: the pinned root certificate does not parse")
+		}
+		tlsCfg.RootCAs = pool
+	}
+	if certFile != "" && keyFile != "" {
+		certPEM, err := os.ReadFile(certFile)
+		if err != nil {
+			return nil, fmt.Errorf("client certificate %s is not readable: %w", certFile, err)
+		}
+		keyPEM, err := os.ReadFile(keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("client key %s is not readable: %w", keyFile, err)
+		}
+		pair, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			return nil, fmt.Errorf("client certificate/key pair is invalid: %w", err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{pair}
+	}
+	dialer := &net.Dialer{Timeout: 15 * time.Second}
+	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(host, port), tlsCfg)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	state := conn.ConnectionState()
+	if len(state.PeerCertificates) == 0 {
+		return nil, errors.New("the server presented no certificate")
+	}
+	return state.PeerCertificates[0], nil
 }
 
 // EnrollResult is the answer of an enrollment. KeyPEM is the freshly

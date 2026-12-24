@@ -1,13 +1,25 @@
 {{define "page-title"}}Authenticator einrichten{{end}}
 {{define "content"}}
 <h1>Authenticator einrichten</h1>
-{{template "flash" .}}
+{{if .Data.Pending}}
 <section class="card">
   <div class="card-body">
     <p>Scannen Sie den QR-Code mit Ihrer Authenticator-App (Bitwarden, KeePassXC, Vaultwarden) oder geben Sie den Schlüssel manuell ein. Bestätigen Sie danach mit dem ersten Code.</p>
-    {{.Data.QR}}
-    <p>Schlüssel (Base32): <strong>{{.Data.Secret}}</strong></p>
-    <p>URI: <code>{{.Data.URI}}</code></p>
+
+    <div class="totp-setup">
+      {{.Data.TOTPQR}}
+      <div class="totp-credentials">
+        <div class="credential">
+          <p class="credential-label">Schlüssel (Base32)</p>
+          <p class="credential-value"><strong>{{.Data.TOTPSecret}}</strong></p>
+        </div>
+        <div class="credential">
+          <p class="credential-label">URI (für Apps ohne Scan)</p>
+          <p class="credential-value"><code>{{.Data.TOTPURI}}</code></p>
+        </div>
+      </div>
+    </div>
+
     <form method="post" action="/account/totp/confirm">
       <div class="field">
         <label class="field-label" for="account-totp-code">Erster Code aus dem Authenticator</label>
@@ -16,7 +28,10 @@
       <input type="hidden" name="_csrf" value="{{.CSRF}}">
       <button type="submit" class="primary">TOTP aktivieren</button>
     </form>
-    <p class="note"><a href="/account">Zurück zum Konto</a></p>
+    <p class="note">Der Schlüssel steht nur auf dieser Seite — nach der Bestätigung ist er nur noch in Ihrer App. <a href="/account">Zurück zum Konto</a></p>
   </div>
 </section>
+{{else}}
+<p class="empty-state">Es ist kein neuer Schlüssel offen. Erzeugen Sie auf der <a href="/account">Kontoseite</a> einen neuen Schlüssel.</p>
+{{end}}
 {{end}}

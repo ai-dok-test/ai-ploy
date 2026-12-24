@@ -26,7 +26,7 @@ func (s *Server) registerProductionRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/projects/{p}/environments/production", s.auth(s.createProductionEnv, true))
 	mux.HandleFunc("POST /v1/projects/{p}/environments/production/promote", s.auth(s.promoteProduction, true))
 	mux.HandleFunc("POST /v1/projects/{p}/environments/production/rollback", s.auth(s.rollbackProduction, true))
-	mux.HandleFunc("GET /v1/projects/{p}/releases", s.auth(s.listReleases, false))
+	mux.HandleFunc("GET /v1/projects/{p}/releases", s.authRead("read.release.list", s.listReleases))
 	mux.HandleFunc("PATCH /v1/projects/{p}", s.auth(s.updateProject, true))
 	mux.HandleFunc("PATCH /v1/projects/{p}/environments/{env}", s.auth(s.updateEnv, true))
 }
@@ -110,7 +110,7 @@ func (s *Server) createProductionEnv(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal", err.Error(), "", nil)
 		return
 	}
-	resp := map[string]any{"environment": s.envJSON(env)}
+	resp := map[string]any{}
 	if accessMode == "token" {
 		pw := body.AccessPassword
 		if pw == "" {
@@ -129,12 +129,16 @@ func (s *Server) createProductionEnv(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		env.AccessHash = string(hash)
-		if err := s.st.UpdateEnvironment(env); err != nil {
-			writeErr(w, 500, "internal", err.Error(), "", nil)
-			return
-		}
-		resp["environment"] = s.envJSON(env)
 	}
+	// The access data goes through the column-scoped setter: the mode and
+	// the hash are written together, and no writer with an older snapshot
+	// of the row can wipe the password afterwards.
+	if err := s.st.SetEnvironmentAccess(env.ID, accessMode, env.AccessHash); err != nil {
+		writeErr(w, 500, "internal", err.Error(), "", nil)
+		return
+	}
+	s.reloadProxyAfterAccessChange(env)
+	resp["environment"] = s.envJSON(env)
 	s.audit(r, tok, "env.create", envResource(projName, "production", ""), 201)
 	writeJSON(w, 201, resp)
 }
@@ -160,8 +164,11 @@ var productionVolumes = func(s *Server, project string) ([]string, error) {
 // updatePromotedEnv persists the pin columns of a promote. A variable so
 // the tests can inject a write failure: a failed pin write must not leave
 // a queued deployment behind (restart recovery would run it).
+//
+// Only the desired state is written: the environment is a snapshot, and a
+// full-row write would revert what the pipeline wrote in the meantime.
 var updatePromotedEnv = func(s *Server, env store.Environment) error {
-	return s.st.UpdateEnvironment(env)
+	return s.st.SetEnvironmentDesired(env.ID, env.DesiredRef, env.DesiredSHA, env.PinnedSHA)
 }
 
 // promoteProduction rolls a stable tag out to production (operator only,
@@ -346,7 +353,7 @@ func (s *Server) rollbackProduction(w http.ResponseWriter, r *http.Request) {
 	// The pin holds until the next promote; the desired state stays the
 	// last promoted tag so the drift stays visible.
 	env.PinnedSHA = prev.SHA
-	if err := s.st.UpdateEnvironment(env); err != nil {
+	if err := s.st.SetEnvironmentDesired(env.ID, env.DesiredRef, env.DesiredSHA, env.PinnedSHA); err != nil {
 		writeErr(w, 500, "internal", err.Error(), "", nil)
 		return
 	}
@@ -408,9 +415,13 @@ func (s *Server) listReleases(w http.ResponseWriter, r *http.Request) {
 func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 	tok, _ := tokenFrom(r)
 	name := r.PathValue("p")
-	// Permission as on create.
-	if tok.Role == "agent" && tok.ScopeProject != "" {
-		writeErr(w, 403, "forbidden", "Project-scoped tokens must not edit projects", "", nil)
+	// Permission as on create — with the exception of spec 02: the role
+	// "agent (project)" is "like global, but only for one project", and the
+	// global agent may PATCH a project (spec 02, the token table). The
+	// project agent may therefore patch ITS OWN project — and no other
+	// one (403 for every other project).
+	if tok.Role == "agent" && tok.ScopeProject != "" && tok.ScopeProject != name {
+		writeErr(w, 403, "forbidden", "Project-scoped tokens may only edit their own project", "", nil)
 		return
 	}
 	p, ok := s.st.ProjectByName(name)
@@ -523,14 +534,15 @@ func (s *Server) updateEnv(w http.ResponseWriter, r *http.Request) {
 	}
 	env.AccessMode = mode
 	resp := map[string]any{}
+	hash := ""
 	if mode == "token" {
 		if body.AccessPassword != "" {
-			hash, herr := bcrypt.GenerateFromPassword([]byte(body.AccessPassword), bcrypt.DefaultCost)
+			h, herr := bcrypt.GenerateFromPassword([]byte(body.AccessPassword), bcrypt.DefaultCost)
 			if herr != nil {
 				writeErr(w, 500, "internal", herr.Error(), "", nil)
 				return
 			}
-			env.AccessHash = string(hash)
+			hash = string(h)
 		} else {
 			// An empty password generates one and returns it exactly once,
 			// as on create.
@@ -539,22 +551,26 @@ func (s *Server) updateEnv(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, 500, "internal", gerr.Error(), "", nil)
 				return
 			}
-			hash, herr := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
+			h, herr := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
 			if herr != nil {
 				writeErr(w, 500, "internal", herr.Error(), "", nil)
 				return
 			}
-			env.AccessHash = string(hash)
+			hash = string(h)
 			resp["access_password"] = pw
 		}
-	} else {
-		// lan or public protect without a password: an old hash goes away.
-		env.AccessHash = ""
 	}
-	if err := s.st.UpdateEnvironment(env); err != nil {
+	// The mode and the hash go together: the column-scoped setter writes
+	// both in one statement, and a writer with an older snapshot of the row
+	// can no longer wipe the password.
+	env.AccessHash = hash
+	if err := s.st.SetEnvironmentAccess(env.ID, mode, hash); err != nil {
 		writeErr(w, 500, "internal", err.Error(), "", nil)
 		return
 	}
+	// The route of the environment must carry the new password right away:
+	// the monitor pass would only pick it up at the next interval.
+	s.reloadProxyAfterAccessChange(env)
 	resp["environment"] = s.envJSON(env)
 	s.audit(r, tok, "env.update", envResource(projName, env.Kind, env.Branch), 200)
 	writeJSON(w, 200, resp)

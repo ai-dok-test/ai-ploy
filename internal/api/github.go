@@ -39,10 +39,10 @@ const autoResolveTimeout = 15 * time.Second
 // instead of deploy keys).
 func (s *Server) registerGitHubRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /v1/github-app", s.auth(s.putGitHubApp, true))
-	mux.HandleFunc("GET /v1/github-app", s.auth(s.getGitHubApp, false))
+	mux.HandleFunc("GET /v1/github-app", s.authRead("read.github_app.get", s.getGitHubApp))
 	mux.HandleFunc("DELETE /v1/github-app", s.auth(s.deleteGitHubApp, true))
 	mux.HandleFunc("PUT /v1/projects/{p}/github", s.auth(s.putProjectGitHub, true))
-	mux.HandleFunc("GET /v1/projects/{p}/github", s.auth(s.getProjectGitHub, false))
+	mux.HandleFunc("GET /v1/projects/{p}/github", s.authRead("read.github_installation.get", s.getProjectGitHub))
 	mux.HandleFunc("DELETE /v1/projects/{p}/github", s.auth(s.deleteProjectGitHub, true))
 	// Operator only like PUT/DELETE (spec 07 §4.1): the check stores an
 	// installation and reads its id (see checkProjectGitHub).

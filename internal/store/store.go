@@ -45,6 +45,11 @@ type Project struct {
 	DeployKeyPub  string
 	CreatedAt     string
 	DeletedAt     string
+	// CreatedBy is the id of the token that created the project. It is the
+	// basis of the quota "at most 50 projects per token" (spec 02). The
+	// projects that existed before the column was added have the empty
+	// string and count for nobody.
+	CreatedBy string
 }
 
 type Environment struct {
@@ -100,6 +105,35 @@ type Store struct {
 	db     *sql.DB
 	key    []byte // 32 byte AES key
 	dbPath string // path of the database file (for migration backups)
+	// hasProjectCreator reports whether the projects table has the column
+	// created_by (migration v12). A legacy database that is opened WITHOUT
+	// the migrations (OpenNoMigrate — the backup command) does not have it:
+	// the queries of the projects must not name the column there.
+	hasProjectCreator bool
+}
+
+// detectProjectCreator checks whether the projects table has the column
+// created_by (migration v12).
+func (s *Store) detectProjectCreator() {
+	rows, err := s.db.Query(`PRAGMA table_info(projects)`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notnull int
+		var dflt any
+		var pk int
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			return
+		}
+		if name == "created_by" {
+			s.hasProjectCreator = true
+			return
+		}
+	}
 }
 
 func Open(dbPath, masterKeyPath string) (*Store, error) {
@@ -141,6 +175,9 @@ func OpenNoMigrate(dbPath, masterKeyPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	// A legacy database (opened without the migrations) has no created_by
+	// column: the queries of the projects must not name the column there.
+	s.detectProjectCreator()
 	return s, nil
 }
 
@@ -211,6 +248,10 @@ func openWith(dbPath, masterKeyPath string, list []migration) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	// The creator of a project (the quota of spec 02) exists from
+	// migration v12 on: a database that was opened with an older migration
+	// list (the tests simulate an older binary) does not have the column.
+	s.detectProjectCreator()
 	return s, nil
 }
 
@@ -361,36 +402,86 @@ func (s *Store) CreateProject(p Project) error {
 		p.State = "pending_key"
 	}
 	p.CreatedAt = now()
-	_, err := s.db.Exec(`INSERT INTO projects(name,repo_url,default_branch,compose_path,state,deploy_key_pub,created_at) VALUES(?,?,?,?,?,?,?)`,
-		p.Name, p.RepoURL, p.DefaultBranch, p.ComposePath, p.State, p.DeployKeyPub, p.CreatedAt)
+	// A database that was opened WITHOUT the migrations (OpenNoMigrate, the
+	// backup command) has no created_by column (migration v12): the insert
+	// must not name it there.
+	if !s.hasProjectCreator {
+		_, err := s.db.Exec(`INSERT INTO projects(name,repo_url,default_branch,compose_path,state,deploy_key_pub,created_at) VALUES(?,?,?,?,?,?,?)`,
+			p.Name, p.RepoURL, p.DefaultBranch, p.ComposePath, p.State, p.DeployKeyPub, p.CreatedAt)
+		return err
+	}
+	_, err := s.db.Exec(`INSERT INTO projects(name,repo_url,default_branch,compose_path,state,deploy_key_pub,created_at,created_by) VALUES(?,?,?,?,?,?,?,?)`,
+		p.Name, p.RepoURL, p.DefaultBranch, p.ComposePath, p.State, p.DeployKeyPub, p.CreatedAt, p.CreatedBy)
 	return err
 }
 
-func scanProject(row interface{ Scan(...any) error }) (Project, bool) {
+// projectCols are the columns of a project row without the creator.
+const projectCols = `name,repo_url,default_branch,compose_path,state,deploy_key_pub,created_at,deleted_at`
+
+// projectColsWithCreator are the columns of a project row with the creator
+// (the quota of spec 02 counts the projects of a token).
+const projectColsWithCreator = projectCols + `,created_by`
+
+// scanProject reads a project row. The creator is read only when the
+// database has the column (migration v12): a legacy database that is
+// opened without the migrations must stay readable.
+func scanProject(row interface{ Scan(...any) error }, withCreator bool) (Project, bool) {
 	var p Project
+	if withCreator {
+		if err := row.Scan(&p.Name, &p.RepoURL, &p.DefaultBranch, &p.ComposePath, &p.State, &p.DeployKeyPub, &p.CreatedAt, &p.DeletedAt, &p.CreatedBy); err != nil {
+			return Project{}, false
+		}
+		return p, true
+	}
 	if err := row.Scan(&p.Name, &p.RepoURL, &p.DefaultBranch, &p.ComposePath, &p.State, &p.DeployKeyPub, &p.CreatedAt, &p.DeletedAt); err != nil {
 		return Project{}, false
 	}
 	return p, true
 }
 
+// projectSelect returns the SELECT list of the projects that fits the
+// schema of the opened database.
+func (s *Store) projectSelect() string {
+	if s.hasProjectCreator {
+		return projectColsWithCreator
+	}
+	return projectCols
+}
+
 func (s *Store) ProjectByName(name string) (Project, bool) {
-	return scanProject(s.db.QueryRow(`SELECT name,repo_url,default_branch,compose_path,state,deploy_key_pub,created_at,deleted_at FROM projects WHERE name=?`, name))
+	return scanProject(s.db.QueryRow(`SELECT `+s.projectSelect()+` FROM projects WHERE name=?`, name), s.hasProjectCreator)
 }
 
 func (s *Store) ListProjects() ([]Project, error) {
-	rows, err := s.db.Query(`SELECT name,repo_url,default_branch,compose_path,state,deploy_key_pub,created_at,deleted_at FROM projects WHERE deleted_at='' ORDER BY name`)
+	rows, err := s.db.Query(`SELECT ` + s.projectSelect() + ` FROM projects WHERE deleted_at='' ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []Project
 	for rows.Next() {
-		if p, ok := scanProject(rows); ok {
+		if p, ok := scanProject(rows, s.hasProjectCreator); ok {
 			out = append(out, p)
 		}
 	}
 	return out, rows.Err()
+}
+
+// CountProjectsOfToken counts the projects that the token created and that
+// are not deleted (a deleted project frees the quota again). It is the
+// basis of the quota "at most 50 projects per token" (spec 02).
+func (s *Store) CountProjectsOfToken(tokenID string) (int, error) {
+	var n int
+	if tokenID == "" || !s.hasProjectCreator {
+		// A database without the column (a legacy database opened without
+		// the migrations) has no creator: the projects count for nobody.
+		return 0, nil
+	}
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM projects WHERE created_by=? AND deleted_at=''`, tokenID).Scan(&n)
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 func (s *Store) UpdateProjectState(name, state string) error {
@@ -494,9 +585,59 @@ func (s *Store) ListEnvironments() ([]Environment, error) {
 	return out, rows.Err()
 }
 
+// CountEnvironmentsOfKind counts the environments of a project of one kind
+// that are not destroyed — the branch environments of the kind included (a
+// branch environment IS an environment of that kind). It is the basis of
+// the quota "at most 3 environments of a kind per project" (spec 02).
+func (s *Store) CountEnvironmentsOfKind(project, kind string) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM environments WHERE project=? AND kind=? AND destroyed_at=''`, project, kind).Scan(&n)
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// UpdateEnvironment writes the columns of an environment that the
+// deployment pipeline owns.
+//
+// The access columns (access_mode, access_hash) are NOT part of it: they
+// are written exclusively by SetEnvironmentAccess. A caller that works with
+// a snapshot of the row (the reconciler, the rollback of an environment)
+// would otherwise write back the access data of an older snapshot — a
+// token environment whose hash is empty in the snapshot would lose its
+// password and its route would be published without one.
 func (s *Store) UpdateEnvironment(e Environment) error {
-	_, err := s.db.Exec(`UPDATE environments SET state=?,current_deployment_id=?,last_good_deployment_id=?,desired_ref=?,desired_sha=?,pinned_sha=?,port=?,active_slot=?,web_service=?,access_mode=?,access_hash=?,destroyed_at=?,last_activity_at=?,last_error_code=?,last_error_message=? WHERE id=?`,
-		e.State, e.CurrentDeploymentID, e.LastGoodDeploymentID, e.DesiredRef, e.DesiredSHA, e.PinnedSHA, e.Port, e.ActiveSlot, e.WebService, e.AccessMode, e.AccessHash, e.DestroyedAt, e.LastActivityAt, e.LastErrorCode, e.LastErrorMessage, e.ID)
+	_, err := s.db.Exec(`UPDATE environments SET state=?,current_deployment_id=?,last_good_deployment_id=?,desired_ref=?,desired_sha=?,pinned_sha=?,port=?,active_slot=?,web_service=?,destroyed_at=?,last_activity_at=?,last_error_code=?,last_error_message=? WHERE id=?`,
+		e.State, e.CurrentDeploymentID, e.LastGoodDeploymentID, e.DesiredRef, e.DesiredSHA, e.PinnedSHA, e.Port, e.ActiveSlot, e.WebService, e.DestroyedAt, e.LastActivityAt, e.LastErrorCode, e.LastErrorMessage, e.ID)
+	return err
+}
+
+// SetEnvironmentAccess writes the access mode and the access hash of an
+// environment in ONE statement: the two can never get out of sync — a
+// token mode without a hash would publish the route of the environment
+// without a password.
+//
+// It is the only writer of these two columns (besides the insert of
+// CreateEnvironment): the password of an environment is therefore never
+// touched by a writer that works with an older snapshot of the row.
+//
+// An empty hash means "no password" (the modes lan and public).
+func (s *Store) SetEnvironmentAccess(id, mode, hash string) error {
+	_, err := s.db.Exec(`UPDATE environments SET access_mode=?, access_hash=? WHERE id=?`, mode, hash, id)
+	return err
+}
+
+// SetEnvironmentDesired writes only the desired state of an environment:
+// the target ref, the target SHA and the pin.
+//
+// The writers that own a part of the desired state (the reconciler, the
+// create of a deployment, the promote and the rollback) use it: the other
+// columns (state, port, active_slot, the access data) belong to the
+// deployment pipeline and to the API and must not be overwritten with an
+// older snapshot.
+func (s *Store) SetEnvironmentDesired(id, ref, sha, pinnedSHA string) error {
+	_, err := s.db.Exec(`UPDATE environments SET desired_ref=?, desired_sha=?, pinned_sha=? WHERE id=?`, ref, sha, pinnedSHA, id)
 	return err
 }
 
@@ -808,6 +949,16 @@ func (s *Store) DeleteSecret(envID, key string) error {
 	return err
 }
 
+// DeleteSecretsOfEnvironment removes every secret of an environment. It
+// runs when the environment is destroyed for good (the deletion of a
+// project): the secrets of a destroyed environment would otherwise stay in
+// the database and would belong to a re-created environment of the same
+// name.
+func (s *Store) DeleteSecretsOfEnvironment(envID string) error {
+	_, err := s.db.Exec(`DELETE FROM secrets WHERE environment_id=?`, envID)
+	return err
+}
+
 func (s *Store) SecretNames(envID string) ([]string, error) {
 	rows, err := s.db.Query(`SELECT key FROM secrets WHERE environment_id=? ORDER BY key`, envID)
 	if err != nil {
@@ -846,8 +997,12 @@ func (s *Store) SecretsMap(envID string) (map[string]string, error) {
 
 // --- Audit ---
 
-func (s *Store) Audit(tokenID, action, resource string, status int, ip string) {
-	_, _ = s.db.Exec(`INSERT INTO audit(ts,token_id,action,resource,status,ip) VALUES(?,?,?,?,?,?)`, now(), tokenID, action, resource, status, ip)
+// Audit writes one row of the audit log. The error of the insert is
+// returned and never swallowed: the caller decides what a lost audit entry
+// means (the API logs it, the write path of the platform ignores it).
+func (s *Store) Audit(tokenID, action, resource string, status int, ip string) error {
+	_, err := s.db.Exec(`INSERT INTO audit(ts,token_id,action,resource,status,ip) VALUES(?,?,?,?,?,?)`, now(), tokenID, action, resource, status, ip)
+	return err
 }
 
 func (s *Store) CountDeploymentsToday(project string) int {
@@ -860,6 +1015,22 @@ func (s *Store) CountDeploymentsToday(project string) int {
 func (s *Store) DeleteAuditOlder(cutoff string) error {
 	_, err := s.db.Exec(`DELETE FROM audit WHERE ts<?`, cutoff)
 	return err
+}
+
+// DeleteAuditReadOlder removes the read events (the actions with the
+// prefix "read.") that are older than the cutoff and returns the number of
+// removed rows.
+//
+// The read events have their own, shorter retention than the write events:
+// they are written by the polling clients (the dashboard polls every few
+// seconds) and would otherwise fill the table with rows that nobody reads.
+// The write events keep the retention of the daily cleanup (180 days).
+func (s *Store) DeleteAuditReadOlder(cutoff string) (int64, error) {
+	res, err := s.db.Exec(`DELETE FROM audit WHERE ts<? AND action LIKE 'read.%'`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // BackupTo writes a consistent SQLite backup to dest (VACUUM INTO).

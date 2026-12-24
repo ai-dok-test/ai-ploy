@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -156,7 +157,12 @@ type Manifest struct {
 	Service string `yaml:"service"`
 	Port    int    `yaml:"port"`
 	Health  struct {
-		Path        string `yaml:"path"`
+		Path string `yaml:"path"`
+		// Port is the port the health probe of the manifest expects. It
+		// is validated with the path (a value outside 1..65535 is
+		// refused with invalid_manifest); the probe itself runs against
+		// the port the platform publishes for the web service.
+		Port        int    `yaml:"port"`
 		Interval    string `yaml:"interval"`
 		Timeout     string `yaml:"timeout"`
 		Retries     int    `yaml:"retries"`
@@ -347,8 +353,26 @@ func (m *Manager) loadManifest(repoDir string) (Manifest, error) {
 	if mf.Health.Path == "" {
 		mf.Health.Path = "/"
 	}
+	if mf.Health.Port <= 0 {
+		mf.Health.Port = 80
+	}
 	if mf.Health.Retries <= 0 {
 		mf.Health.Retries = 12
+	}
+	// The health probe is validated (spec 04 §"aiploy.yaml"): the path must
+	// start with a slash and the port must be a valid TCP port. A manifest
+	// that breaks the rules is refused here with invalid_manifest — a
+	// broken probe would otherwise reach the health check, where the
+	// probe URL cannot be built (and the deployment goroutine would
+	// crash the whole daemon).
+	if !strings.HasPrefix(mf.Health.Path, "/") {
+		return mf, fmt.Errorf("invalid_manifest: health.path %q must start with \"/\"", mf.Health.Path)
+	}
+	if mf.Port < 1 || mf.Port > 65535 {
+		return mf, fmt.Errorf("invalid_manifest: port %d must be between 1 and 65535", mf.Port)
+	}
+	if mf.Health.Port < 1 || mf.Health.Port > 65535 {
+		return mf, fmt.Errorf("invalid_manifest: health.port %d must be between 1 and 65535", mf.Health.Port)
 	}
 	return mf, nil
 }
@@ -534,6 +558,23 @@ func writeServiceCommon(b *strings.Builder, svc map[string]any, dnsAddr string) 
 	}
 }
 
+// overrideOptions are the options of a generated override file.
+type overrideOptions struct {
+	// secretFiles maps the name of a build secret onto the path of its
+	// file (phase C7). Empty without stored secrets.
+	secretFiles map[string]string
+	// pinImages writes "pull_policy: never" next to every image reference
+	// of the file.
+	//
+	// It is set for the rollback only: the rollback starts the stack with
+	// the stored (immutable) image references and never pulls a newer image
+	// of the same tag. A pinned image that is not available locally fails
+	// the rollback loudly instead of deploying a newer build silently. A
+	// normal deployment must never pin the images: the first pull would be
+	// skipped and the deployment would fail.
+	pinImages bool
+}
+
 // renderBaseOverride renders the override file of the base stack.
 //
 // The web service keeps the per-deploy values (the label of the deployment
@@ -543,7 +584,11 @@ func writeServiceCommon(b *strings.Builder, svc map[string]any, dnsAddr string) 
 // database keeps running). A service with a build section keeps its
 // SHA-tagged image and is therefore recreated with every deployment: that
 // is the accepted exception of the plan.
-func (m *Manager) renderBaseOverride(project *store.Project, env *store.Environment, mf Manifest, resolved map[string]map[string]any, sha string, imageRefs map[string]string, dnsAddr string, secretFiles map[string]string) string {
+func (m *Manager) renderBaseOverride(project *store.Project, env *store.Environment, mf Manifest, resolved map[string]map[string]any, sha string, imageRefs map[string]string, dnsAddr string, opts ...overrideOptions) string {
+	var o overrideOptions
+	if len(opts) > 0 {
+		o = opts[0]
+	}
 	projName := BaseProjectName(project.Name, env.Kind, env.Branch)
 	short := shortSHA(sha)
 	var b strings.Builder
@@ -551,7 +596,7 @@ func (m *Manager) renderBaseOverride(project *store.Project, env *store.Environm
 	// Build secrets of the project (phase C7): the top-level definitions the
 	// build.secrets references of the agent's compose file resolve against.
 	// Empty without stored secrets.
-	writeSecretsBlock(&b, secretFiles)
+	writeSecretsBlock(&b, o.secretFiles)
 	b.WriteString("services:\n")
 	for _, svcName := range sortedServiceNames(resolved) {
 		svc := resolved[svcName]
@@ -559,6 +604,9 @@ func (m *Manager) renderBaseOverride(project *store.Project, env *store.Environm
 		b.WriteString("  " + svcName + ":\n")
 		if img := serviceImage(projName, svcName, svc, short, imageRefs); img != "" {
 			b.WriteString("    image: " + img + "\n")
+			if o.pinImages {
+				b.WriteString("    pull_policy: never\n")
+			}
 		}
 		if isWeb {
 			b.WriteString(fmt.Sprintf("    ports: !override [\"127.0.0.1::%d\"]\n", mf.Port))
@@ -603,6 +651,32 @@ func failDeployment(st *store.Store, d *store.Deployment, code, msg, details str
 	return true
 }
 
+// failPanickedDeployment ends a deployment that panicked inside the
+// pipeline.
+//
+// It uses the failure path of the pipeline (failFn): the deployment is
+// marked failed and the environment goes to the failed state, exactly like
+// a deployment that failed with an error. A panic before the pipeline built
+// its failure path (the deployment is not running yet) is written directly
+// with failDeployment.
+//
+// The failure path itself may panic; that panic is caught as well — a
+// panic must never reach the process.
+func (m *Manager) failPanickedDeployment(depID, msg, details string, failFn func(code, msg, details string, envMsg ...string) bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("deployment %s: the failure path of the panic panicked as well: %v", depID, r)
+		}
+	}()
+	if failFn != nil {
+		failFn("internal", msg, details)
+		return
+	}
+	if dep, ok := m.st.DeploymentByID(depID); ok {
+		failDeployment(m.st, &dep, "internal", msg, details)
+	}
+}
+
 // RunDeployment executes a deployment (called in a goroutine).
 //
 // The build and the start are two separate steps, so that a cancel can stop
@@ -610,7 +684,26 @@ func failDeployment(st *store.Store, d *store.Deployment, code, msg, details str
 // whether it was canceled (state "canceled") or superseded (state
 // "superseded"); in that case the environment goes back to the state before
 // the deployment and the pipeline stops.
+//
+// A panic inside the pipeline never reaches the process: the recover at the
+// top of the function turns it into a failed deployment (the same failure
+// path an error of the pipeline takes). Without it a panic of the
+// deployment goroutine would kill the whole daemon (the API, the
+// reconciler, the monitor, the quota and the egress reconciliation with it).
 func (m *Manager) RunDeployment(depID string) {
+	// failFn is the failure path of the pipeline (the "fail" closure
+	// below). It is filled as soon as it exists; the recover below uses
+	// it to end a panicked deployment like a failed one.
+	var failFn func(code, msg, details string, envMsg ...string) bool
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		stack := string(debug.Stack())
+		log.Printf("deployment %s: panic in the deployment pipeline: %v\n%s", depID, r, stack)
+		m.failPanickedDeployment(depID, fmt.Sprintf("The deployment panicked: %v", r), stack, failFn)
+	}()
 	dep, ok := m.st.DeploymentByID(depID)
 	if !ok {
 		return
@@ -766,6 +859,9 @@ func (m *Manager) RunDeployment(depID string) {
 		failEnv(code, em)
 		return true
 	}
+	// The failure path of the pipeline: the recover of a panic uses it, a
+	// panicked deployment ends like a failed one.
+	failFn = fail
 
 	// 1. Fetch + Checkout
 	if m.checkAbort(&dep, origEnv, stackTouched, bg) {
@@ -925,7 +1021,14 @@ func (m *Manager) RunDeployment(depID string) {
 		log.Printf("deployment %s: deployment in place (%s)", dep.ID, bg.reason)
 	}
 
-	// Image references for builds and rollback
+	// Image references for builds and rollback.
+	//
+	// A rollback uses the stored references of the last good deployment:
+	// they are immutable (the digest of a pulled image, the ID of a locally
+	// built image — see pinImageReferences), so the rollback restores the
+	// last good version and not a newer build of the same tag. A normal
+	// deployment collects the references of the resolved configuration and
+	// resolves them to immutable ones after the start.
 	imageRefs := map[string]string{}
 	for svcName, svc := range resolved.Services {
 		if _, hasBuild := svc["build"]; hasBuild && svc["build"] != nil {
@@ -934,7 +1037,8 @@ func (m *Manager) RunDeployment(depID string) {
 			imageRefs[svcName] = img
 		}
 	}
-	if dep.Source == "rollback" && dep.ImageRefs != "" {
+	isRollback := dep.Source == "rollback"
+	if isRollback && dep.ImageRefs != "" {
 		var prev map[string]string
 		if err := json.Unmarshal([]byte(dep.ImageRefs), &prev); err == nil {
 			for k, v := range prev {
@@ -944,8 +1048,16 @@ func (m *Manager) RunDeployment(depID string) {
 	}
 
 	// 3. Override erzeugen
+	opts := overrideOptions{secretFiles: creds.secretFiles()}
+	if isRollback {
+		// The rollback starts the stack with the stored references and
+		// without a pull: a pinned image that is not available locally
+		// fails the rollback loudly instead of deploying a newer build of
+		// the same tag silently.
+		opts.pinImages = true
+	}
 	overridePath := baseOverridePath(m.cfg, dep.Project, dep.Env, dep.Branch)
-	override := m.renderBaseOverride(&proj, &env, mf, resolved.Services, sha, imageRefs, m.cfg.DNSAddr, creds.secretFiles())
+	override := m.renderBaseOverride(&proj, &env, mf, resolved.Services, sha, imageRefs, m.cfg.DNSAddr, opts)
 	if err := os.WriteFile(overridePath, []byte(override), 0o640); err != nil {
 		fail("internal", "Writing the override failed", err.Error(), "Internal error")
 		return
@@ -956,7 +1068,7 @@ func (m *Manager) RunDeployment(depID string) {
 	var slotArgs []string
 	if bg.enabled {
 		slotPath := slotOverridePath(m.cfg, dep.Project, dep.Env, dep.Branch, bg.slot)
-		slotOverride := m.renderSlotOverride(&proj, &env, mf, resolved.Services[mf.Service], sha, bg.slot, imageRefs, m.cfg.DNSAddr, resolved.Networks, resolved.Volumes, !bg.ownNetwork, creds.secretFiles())
+		slotOverride := m.renderSlotOverride(&proj, &env, mf, resolved.Services[mf.Service], sha, bg.slot, imageRefs, m.cfg.DNSAddr, resolved.Networks, resolved.Volumes, !bg.ownNetwork, opts)
 		if err := os.WriteFile(slotPath, []byte(slotOverride), 0o640); err != nil {
 			fail("internal", "Writing the override failed", err.Error(), "Internal error")
 			return
@@ -1010,7 +1122,7 @@ func (m *Manager) RunDeployment(depID string) {
 		// stored images and builds nothing.
 		_, _ = m.st.UpdateDeploymentIf(dep, stateRunning)
 		buildArgs := append(append([]string{}, fullArgs...), "build", "--progress=plain")
-		if _, err := runCmdCtx(ctx, creds.dockerEnv(), "", "docker", buildArgs, logFile); err != nil {
+		if _, err := commandRunner()(ctx, creds.dockerEnv(), "", "docker", buildArgs, logFile); err != nil {
 			if m.checkAbort(&dep, origEnv, stackTouched, bg) {
 				return
 			}
@@ -1038,7 +1150,7 @@ func (m *Manager) RunDeployment(depID string) {
 		// too early.
 		if others := nonWebServices(resolved.Services, mf.Service); len(others) > 0 {
 			upArgs := append([]string{"up", "-d", "--no-build"}, others...)
-			if _, err := runCmdCtx(upCtx, creds.dockerEnv(), "", "docker", append(append([]string{}, fullArgs...), upArgs...), logFile); err != nil {
+			if _, err := commandRunner()(upCtx, creds.dockerEnv(), "", "docker", append(append([]string{}, fullArgs...), upArgs...), logFile); err != nil {
 				if m.checkAbort(&dep, origEnv, stackTouched, bg) {
 					return
 				}
@@ -1048,7 +1160,7 @@ func (m *Manager) RunDeployment(depID string) {
 		}
 		// The web service starts in the slot that does not serve yet.
 		slotUp := append(append([]string{}, slotArgs...), "up", "-d", "--no-build", "--no-deps", mf.Service)
-		if _, err := runCmdCtx(upCtx, creds.dockerEnv(), "", "docker", slotUp, logFile); err != nil {
+		if _, err := commandRunner()(upCtx, creds.dockerEnv(), "", "docker", slotUp, logFile); err != nil {
 			if m.checkAbort(&dep, origEnv, stackTouched, bg) {
 				return
 			}
@@ -1069,16 +1181,30 @@ func (m *Manager) RunDeployment(depID string) {
 			env.ActiveSlot = ""
 		}
 		upArgs := []string{"up", "-d", "--no-build", "--remove-orphans"}
-		if dep.Source == "rollback" {
+		if isRollback {
 			upArgs = append(upArgs, "--force-recreate")
 		}
-		if _, err := runCmdCtx(upCtx, creds.dockerEnv(), "", "docker", append(append([]string{}, fullArgs...), upArgs...), logFile); err != nil {
+		if _, err := commandRunner()(upCtx, creds.dockerEnv(), "", "docker", append(append([]string{}, fullArgs...), upArgs...), logFile); err != nil {
 			if m.checkAbort(&dep, origEnv, stackTouched, bg) {
 				return
 			}
 			fail("start_failed", "Start failed", readTail(logPath, 50))
 			return
 		}
+	}
+
+	// The images exist locally now: their references are resolved to
+	// immutable ones (the digest of a pulled image, the ID of a locally
+	// built image). The stored references are the ones of the rollback: it
+	// starts the stack with them and with "pull_policy: never", so the last
+	// good version is restored and not a newer build of the same tag
+	// (docs/spec/04-deployments.md, "Override" and "Rollback").
+	//
+	// A rollback keeps its stored references: they are pinned already, and
+	// a resolution that fails must not replace a pinned reference with a
+	// tag.
+	if !isRollback {
+		m.pinImageReferences(dep.ID, ctx, imageRefs)
 	}
 
 	// Egress allowlist (phase C3): the rules follow the INCOMING deployment
@@ -1312,20 +1438,29 @@ func (m *Manager) healthCheck(ctx context.Context, dep *store.Deployment, origEn
 			sleep = 0
 		}
 		res.attempts++
-		req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d%s", p.port, p.path), nil)
-		req.Host = p.host
-		resp, rerr := client.Do(req)
+		probeURL := fmt.Sprintf("http://127.0.0.1:%d%s", p.port, p.path)
+		req, rerr := http.NewRequest(http.MethodGet, probeURL, nil)
 		if rerr != nil {
-			res.lastErr = rerr.Error()
+			// A probe URL that cannot be built (a path without a leading
+			// slash, a port outside the valid range) is a failed attempt,
+			// not a crash: the request is never sent and the deployment
+			// ends with health_check_failed.
+			res.lastErr = fmt.Sprintf("invalid health probe URL %q: %v", probeURL, rerr)
 		} else {
-			res.lastStatus = resp.StatusCode
-			_, _ = io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode < 400 {
-				res.healthy = true
-				return res
+			req.Host = p.host
+			resp, derr := client.Do(req)
+			if derr != nil {
+				res.lastErr = derr.Error()
+			} else {
+				res.lastStatus = resp.StatusCode
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode < 400 {
+					res.healthy = true
+					return res
+				}
+				res.lastErr = fmt.Sprintf("HTTP %d", resp.StatusCode)
 			}
-			res.lastErr = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		}
 		if res.attempts > p.retries+10 {
 			break

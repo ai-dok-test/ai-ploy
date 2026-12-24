@@ -36,6 +36,14 @@
           </div>
           <button type="submit" class="primary">Speichern</button>
         </form>
+        <div class="field">
+          <span class="field-label">Repository-Zugriff</span>
+          <form class="inline" method="post" action="{{.Data.Path}}/verify">
+            <input type="hidden" name="_csrf" value="{{.CSRF}}">
+            <button type="submit" class="outline" aria-describedby="project-verify-hint">Repository prüfen</button>
+          </form>
+          <span class="field-hint" id="project-verify-hint">Die Prüfung liest das Repository mit dem Deploy-Key (oder der GitHub-App) — sie zeigt, ob der Zugriff auf das Repository klappt.</span>
+        </div>
       </div>
     </section>
 
@@ -54,13 +62,57 @@
     <section class="card">
       <header class="card-header">
         <h2 class="card-title">GitHub</h2>
+        {{if .Data.GHLocal}}
+        <div class="card-actions">
+          <form method="post" action="{{.Data.Path}}/github/check">
+            <input type="hidden" name="_csrf" value="{{.CSRF}}">
+            <button type="submit" class="outline">Verbindung prüfen</button>
+          </form>
+        </div>
+        {{end}}
       </header>
       <div class="card-body">
         <p>Installation: {{if .Data.GHInstalled}}<code>{{.Data.GHInstallLabel}}</code>{{else}}keine{{end}}</p>
-        <form class="inline" method="post" action="{{.Data.Path}}/github/check">
+        {{if .Data.GHLocal}}
+        <form method="post" action="{{.Data.Path}}/github">
           <input type="hidden" name="_csrf" value="{{.CSRF}}">
-          <button type="submit">Verbindung prüfen</button>
+          <div class="field">
+            <label class="field-label" for="project-github-installation">Installations-ID (GitHub App)</label>
+            <input id="project-github-installation" type="text" name="installation_id" value="{{$.Val "installation_id" .Data.GHInstallationID}}" inputmode="numeric">
+            <span class="field-hint">Die Nummer der Installation aus github.com/settings/installations — mit ihr wird die Verbindung des Projekts fest gesetzt.</span>
+          </div>
+          <button type="submit" class="primary">Verbinden</button>
         </form>
+        {{if .Data.GHInstalled}}
+        <hr>
+        <button type="button" class="danger" data-dialog-open="disconnect-github">Verbindung trennen</button>
+        <dialog class="dialog" id="disconnect-github">
+          <form method="post" action="{{.Data.Path}}/github/delete">
+            <input type="hidden" name="_csrf" value="{{.CSRF}}">
+            <div class="dialog-header">
+              <h3 class="dialog-title">GitHub-Verbindung trennen</h3>
+            </div>
+            <div class="dialog-body">
+              <p>Die GitHub-App wird vom Projekt {{.Data.Name}} getrennt. Das Projekt nutzt danach wieder den Deploy-Key.</p>
+              <label>Trennen bestätigen <input type="checkbox" name="confirm"></label>
+            </div>
+            <div class="dialog-footer">
+              <button type="button" class="outline" data-dialog-close>Abbrechen</button>
+              <button type="submit" class="danger">Trennen</button>
+            </div>
+          </form>
+        </dialog>
+        <noscript>
+          <form method="post" action="{{.Data.Path}}/github/delete">
+            <input type="hidden" name="_csrf" value="{{.CSRF}}">
+            <label>Trennen bestätigen <input type="checkbox" name="confirm"></label>
+            <button type="submit" class="danger">Verbindung trennen</button>
+          </form>
+        </noscript>
+        {{end}}
+        {{else}}
+        <p class="muted">Die GitHub-Verbindung (prüfen, verbinden, trennen) lässt sich nur für Projekte des lokalen Hosts ändern — hier wird sie nur angezeigt.</p>
+        {{end}}
         {{if .Data.GHAppLink}}<p class="muted">Die GitHub-App selbst wird unter <a href="/hosts/local/github-app">/hosts/local/github-app</a> registriert.</p>{{end}}
       </div>
     </section>

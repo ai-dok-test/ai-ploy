@@ -320,6 +320,11 @@ type File struct {
 // daemon start (Load) and the settings manager can layer them separately.
 // Unknown keys are ignored; an empty value of an enum key (exposure,
 // tls_mode) keeps the default instead of overriding it with "".
+//
+// The parser is YAML-tolerant (spec 05): a trailing " # comment" and one
+// pair of surrounding quotes are stripped, so that the form the installer
+// writes (dashboard_listen: "") means "the dashboard is off" and not the
+// two-character string `""`.
 func ReadFile(path string) (File, error) {
 	file := File{Config: Defaults(), Present: map[string]bool{}}
 	if path == "" {
@@ -339,7 +344,7 @@ func ReadFile(path string) (File, error) {
 			continue
 		}
 		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
+		v = stripFileValue(v)
 		if _, known := SettingByKey(k); !known {
 			continue
 		}
@@ -361,6 +366,60 @@ func isEnumKey(key string) bool {
 		return true
 	}
 	return false
+}
+
+// stripFileValue applies the YAML-tolerant scalar rules of the file parser
+// to a raw value: a trailing comment (a "#" that starts a word and is not
+// inside a quoted value) is removed, the spaces around the value are
+// trimmed and one pair of surrounding quotes is removed. The rest is taken
+// literally — nothing is unescaped or interpreted (no yaml library).
+//
+// An empty value stays empty: dashboard_listen: "" and dashboard_listen:
+// both switch the dashboard off.
+func stripFileValue(raw string) string {
+	v := strings.TrimSpace(raw)
+	v = strings.TrimSpace(stripFileComment(v))
+	return stripSurroundingQuotes(v)
+}
+
+// stripFileComment removes a trailing comment from a raw file value: a "#"
+// that starts a word (at the beginning of the value or after a space or a
+// tab) and is not inside a quoted value. A "#" inside quotes is part of
+// the value.
+func stripFileComment(v string) string {
+	var quote byte
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+		case '#':
+			if i == 0 || v[i-1] == ' ' || v[i-1] == '\t' {
+				return v[:i]
+			}
+		}
+	}
+	return v
+}
+
+// stripSurroundingQuotes removes one matching pair of surrounding quotes
+// (double or single). Only a matching pair is removed — a lone quote is
+// part of the value.
+func stripSurroundingQuotes(v string) string {
+	if len(v) < 2 {
+		return v
+	}
+	q := v[0]
+	if (q == '"' || q == '\'') && v[len(v)-1] == q {
+		return v[1 : len(v)-1]
+	}
+	return v
 }
 
 // applyFileValue applies one file value with the lenient semantics of the

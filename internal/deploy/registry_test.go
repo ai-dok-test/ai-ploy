@@ -105,8 +105,8 @@ type credRecorder struct {
 func newCredRecorder(t *testing.T, f *pipelineFixture) *credRecorder {
 	t.Helper()
 	r := &credRecorder{}
-	oldRun := runCmdCtx
-	runCmdCtx = func(ctx context.Context, env []string, dir, name string, args []string, stdout io.Writer) (string, error) {
+	oldRun := commandRunner()
+	setCommandRunner(func(ctx context.Context, env []string, dir, name string, args []string, stdout io.Writer) (string, error) {
 		rec := cmdRecord{name: name, args: append([]string{}, args...), env: env, dir: dir}
 		if dc := rec.dockerConfig(); dc != "" {
 			if info, err := os.Stat(dc); err == nil {
@@ -115,8 +115,8 @@ func newCredRecorder(t *testing.T, f *pipelineFixture) *credRecorder {
 		}
 		r.add(rec)
 		return oldRun(ctx, env, dir, name, args, stdout)
-	}
-	t.Cleanup(func() { runCmdCtx = oldRun })
+	})
+	t.Cleanup(func() { setCommandRunner(oldRun) })
 	oldLogin := loginRunner
 	loginRunner = func(ctx context.Context, env []string, dir, name string, args []string, stdin io.Reader) (string, error) {
 		data, _ := io.ReadAll(stdin)
@@ -740,7 +740,7 @@ func TestRenderSecretsBlockAndReferences(t *testing.T) {
 	// The base override renders the block before the services, with the file
 	// path quoted and the value absent.
 	m := NewManager(config.Defaults(), st)
-	override := m.renderBaseOverride(&proj, env, mf, resolved, "0123456789abcdef", nil, "", files)
+	override := m.renderBaseOverride(&proj, env, mf, resolved, "0123456789abcdef", nil, "", overrideOptions{secretFiles: files})
 	if !strings.Contains(override, "secrets:\n  npm_token:\n    file: \"/work/build-secrets/npm_token\"\n") {
 		t.Errorf("the base override misses the secrets block:\n%s", override)
 	}
@@ -751,14 +751,14 @@ func TestRenderSecretsBlockAndReferences(t *testing.T) {
 		t.Error("the secrets block must precede the services")
 	}
 	// Without secrets: no block at all.
-	override = m.renderBaseOverride(&proj, env, mf, resolved, "0123456789abcdef", nil, "", nil)
+	override = m.renderBaseOverride(&proj, env, mf, resolved, "0123456789abcdef", nil, "", overrideOptions{})
 	if strings.Contains(override, "secrets:") {
 		t.Errorf("an empty secrets map must render no block:\n%s", override)
 	}
 
 	// The slot override carries the same block (variadic; old callers omit
 	// it and get no block).
-	slot := m.renderSlotOverride(&proj, env, mf, resolved["web"], "0123456789abcdef", "a", nil, "", map[string]map[string]any{}, map[string]map[string]any{}, false, files)
+	slot := m.renderSlotOverride(&proj, env, mf, resolved["web"], "0123456789abcdef", "a", nil, "", map[string]map[string]any{}, map[string]map[string]any{}, false, overrideOptions{secretFiles: files})
 	if !strings.Contains(slot, "secrets:\n  npm_token:\n    file: \"/work/build-secrets/npm_token\"\n") {
 		t.Errorf("the slot override misses the secrets block:\n%s", slot)
 	}

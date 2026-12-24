@@ -141,7 +141,25 @@ func (m *Manager) attemptCount(envID, sha string) int {
 
 // ReconcileEnv reconciles a preview or beta environment.
 // Liefert (deploymentID, erstellt, fehler).
+//
+// The reconciliation runs behind a panic barrier: a panic is logged and the
+// caller sees an empty result. Every caller of the function is protected
+// against it — the loop of the reconciler (a failed environment must not
+// stop the reconciliation of the other environments) and the goroutine of
+// the API, which would take the daemon with it.
 func (m *Manager) ReconcileEnv(project, kind string) (string, bool, error) {
+	var id string
+	var created bool
+	var err error
+	guardLoop("reconcile "+project+"/"+kind, func() {
+		id, created, err = m.reconcileEnv(project, kind)
+	})
+	return id, created, err
+}
+
+// reconcileEnv is the body of the reconciliation of an environment (see
+// ReconcileEnv).
+func (m *Manager) reconcileEnv(project, kind string) (string, bool, error) {
 	env, ok := m.st.EnvironmentByKind(project, kind)
 	if !ok {
 		return "", false, fmt.Errorf("environment not found")
@@ -159,18 +177,25 @@ func (m *Manager) ReconcileEnv(project, kind string) (string, bool, error) {
 		return "", false, err
 	}
 	// Pin: an unchanged target state keeps the environment pinned.
+	//
+	// The reconciler writes ONLY the desired state: the environment it read
+	// at the beginning of the pass is a snapshot from before the git fetch,
+	// and a full-row write would revert what the deployment pipeline wrote
+	// in the meantime (the state, the current deployment, the blue-green
+	// slot, the port) — and the access data of the snapshot would wipe the
+	// password of the environment.
 	if env.PinnedSHA != "" {
 		if desiredSHA == env.DesiredSHA {
-			env.DesiredRef = desiredRef
-			env.DesiredSHA = desiredSHA
-			_ = m.st.UpdateEnvironment(env)
+			if err := m.st.SetEnvironmentDesired(env.ID, desiredRef, desiredSHA, env.PinnedSHA); err != nil {
+				log.Printf("reconcile %s/%s: writing the desired state failed: %v", project, kind, err)
+			}
 			return "", false, nil
 		}
 		env.PinnedSHA = ""
 	}
-	env.DesiredRef = desiredRef
-	env.DesiredSHA = desiredSHA
-	_ = m.st.UpdateEnvironment(env)
+	if err := m.st.SetEnvironmentDesired(env.ID, desiredRef, desiredSHA, env.PinnedSHA); err != nil {
+		log.Printf("reconcile %s/%s: writing the desired state failed: %v", project, kind, err)
+	}
 
 	// Bereits auf dem target state?
 	if env.CurrentDeploymentID != "" {
@@ -216,6 +241,10 @@ func (m *Manager) ReconcileEnv(project, kind string) (string, bool, error) {
 }
 
 // ReconcileAll gleicht alle preview/beta-Environmenten ab (ein Durchlauf).
+//
+// Every environment is reconciled behind a panic barrier: a panic of one
+// environment is logged and the reconciliation of the other environments
+// continues (the loop of the daemon survives it).
 func (m *Manager) ReconcileAll() {
 	envs, err := m.st.ListEnvironments()
 	if err != nil {
@@ -229,28 +258,36 @@ func (m *Manager) ReconcileAll() {
 			// operator deploys there.
 			continue
 		}
-		if _, _, err := m.ReconcileEnv(e.Project, e.Kind); err != nil {
-			log.Printf("reconcile %s/%s: %v", e.Project, e.Kind, err)
-		}
+		guardLoop("reconcile "+e.Project+"/"+e.Kind, func() {
+			if _, _, err := m.ReconcileEnv(e.Project, e.Kind); err != nil {
+				log.Printf("reconcile %s/%s: %v", e.Project, e.Kind, err)
+			}
+		})
 	}
 }
 
 // StartReconciler starts the periodic check (interval with ±20% jitter).
 // The signature keeps the start-up interval; when a settings manager is
 // attached, reconcile_interval_sec from the snapshot wins per iteration.
+//
+// The pass runs behind a panic barrier: a panic of the reconciliation is
+// logged and the loop continues with the next iteration — the daemon stays
+// alive.
 func (m *Manager) StartReconciler(interval time.Duration) {
 	go func() {
 		last := time.Duration(0)
 		for {
-			if m.set != nil {
-				live := m.reconcileInterval()
-				if live != interval {
-					intervalLoopLog("reconciler", last, live)
-					interval = live
+			guardLoop("reconciler", func() {
+				if m.set != nil {
+					live := m.reconcileInterval()
+					if live != interval {
+						intervalLoopLog("reconciler", last, live)
+						interval = live
+					}
+					last = live
 				}
-				last = live
-			}
-			m.ReconcileAll()
+				m.ReconcileAll()
+			})
 			jitter := time.Duration(float64(interval) * 0.2 * (randFloat()*2 - 1))
 			<-m.after(interval + jitter)
 		}

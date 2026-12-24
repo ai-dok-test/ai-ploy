@@ -42,9 +42,10 @@ const redactionPlaceholder = "***"
 
 // Redact masks the values that can embed credentials: a non-empty webhook
 // URL (it usually carries a secret token) and the password of a URL in
-// backup_repo (restic rest/S3 endpoints) and github_api_url. It is used for
-// every display path (GET /v1/settings, aiployd settings show) and for the
-// journal line of a change — the stored value itself stays untouched.
+// backup_repo (every restic backend: rest:, sftp:, s3:, …) and
+// github_api_url. It is used for every display path (GET /v1/settings,
+// aiployd settings show) and for the journal line of a change — the stored
+// value itself stays untouched.
 func Redact(key, value string) string {
 	switch key {
 	case "monitor_webhook_url":
@@ -59,56 +60,115 @@ func Redact(key, value string) string {
 }
 
 // redactURLPassword replaces the password of the userinfo with the
-// placeholder. The restic rest endpoints are written as
-// "rest:https://user:pass@host/repo" — the rest: prefix wraps a URL, so it
-// is stripped and re-added. Values without a password pass unchanged. The
-// replacement is done on the raw string (url.UserPassword would escape the
-// placeholder).
+// placeholder.
+//
+// The repository URL (backup_repo) comes in four shapes:
+//
+//   - the authority form: "https://user:pass@host/repo";
+//   - the restic host form: "sftp:user:pass@host:/srv/restic";
+//   - the rest: backend of restic wraps a URL:
+//     "rest:https://user:pass@host/repo";
+//   - the S3 backend wraps a URL as well:
+//     "s3:https://key:secret@host/bucket".
+//
+// A value without a password passes unchanged. The replacement is done on
+// the raw string (url.UserPassword would escape the placeholder): a
+// password that the stored value carries percent-encoded (or raw) would
+// not be found by a string replacement and would leak into every display
+// path. The placeholder is written literally (Go would percent-encode it
+// in a userinfo), so a form round trip submits exactly what GET showed.
 func redactURLPassword(value string) string {
-	prefix := ""
-	rest := value
-	if strings.HasPrefix(rest, "rest:") {
-		prefix, rest = "rest:", rest[len("rest:"):]
+	return redactRepoURL(value)
+}
+
+// redactRepoURL masks the password of the userinfo of a repository URL.
+// It never fails: a value it does not understand passes unchanged (and no
+// error message ever carries the value itself).
+func redactRepoURL(value string) string {
+	scheme, rest, ok := splitRepoURL(value)
+	if !ok {
+		return value // no scheme: a local path
 	}
-	if rest == "" {
+	switch {
+	case strings.HasPrefix(rest, "//"):
+		// The authority form: scheme://[user[:password]@]host[/path]
+		return scheme + ":" + maskUserinfo(rest)
+	case strings.Contains(rest, "://"):
+		// A wrapped URL: rest:https://…, s3:https://…
+		return scheme + ":" + redactRepoURL(rest)
+	default:
+		// The restic host form: scheme:[user[:password]@]host[:port][/path]
+		if masked := maskUserinfo(rest); masked != rest {
+			return scheme + ":" + masked
+		}
 		return value
 	}
-	u, err := url.Parse(rest)
-	if err != nil || u.User == nil {
+}
+
+// maskUserinfo masks the password of the userinfo of a URL part and
+// returns the masked part. The part is "[//][user[:password]@]host
+// [/path][?query][#fragment]" — the authority of a URL or the host part of
+// a restic URL. The part passes unchanged when it carries no userinfo
+// with a password.
+func maskUserinfo(value string) string {
+	start := 0
+	if strings.HasPrefix(value, "//") {
+		start = 2
+	}
+	authority, tail := splitAuthority(value[start:])
+	at := strings.LastIndex(authority, "@")
+	if at < 0 {
 		return value
 	}
-	if _, has := u.User.Password(); !has {
-		return value
+	userinfo, host := authority[:at], authority[at+1:]
+	colon := strings.Index(userinfo, ":")
+	if colon < 0 {
+		return value // a user without a password
 	}
-	// Rebuild the URL instead of replacing the raw userinfo substring: a
-	// password that the stored value carries percent-encoded (or raw)
-	// would not be found by a string replacement and would leak into
-	// every display path. The placeholder is written literally (Go would
-	// percent-encode it in userinfo), so a form round trip submits
-	// exactly what GET showed.
-	if u.Opaque != "" {
-		u.User = url.UserPassword(u.User.Username(), redactionPlaceholder)
-		return prefix + strings.Replace(u.String(), "%2A%2A%2A", redactionPlaceholder, 1)
+	return value[:start] + userinfo[:colon+1] + redactionPlaceholder + "@" + host + tail
+}
+
+// splitAuthority splits the authority of a URL from the rest of it (the
+// path, the query and the fragment).
+func splitAuthority(value string) (authority, tail string) {
+	if i := strings.IndexAny(value, "/?#"); i >= 0 {
+		return value[:i], value[i:]
 	}
-	var b strings.Builder
-	b.WriteString(prefix)
-	b.WriteString(u.Scheme)
-	b.WriteString("://")
-	b.WriteString(url.User(u.User.Username()).String())
-	b.WriteString(":")
-	b.WriteString(redactionPlaceholder)
-	b.WriteString("@")
-	b.WriteString(u.Host)
-	b.WriteString(u.EscapedPath())
-	if u.ForceQuery || u.RawQuery != "" {
-		b.WriteString("?")
-		b.WriteString(u.RawQuery)
+	return value, ""
+}
+
+// splitRepoURL splits a repository URL into its scheme and the rest of the
+// URL. ok is false when the value carries no scheme (a local path).
+func splitRepoURL(value string) (scheme, rest string, ok bool) {
+	i := strings.Index(value, ":")
+	if i <= 0 {
+		return "", value, false
 	}
-	if u.Fragment != "" {
-		b.WriteString("#")
-		b.WriteString(u.EscapedFragment())
+	if !isScheme(value[:i]) {
+		return "", value, false
 	}
-	return b.String()
+	return value[:i], value[i+1:], true
+}
+
+// isScheme reports whether s is a URL scheme (RFC 3986: a letter followed
+// by letters, digits, "+", "-" or ".").
+func isScheme(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		case c >= '0' && c <= '9', c == '+', c == '-', c == '.':
+			if i == 0 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // Setting is one entry of the snapshot as the API and the dashboard show
@@ -572,7 +632,7 @@ func (m *Manager) Set(changes map[string]string) (*Snapshot, []string, error) {
 		value = resolved
 		if err := config.ApplySetting(&next, key, value); err != nil {
 			return nil, nil, &Error{Status: 400, Code: "invalid_setting",
-				Message: key + ": " + err.Error()}
+				Message: key + ": " + redactErrorValue(key, value, err.Error())}
 		}
 		values[key] = value
 	}
@@ -632,6 +692,21 @@ func (m *Manager) Set(changes map[string]string) (*Snapshot, []string, error) {
 	return snap, changed, nil
 }
 
+// redactErrorValue replaces the raw value in a validation message with the
+// redacted form: the config layer quotes the value itself (a backup_repo
+// with a password must not reach the API answer or the journal through an
+// error message).
+func redactErrorValue(key, value, message string) string {
+	if value == "" {
+		return message
+	}
+	redacted := Redact(key, value)
+	if redacted == value {
+		return message
+	}
+	return strings.ReplaceAll(message, value, redacted)
+}
+
 // resolveRedactedValue resolves a submitted value that still carries the
 // redaction placeholder (a form round trip: GET shows ***, PUT sends it
 // back):
@@ -671,44 +746,116 @@ func resolveRedactedValue(cfg config.Config, key, value string) (string, bool) {
 
 // spliceURLPassword puts the password of the stored URL into the submitted
 // one (which carries the placeholder as its password) and returns the
-// result. The restic "rest:" prefix of either value is preserved. ok is
-// false when the stored value has no password or either value does not
-// parse as a URL with userinfo.
+// result. Every repository URL form is supported (the authority form and
+// the restic host form). The restic "rest:" prefix of either value is
+// preserved. ok is false when the stored value has no password or the
+// submitted value does not carry the placeholder as its password.
 func spliceURLPassword(stored, submitted string) (string, bool) {
-	storedPW, ok := urlPassword(stored)
+	storedPW, ok := rawUserPassword(stored)
 	if !ok {
 		return "", false
 	}
-	prefix := ""
-	rest := submitted
-	if strings.HasPrefix(rest, "rest:") {
-		prefix, rest = "rest:", rest[len("rest:"):]
-	}
-	u, err := url.Parse(rest)
-	if err != nil || u.User == nil {
+	start, end, ok := passwordSpan(submitted)
+	if !ok {
 		return "", false
 	}
-	if pw, has := u.User.Password(); !has || pw != redactionPlaceholder {
+	if submitted[start:end] != redactionPlaceholder {
 		return "", false
 	}
-	u.User = url.UserPassword(u.User.Username(), storedPW)
-	return prefix + u.String(), true
+	return submitted[:start] + storedPW + submitted[end:], true
 }
 
 // urlPassword returns the password of a (possibly rest:-prefixed) URL
-// value.
+// value. ok is false when the value carries no password.
 func urlPassword(value string) (string, bool) {
-	u, err := url.Parse(strings.TrimPrefix(value, "rest:"))
-	if err != nil || u.User == nil {
+	raw, ok := rawUserPassword(value)
+	if !ok {
 		return "", false
 	}
-	return u.User.Password()
+	pw, err := url.PathUnescape(raw)
+	if err != nil {
+		// An invalid escape: the raw password is what it is.
+		return raw, true
+	}
+	return pw, true
+}
+
+// rawUserPassword returns the password of a repository URL in its raw
+// (still percent-encoded) form. ok is false when the value carries no
+// password.
+func rawUserPassword(value string) (string, bool) {
+	userinfo, ok := repoUserinfo(value)
+	if !ok {
+		return "", false
+	}
+	colon := strings.Index(userinfo, ":")
+	if colon < 0 {
+		return "", false // a user without a password
+	}
+	return userinfo[colon+1:], true
+}
+
+// repoUserinfo returns the raw userinfo (user[:password]) of a repository
+// URL. ok is false when the value carries no userinfo.
+func repoUserinfo(value string) (string, bool) {
+	start, end, ok := userinfoSpan(value)
+	if !ok {
+		return "", false
+	}
+	return value[start:end], true
+}
+
+// userinfoSpan returns the offsets of the userinfo of a repository URL
+// inside the value. ok is false when the value carries no userinfo.
+func userinfoSpan(value string) (start, end int, ok bool) {
+	scheme, rest, ok := splitRepoURL(value)
+	if !ok {
+		return 0, 0, false
+	}
+	base := len(scheme) + 1
+	switch {
+	case strings.HasPrefix(rest, "//"):
+		authority, _ := splitAuthority(rest[2:])
+		at := strings.LastIndex(authority, "@")
+		if at < 0 {
+			return 0, 0, false
+		}
+		return base + 2, base + 2 + at, true
+	case strings.Contains(rest, "://"):
+		// A wrapped URL: the offsets are relative to the wrapped value.
+		s, e, ok := userinfoSpan(rest)
+		if !ok {
+			return 0, 0, false
+		}
+		return base + s, base + e, true
+	default:
+		authority, _ := splitAuthority(rest)
+		at := strings.LastIndex(authority, "@")
+		if at < 0 {
+			return 0, 0, false
+		}
+		return base, base + at, true
+	}
+}
+
+// passwordSpan returns the offsets of the raw password of a repository URL
+// inside the value. ok is false when the value carries no password.
+func passwordSpan(value string) (start, end int, ok bool) {
+	start, end, ok = userinfoSpan(value)
+	if !ok {
+		return 0, 0, false
+	}
+	colon := strings.Index(value[start:end], ":")
+	if colon < 0 {
+		return 0, 0, false
+	}
+	return start + colon + 1, end, true
 }
 
 // hasPasswordPlaceholder reports whether a URL value carries the redaction
-// placeholder as its password (same rest: handling as redactURLPassword).
+// placeholder as its password (every repository URL form).
 func hasPasswordPlaceholder(value string) bool {
-	pw, ok := urlPassword(value)
+	pw, ok := rawUserPassword(value)
 	return ok && pw == redactionPlaceholder
 }
 

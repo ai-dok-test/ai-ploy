@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -101,6 +102,16 @@ type fakeRunner struct {
 	// port is the published port of the fake stack.
 	port int
 
+	// resolvedConfig is the answer of "docker compose config". Empty: the
+	// resolved configuration of the fake repository.
+	resolvedConfig string
+	// imageDigests maps an image reference onto the digests the fake
+	// "docker image inspect" answers (the RepoDigests of the image).
+	imageDigests map[string][]string
+	// imageIDs maps an image reference onto the ID the fake
+	// "docker image inspect" answers (the ID of the image).
+	imageIDs map[string]string
+
 	// hook may answer a command itself. It may block (the build of the test
 	// that cancels during the build).
 	hook func(ctx context.Context, c fakeCall) (string, error, bool)
@@ -135,8 +146,19 @@ func (f *fakeRunner) answer(c fakeCall) string {
 		}
 		return ""
 	case "docker":
+		// The inspection of an image (the resolution of the image
+		// references of a deployment).
+		if out, ok := f.imageInspect(c); ok {
+			return out
+		}
 		switch c.sub() {
 		case "config":
+			f.mu.Lock()
+			cfg := f.resolvedConfig
+			f.mu.Unlock()
+			if cfg != "" {
+				return cfg
+			}
 			return fakeResolvedConfig
 		case "port":
 			return fmt.Sprintf("0.0.0.0:%d\n", f.port)
@@ -149,11 +171,82 @@ func (f *fakeRunner) answer(c fakeCall) string {
 	return ""
 }
 
+// imageInspect answers "docker image inspect": the digests of the image
+// (the RepoDigests) or its ID. It reports whether the command was an
+// inspection of an image.
+//
+// An image without an answer yields an empty string: the resolution of the
+// reference must tolerate it (the tag is kept).
+func (f *fakeRunner) imageInspect(c fakeCall) (string, bool) {
+	if len(c.args) < 4 || c.args[0] != "image" || c.args[1] != "inspect" {
+		return "", false
+	}
+	format, image := "", ""
+	for i := 2; i < len(c.args); i++ {
+		switch {
+		case c.args[i] == "--format" && i+1 < len(c.args):
+			format = c.args[i+1]
+			i++
+		case strings.HasPrefix(c.args[i], "--format="):
+			format = strings.TrimPrefix(c.args[i], "--format=")
+		default:
+			image = c.args[i]
+		}
+	}
+	switch {
+	case strings.Contains(format, "RepoDigests"):
+		f.mu.Lock()
+		digests := f.imageDigests[image]
+		f.mu.Unlock()
+		if len(digests) == 0 {
+			return "", true
+		}
+		out, err := json.Marshal(digests)
+		if err != nil {
+			return "", true
+		}
+		return string(out), true
+	case strings.Contains(format, ".Id"):
+		f.mu.Lock()
+		id := f.imageIDs[image]
+		f.mu.Unlock()
+		return id, true
+	}
+	return "", true
+}
+
 // setHook sets the hook of the runner.
 func (f *fakeRunner) setHook(h func(ctx context.Context, c fakeCall) (string, error, bool)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.hook = h
+}
+
+// setResolvedConfig sets the answer of "docker compose config".
+func (f *fakeRunner) setResolvedConfig(cfg string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resolvedConfig = cfg
+}
+
+// setImageDigests sets the digests the fake answers for an image.
+func (f *fakeRunner) setImageDigests(image string, digests []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.imageDigests == nil {
+		f.imageDigests = map[string][]string{}
+	}
+	f.imageDigests[image] = digests
+}
+
+// setImageIDs sets the ID the fake answers for an image.
+func (f *fakeRunner) setImageIDs(image, id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.imageIDs == nil {
+		f.imageIDs = map[string]string{}
+	}
+	f.imageIDs[image] = id
 }
 
 // count returns the number of recorded commands.
@@ -279,9 +372,11 @@ func setupPipeline(t *testing.T) *pipelineFixture {
 
 	health := newFakeHealth(t)
 	runner := &fakeRunner{sha: "0123456789abcdef0123456789abcdef01234567", port: health.port()}
-	old := runCmdCtx
-	runCmdCtx = runner.run
-	t.Cleanup(func() { runCmdCtx = old })
+	// The runner is replaced under the guard of exec.go: the background
+	// loops of the daemon (the cleanup loop) read it while the test runs.
+	old := commandRunner()
+	setCommandRunner(runner.run)
+	t.Cleanup(func() { setCommandRunner(old) })
 
 	return &pipelineFixture{
 		t: t, mgr: NewManager(cfg, st), st: st, cfg: cfg, runner: runner, health: health,

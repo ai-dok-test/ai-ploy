@@ -561,6 +561,117 @@ func TestRedact(t *testing.T) {
 	}
 }
 
+// The redaction must cover every URL form a repository URL can take: the
+// restic host form (sftp:user:pass@host:/path) and the wrapped URL of the
+// S3 backend (s3:https://key:secret@host/bucket) carry the password in an
+// opaque URL — a form url.Parse does not expose as a userinfo (oracle gate
+// Pass 2: the old code returned the value unchanged and the password
+// reached stdout, the API answer and the journal).
+func TestRedactMasksEveryRepositoryURLForm(t *testing.T) {
+	cases := []struct{ in, want, pw string }{
+		// The authority form.
+		{"https://user:pass@host/repo", "https://user:***@host/repo", "pass"},
+		{"https://user:pass@host:8000/repo", "https://user:***@host:8000/repo", "pass"},
+		{"https://user:pass@host/repo?x=1#f", "https://user:***@host/repo?x=1#f", "pass"},
+		// The rest: backend wraps a URL.
+		{"rest:https://user:pass@host/repo", "rest:https://user:***@host/repo", "pass"},
+		// The restic host form (an opaque URL).
+		{"sftp:user:secret@host:/srv/restic", "sftp:user:***@host:/srv/restic", "secret"},
+		{"sftp:user:secret@host:2222/srv/restic", "sftp:user:***@host:2222/srv/restic", "secret"},
+		{"sftp:user:secret@host:/srv/with@sign", "sftp:user:***@host:/srv/with@sign", "secret"},
+		// The S3 backend wraps a URL as well.
+		{"s3:https://key:secret@host/bucket", "s3:https://key:***@host/bucket", "secret"},
+		{"s3:https://key:secret@host/bucket/prefix", "s3:https://key:***@host/bucket/prefix", "secret"},
+		// Values without a password pass unchanged.
+		{"s3:s3.amazonaws.com/bucket", "s3:s3.amazonaws.com/bucket", ""},
+		{"sftp:user@host:/srv/restic", "sftp:user@host:/srv/restic", ""},
+		{"s3:https://host/bucket", "s3:https://host/bucket", ""},
+		{"b2:bucket:/path", "b2:bucket:/path", ""},
+		{"azure:container:/path", "azure:container:/path", ""},
+		{"rclone:remote:path", "rclone:remote:path", ""},
+		{"swift:container:path", "swift:container:path", ""},
+		{"/var/lib/aiploy/backups/restic", "/var/lib/aiploy/backups/restic", ""},
+	}
+	for _, tc := range cases {
+		got := Redact("backup_repo", tc.in)
+		if got != tc.want {
+			t.Errorf("Redact(backup_repo, %q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if tc.pw != "" && strings.Contains(got, tc.pw) {
+			t.Errorf("Redact(backup_repo, %q) leaks the password: %q", tc.in, got)
+		}
+	}
+}
+
+// The journal line of a change carries the redacted value — also for the
+// restic host form, whose password no url.Parse exposes.
+func TestSetRedactsJournalOpaqueURL(t *testing.T) {
+	m, _ := newManagerWithStore(t, config.Defaults(), nil, func(string) string { return "" })
+	var logs string
+	logs = captureLog(t, func() {
+		if _, _, err := m.Set(map[string]string{"backup_repo": "sftp:user:secret@host:/srv/restic"}); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+	})
+	if strings.Contains(logs, "secret") {
+		t.Errorf("the journal leaks the password: %s", logs)
+	}
+	if !strings.Contains(logs, "backup_repo=sftp:user:***@host:/srv/restic") {
+		t.Errorf("the journal does not show the redacted value: %s", logs)
+	}
+}
+
+// The redacted host form must round-trip: submitting what GET showed keeps
+// the stored value, a changed host splices the stored password back in (the
+// change takes effect, the secret is kept).
+func TestSetPlaceholderKeepsStoredOpaqueURL(t *testing.T) {
+	const stored = "sftp:user:secret@host:/srv/restic"
+	m, st := newManagerWithStore(t, config.Defaults(), nil, func(string) string { return "" })
+	if _, _, err := m.Set(map[string]string{"backup_repo": stored}); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	// The value as GET shows it: the stored value is kept.
+	if _, changed, err := m.Set(map[string]string{"backup_repo": "sftp:user:***@host:/srv/restic"}); err != nil || len(changed) != 0 {
+		t.Fatalf("exact round trip: changed = %v err = %v, want none", changed, err)
+	}
+	rows, _ := st.SettingsAll()
+	if rows["backup_repo"] != stored {
+		t.Errorf("stored row = %q, want the real URL", rows["backup_repo"])
+	}
+	// A changed host with the placeholder splices the stored password.
+	if _, changed, err := m.Set(map[string]string{"backup_repo": "sftp:user:***@otherhost:/srv/restic"}); err != nil || len(changed) != 1 {
+		t.Fatalf("host change: changed = %v err = %v, want the key", changed, err)
+	}
+	rows, _ = st.SettingsAll()
+	if rows["backup_repo"] != "sftp:user:secret@otherhost:/srv/restic" {
+		t.Errorf("stored row = %q, want the new host with the stored password", rows["backup_repo"])
+	}
+	// The bare placeholder is rejected and changes nothing.
+	if _, _, err := m.Set(map[string]string{"backup_repo": "***"}); err == nil {
+		t.Error("Set (bare placeholder): want an error")
+	}
+	if rows, _ = st.SettingsAll(); rows["backup_repo"] != "sftp:user:secret@otherhost:/srv/restic" {
+		t.Errorf("stored row changed by a rejected value: %q", rows["backup_repo"])
+	}
+}
+
+// The error message of a rejected value must not carry the raw value: the
+// config layer quotes it (a backup_repo with a password).
+func TestSetErrorMessageRedactsValue(t *testing.T) {
+	m, _ := newManagerWithStore(t, config.Defaults(), nil, func(string) string { return "" })
+	_, _, err := m.Set(map[string]string{"backup_repo": "sftp:user:secret@host:/srv restic"})
+	if err == nil {
+		t.Fatal("Set (whitespace in backup_repo): want an error")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "secret") {
+		t.Errorf("the error message leaks the password: %s", msg)
+	}
+	if !strings.Contains(msg, "backup_repo") {
+		t.Errorf("the error message does not name the key: %s", msg)
+	}
+}
+
 // The journal line of a change carries the redacted value.
 func TestSetRedactsJournal(t *testing.T) {
 	m, _ := newManagerWithStore(t, config.Defaults(), nil, func(string) string { return "" })

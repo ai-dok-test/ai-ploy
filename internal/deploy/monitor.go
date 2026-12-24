@@ -120,6 +120,9 @@ type monitorPass struct {
 // It is synchronous: the caller decides when the pass runs. Every
 // environment that is ready is probed; an environment that fails the probe
 // as often as the configured threshold raises an alarm.
+//
+// Every environment is probed behind a panic barrier: a panic of one
+// environment is logged and the pass continues with the other environments.
 func (m *Manager) MonitorOnce() {
 	envs, err := m.st.ListEnvironments()
 	if err != nil {
@@ -137,7 +140,7 @@ func (m *Manager) MonitorOnce() {
 		counters:     m.counters(),
 	}
 	for _, e := range envs {
-		pass.environment(e)
+		guardLoop("monitor "+e.Project+"/"+e.Kind, func() { pass.environment(e) })
 	}
 	// One reload after the whole pass: when several ports change at once
 	// (a Docker restart restarts every stack), a reload at the first change
@@ -159,6 +162,9 @@ func (m *Manager) StartMonitor() {
 
 // runMonitorLoop is the loop body of the runtime monitoring (started by
 // StartMonitor; tests start it directly with a fake clock).
+//
+// The pass runs behind a panic barrier: a panic of the pass is logged and
+// the loop continues with the next iteration — the daemon stays alive.
 func (m *Manager) runMonitorLoop() {
 	last := time.Duration(0)
 	for {
@@ -168,7 +174,7 @@ func (m *Manager) runMonitorLoop() {
 		}
 		last = interval
 		<-m.after(interval)
-		m.MonitorOnce()
+		guardLoop("monitor", func() { m.MonitorOnce() })
 	}
 }
 

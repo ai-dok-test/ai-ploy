@@ -23,8 +23,8 @@ import (
 // the deployment logs stays registered in Handler() since the first release;
 // getLogs below only gains the download and the truncated field.
 func (s *Server) registerLogsRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /v1/projects/{p}/environments/{env}/logs", s.auth(s.getEnvLogs, false))
-	mux.HandleFunc("GET /v1/platform/logs", s.auth(s.getPlatformLogs, false))
+	mux.HandleFunc("GET /v1/projects/{p}/environments/{env}/logs", s.authRead("read.env.logs", s.getEnvLogs))
+	mux.HandleFunc("GET /v1/platform/logs", s.authRead("read.platform.logs", s.getPlatformLogs))
 }
 
 // logServiceRE is the strict shape of a compose service name. A value that

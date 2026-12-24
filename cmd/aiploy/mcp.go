@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/url"
 	"os"
 )
 
@@ -59,7 +61,7 @@ func toolsList() []toolDef {
 		}, "deployment_id")},
 		{"aiploy_env_logs", "Logs of an environment (stream=build|run).", objSchema(map[string]any{
 			"project": strProp("Project"), "env": strProp("dev|preview|beta|dev-<slug>"), "stream": strProp("build|run"), "tail": map[string]any{"type": "integer"}, "service": strProp("optional Service"),
-		}, "project", "env")},
+		}, "project", "env", "stream")},
 		{"aiploy_env_rollback", "Roll back to previous or a SHA.", objSchema(map[string]any{
 			"project": strProp("Project"), "env": strProp("dev|preview|beta|dev-<slug>"), "to": strProp("previous or SHA"),
 		}, "project", "env")},
@@ -122,27 +124,39 @@ func (c *Client) callTool(name string, args map[string]any) (map[string]any, int
 	case "aiploy_deployment_cancel":
 		return c.call("POST", "/v1/deployments/"+argString(args, "deployment_id")+"/cancel", map[string]any{})
 	case "aiploy_env_logs":
+		// The stream is required (spec 02 §"MCP tools") and only build or
+		// run are valid — an unknown value is an error, never a silent
+		// default.
+		stream := argString(args, "stream")
+		switch stream {
+		case "build", "run":
+		case "":
+			return nil, 0, fmt.Errorf("stream is required (build|run)")
+		default:
+			return nil, 0, fmt.Errorf("unknown stream %q (build|run)", stream)
+		}
 		// Determine the current deployment ID via the environment status.
 		st, _, err := c.call("GET", "/v1/projects/"+argString(args, "project")+"/environments/"+argString(args, "env"), nil)
 		if err != nil {
-			return nil, 0, err
+			// The parsed answer comes with the error: the details of the
+			// platform must survive.
+			return st, 0, err
 		}
 		depID, _ := nestedString(st, "environment", "current", "deployment_id")
 		if depID == "" {
 			return nil, 0, fmt.Errorf("no current deployment")
 		}
-		stream := argString(args, "stream")
-		if stream == "" {
-			stream = "run"
-		}
-		path := "/v1/deployments/" + depID + "/logs?stream=" + stream
+		// The query is built with url.Values: a service name with a space
+		// or an ampersand must not break the request (and must not inject
+		// a parameter).
+		q := url.Values{"stream": {stream}}
 		if v, ok := args["tail"].(float64); ok && v > 0 {
-			path += fmt.Sprintf("&tail=%d", int(v))
+			q.Set("tail", fmt.Sprintf("%d", int(v)))
 		}
 		if v := argString(args, "service"); v != "" {
-			path += "&service=" + v
+			q.Set("service", v)
 		}
-		return c.call("GET", path, nil)
+		return c.callQuery("GET", "/v1/deployments/"+depID+"/logs", q, nil)
 	case "aiploy_env_rollback":
 		body := map[string]any{}
 		if v := argString(args, "to"); v != "" {
@@ -177,20 +191,55 @@ func writeRPC(w *bufio.Writer, v any) {
 	_ = w.Flush()
 }
 
-func runMCP() {
+// apiErrorObject returns the error object of an API answer (the member
+// "error" with its code, message, hint and details). It is nil when the
+// answer carries no API error (a local error of the tool).
+func apiErrorObject(res map[string]any) map[string]any {
+	if res == nil {
+		return nil
+	}
+	e, ok := res["error"].(map[string]any)
+	if !ok || len(e) == 0 {
+		return nil
+	}
+	return e
+}
+
+// maxMCPLine is the maximum length of one JSON-RPC line of the MCP server.
+// A longer line ends the server with an error (never silently).
+const maxMCPLine = 8 << 20
+
+// runMCP serves the MCP protocol over stdio. It returns the exit code of
+// the process (0: the input ended, 1: the input could not be read, 2: the
+// configuration is missing).
+func runMCP() int {
 	cfg, err := loadConfig()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "aiploy mcp:", err)
-		os.Exit(2)
+		return 2
 	}
 	client, err := newClient(cfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "aiploy mcp:", err)
-		os.Exit(2)
+		return 2
 	}
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
-	out := bufio.NewWriter(os.Stdout)
+	if _, err := serveMCP(client, os.Stdin, os.Stdout); err != nil {
+		// A line that could not be read (a line over the limit, a broken
+		// pipe) ends the server — with an error on stderr and a non-zero
+		// exit code.
+		fmt.Fprintf(os.Stderr, "aiploy mcp: die Eingabe konnte nicht gelesen werden: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// serveMCP serves the protocol on the given input and output. The second
+// return value is the error of the input (never nil for a line that could
+// not be read).
+func serveMCP(client *Client, in io.Reader, out io.Writer) (int, error) {
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 64*1024), maxMCPLine)
+	w := bufio.NewWriter(out)
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		if len(line) == 0 {
@@ -202,7 +251,7 @@ func runMCP() {
 		}
 		switch msg.Method {
 		case "initialize":
-			writeRPC(out, map[string]any{
+			writeRPC(w, map[string]any{
 				"jsonrpc": "2.0", "id": msg.ID,
 				"result": map[string]any{
 					"protocolVersion": "2024-11-05",
@@ -212,10 +261,10 @@ func runMCP() {
 			})
 		case "ping":
 			if msg.ID != nil {
-				writeRPC(out, map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
+				writeRPC(w, map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
 			}
 		case "tools/list":
-			writeRPC(out, map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"tools": toolsList()}})
+			writeRPC(w, map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"tools": toolsList()}})
 		case "tools/call":
 			var params struct {
 				Name      string         `json:"name"`
@@ -223,30 +272,40 @@ func runMCP() {
 			}
 			_ = json.Unmarshal(msg.Params, &params)
 			res, _, callErr := client.callTool(params.Name, params.Arguments)
-			text := ""
+			content := []map[string]any{}
 			isErr := false
 			if callErr != nil {
-				text = callErr.Error()
 				isErr = true
+				// The readable message ...
+				content = append(content, map[string]any{"type": "text", "text": callErr.Error()})
+				// ... and the parsed error object of the platform: the
+				// details (the violations of a policy, the attempts of a
+				// health check) belong to it — the agent must be able to
+				// act on them without a second call (spec 02 §"Errors").
+				if e := apiErrorObject(res); e != nil {
+					data, _ := json.MarshalIndent(e, "", "  ")
+					content = append(content, map[string]any{"type": "text", "text": string(data)})
+				}
 			} else {
 				data, _ := json.MarshalIndent(res, "", "  ")
-				text = string(data)
+				content = append(content, map[string]any{"type": "text", "text": string(data)})
 			}
-			writeRPC(out, map[string]any{
+			writeRPC(w, map[string]any{
 				"jsonrpc": "2.0", "id": msg.ID,
 				"result": map[string]any{
-					"content": []map[string]any{{"type": "text", "text": text}},
+					"content": content,
 					"isError": isErr,
 				},
 			})
 		default:
 			// ignore notifications/* and unknown methods without an ID
 			if msg.ID != nil {
-				writeRPC(out, map[string]any{
+				writeRPC(w, map[string]any{
 					"jsonrpc": "2.0", "id": msg.ID,
 					"error": map[string]any{"code": -32601, "message": "method not found: " + msg.Method},
 				})
 			}
 		}
 	}
+	return 0, scanner.Err()
 }

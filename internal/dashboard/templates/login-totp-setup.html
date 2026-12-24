@@ -13,9 +13,21 @@
 {{template "flash" .}}
 {{if .Message}}<p class="flash error">{{.Message}}</p>{{end}}
 <p>Richten Sie einen Authenticator ein (z.&nbsp;B. Bitwarden, KeePassXC oder Vaultwarden): scannen Sie den QR-Code oder geben Sie den Schlüssel manuell ein. Bewahren Sie den Schlüssel sicher auf — ohne ihn brauchen Sie einen neuen Einrichtungstoken vom Host.</p>
-{{.TOTPQR}}
-<p>Schlüssel (Base32): <strong>{{.TOTPSecret}}</strong></p>
-<p>URI: <code>{{.TOTPURI}}</code></p>
+
+<div class="totp-setup">
+  {{.TOTPQR}}
+  <div class="totp-credentials">
+    <div class="credential">
+      <p class="credential-label">Schlüssel (Base32)</p>
+      <p class="credential-value"><strong>{{.TOTPSecret}}</strong></p>
+    </div>
+    <div class="credential">
+      <p class="credential-label">URI (für Apps ohne Scan)</p>
+      <p class="credential-value"><code>{{.TOTPURI}}</code></p>
+    </div>
+  </div>
+</div>
+
 <form method="post" action="/login/totp-setup">
   <div class="field">
     <label class="field-label" for="totp-setup-code">Code aus dem Authenticator</label>

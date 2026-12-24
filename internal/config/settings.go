@@ -304,7 +304,10 @@ func ApplySetting(c *Config, key, value string) error {
 		c.MetricsIntervalSec = n
 	case "backup_repo":
 		if strings.ContainsAny(value, " \t\r\n") {
-			return fmt.Errorf("backup_repo must not contain whitespace: %q", value)
+			// The value can carry a password (restic URLs) — it must not
+			// be quoted into the error message: the message ends up in the
+			// API answer and in the journal.
+			return fmt.Errorf("backup_repo must not contain whitespace")
 		}
 		c.BackupRepo = value
 	case "backup_passphrase_file":

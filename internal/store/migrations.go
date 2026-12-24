@@ -174,6 +174,20 @@ var migrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_dashboard_sessions_scope ON dashboard_sessions(scope)`,
 		},
 	},
+	{
+		// The creator of a project: the id of the token that created it.
+		// The quota of spec 02 ("at most 50 projects per token") counts the
+		// projects of the token — without the creator the quota cannot be
+		// enforced. The projects of the databases that exist before this
+		// migration have no creator (the empty string) and count for
+		// nobody.
+		Version: 12,
+		Name:    "project-created-by",
+		Stmts: []string{
+			`ALTER TABLE projects ADD COLUMN created_by TEXT DEFAULT ''`,
+			`CREATE INDEX IF NOT EXISTS idx_projects_created_by ON projects(created_by)`,
+		},
+	},
 }
 
 // schemaMigrationsDDL creates the bookkeeping table that records which

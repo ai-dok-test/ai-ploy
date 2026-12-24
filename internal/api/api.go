@@ -17,6 +17,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +43,13 @@ type Server struct {
 	mu      sync.Mutex
 	rate    map[string]map[string]int // tokenID -> minute -> count
 	lastMin string
+	// readAudit is the volume guard of the read events (readaudit.go):
+	// tokenID -> minute -> {written, dropped, logged}.
+	readAudit map[string]map[string]int
+	// readAuditMin is the minute of the readAudit counters.
+	readAuditMin string
+	// lastReadPrune is the last run of the prune of the read events.
+	lastReadPrune time.Time
 	// The multiplexer is built once: the HTTP listeners and the in-process
 	// dispatch of the dashboard (phase D) run their requests on the same one.
 	handlerOnce sync.Once
@@ -56,7 +64,7 @@ type Server struct {
 }
 
 func NewServer(cfg config.Config, st *store.Store, mgr *deploy.Manager) *Server {
-	return &Server{cfg: cfg, st: st, mgr: mgr, rate: map[string]map[string]int{}}
+	return &Server{cfg: cfg, st: st, mgr: mgr, rate: map[string]map[string]int{}, readAudit: map[string]map[string]int{}}
 }
 
 // Cfg returns the configuration the request handlers use: the current
@@ -118,6 +126,26 @@ const (
 	maxEnrollJSONBytes = 16 << 10
 )
 
+// The quotas of spec 02 ("Quotas and rate limits"):
+//
+//   - at most 50 projects per token;
+//   - at most 3 environments of a kind per project.
+//
+// The daily limit of 50 deployments per project is checked in quotaOK (the
+// disk limit lives there as well).
+const (
+	// maxProjectsPerToken is the number of projects a token may own. A
+	// deleted project frees the quota again (the count skips the deleted
+	// projects).
+	maxProjectsPerToken = 50
+
+	// maxEnvironmentsPerKind is the number of environments of one kind a
+	// project may have. The branch environments of the kind are counted
+	// with it (a branch environment IS an environment of that kind) — see
+	// the comment at the check in createEnv.
+	maxEnvironmentsPerKind = 3
+)
+
 // readJSON decodes a JSON body of at most maxJSONBytes. Larger bodies fail
 // to decode (http.MaxBytesReader cuts the stream; it does not write a
 // response itself) and the calling handler answers 400 invalid_request.
@@ -150,8 +178,17 @@ func clientIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
+// audit writes the entry of a write action into the audit log.
+//
+// The insert error is logged, never swallowed silently: the store returns
+// it (it used to drop it), and a lost audit entry must be visible in the
+// journal. The answer of the call is not changed by a lost entry — some
+// write paths audit after the body went out (the downloads), and a request
+// must not fail because of its own audit row.
 func (s *Server) audit(r *http.Request, tok store.Token, action, resource string, status int) {
-	s.st.Audit(tok.ID, action, resource, status, clientIP(r))
+	if err := s.st.Audit(tok.ID, action, resource, status, clientIP(r)); err != nil {
+		log.Printf("api: the audit entry %q (%s) could not be written: %v", action, resource, err)
+	}
 }
 
 func (s *Server) rateOK(tok store.Token, write bool) bool {
@@ -522,46 +559,47 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/ping", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
-	mux.HandleFunc("GET /v1/whoami", s.auth(s.whoami, false))
-	mux.HandleFunc("GET /v1/health", s.auth(s.health, false))
+	mux.HandleFunc("GET /v1/whoami", s.authRead("read.whoami", s.whoami))
+	mux.HandleFunc("GET /v1/health", s.authRead("read.health", s.health))
 	mux.HandleFunc("POST /v1/projects", s.auth(s.createProject, true))
-	mux.HandleFunc("GET /v1/projects", s.auth(s.listProjects, false))
-	mux.HandleFunc("GET /v1/projects/{p}", s.auth(s.getProject, false))
+	mux.HandleFunc("GET /v1/projects", s.authRead("read.project.list", s.listProjects))
+	mux.HandleFunc("GET /v1/projects/{p}", s.authRead("read.project.get", s.getProject))
 	mux.HandleFunc("POST /v1/projects/{p}/verify", s.auth(s.verifyProject, true))
 	mux.HandleFunc("DELETE /v1/projects/{p}", s.auth(s.deleteProject, true))
 	mux.HandleFunc("POST /v1/projects/{p}/environments/{env}", s.auth(s.createEnv, true))
-	mux.HandleFunc("GET /v1/projects/{p}/environments/{env}", s.auth(s.getEnv, false))
+	mux.HandleFunc("GET /v1/projects/{p}/environments/{env}", s.authRead("read.env.get", s.getEnv))
 	mux.HandleFunc("DELETE /v1/projects/{p}/environments/{env}", s.auth(s.deleteEnv, true))
 	mux.HandleFunc("POST /v1/projects/{p}/environments/{env}/deployments", s.auth(s.createDeployment, true))
-	mux.HandleFunc("GET /v1/projects/{p}/environments/{env}/deployments", s.auth(s.listDeployments, false))
-	mux.HandleFunc("GET /v1/deployments/{id}", s.auth(s.getDeployment, false))
-	mux.HandleFunc("GET /v1/deployments/{id}/logs", s.auth(s.getLogs, false))
+	mux.HandleFunc("GET /v1/projects/{p}/environments/{env}/deployments", s.authRead("read.deploy.list", s.listDeployments))
+	mux.HandleFunc("GET /v1/deployments/{id}", s.authRead("read.deploy.get", s.getDeployment))
+	mux.HandleFunc("GET /v1/deployments/{id}/logs", s.authRead("read.deploy.logs", s.getLogs))
 	mux.HandleFunc("POST /v1/deployments/{id}/cancel", s.auth(s.cancelDeployment, true))
 	mux.HandleFunc("POST /v1/projects/{p}/environments/{env}/rollback", s.auth(s.rollback, true))
 	mux.HandleFunc("POST /v1/projects/{p}/environments/{env}/reconcile", s.auth(s.reconcile, true))
 	mux.HandleFunc("PUT /v1/projects/{p}/environments/{env}/secrets", s.auth(s.putSecrets, true))
-	mux.HandleFunc("GET /v1/projects/{p}/environments/{env}/secrets", s.auth(s.listSecrets, false))
+	mux.HandleFunc("GET /v1/projects/{p}/environments/{env}/secrets", s.authRead("read.secret.list", s.listSecrets))
 	mux.HandleFunc("POST /v1/tokens", s.auth(s.createToken, true))
-	mux.HandleFunc("GET /v1/tokens", s.auth(s.listTokens, false))
+	mux.HandleFunc("GET /v1/tokens", s.authRead("read.token.list", s.listTokens))
 	mux.HandleFunc("DELETE /v1/tokens/{id}", s.auth(s.deleteToken, true))
 	// mTLS as a second factor (phase C2). The enrollment itself lives on the
 	// separate listener (EnrollHandler), the rest on the main listener.
 	mux.HandleFunc("POST /v1/mtls/enroll-tokens", s.auth(s.createEnrollToken, true))
 	mux.HandleFunc("POST /v1/mtls/renew", s.auth(s.renewClientCert, true))
-	mux.HandleFunc("GET /v1/mtls/certs", s.auth(s.listClientCerts, false))
+	mux.HandleFunc("GET /v1/mtls/certs", s.authRead("read.mtls.cert.list", s.listClientCerts))
 	mux.HandleFunc("DELETE /v1/mtls/certs/{serial}", s.auth(s.revokeClientCert, true))
 	// Phase E: the browser PKCS#12 path is gone — the dashboard sign-in
 	// is password + TOTP, this API keeps mTLS for agents and servers.
-	mux.HandleFunc("GET /v1/overview", s.auth(s.overview, false))
+	mux.HandleFunc("GET /v1/overview", s.authRead("read.overview", s.overview))
+	// GET /v1/audit is NOT audited: it would feed itself.
 	mux.HandleFunc("GET /v1/audit", s.auth(s.auditList, false))
 	// Live configuration (phase D, spec 07 §4.1): read the sources, change
 	// the runtime settings. Operator only.
-	mux.HandleFunc("GET /v1/settings", s.auth(s.listSettings, false))
+	mux.HandleFunc("GET /v1/settings", s.authRead("read.settings.list", s.listSettings))
 	mux.HandleFunc("PUT /v1/settings", s.auth(s.putSettings, true))
 	// The guarded switch of the reachability settings (phase D Pass 3,
 	// spec 07 §4.1.2); registered in settings.go.
 	s.registerGuardedSettingsRoutes(mux)
-	mux.HandleFunc("GET /v1/projects/{p}/environments/{env}/backups", s.auth(s.listBackups, false))
+	mux.HandleFunc("GET /v1/projects/{p}/environments/{env}/backups", s.authRead("read.backup.list", s.listBackups))
 	mux.HandleFunc("POST /v1/projects/{p}/environments/{env}/backups", s.auth(s.createBackup, true))
 	mux.HandleFunc("POST /v1/projects/{p}/environments/{env}/backups/{id}/restore", s.auth(s.restoreBackup, true))
 	// Phase C6/C7: GitHub App credentials, registry credentials and build
@@ -719,7 +757,21 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "project_exists", "Project already exists", "", nil)
 		return
 	}
-	p := store.Project{Name: body.Name, RepoURL: body.RepoURL, DefaultBranch: body.DefaultBranch, ComposePath: body.ComposePath}
+	// The quota of spec 02: at most 50 projects per token. The creator of
+	// the project is the token of the call — the count is the projects the
+	// token created and that are not deleted (a deleted project frees the
+	// quota again).
+	n, err := s.st.CountProjectsOfToken(tok.ID)
+	if err != nil {
+		writeErr(w, 500, "internal", err.Error(), "", nil)
+		return
+	}
+	if n >= maxProjectsPerToken {
+		writeErr(w, 429, "quota_exceeded", "A token may own at most 50 projects",
+			"delete a project to free the quota", nil)
+		return
+	}
+	p := store.Project{Name: body.Name, RepoURL: body.RepoURL, DefaultBranch: body.DefaultBranch, ComposePath: body.ComposePath, CreatedBy: tok.ID}
 	if err := s.st.CreateProject(p); err != nil {
 		writeErr(w, 500, "internal", err.Error(), "", nil)
 		return
@@ -829,6 +881,15 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	if !scopeOK(w, r, name) {
 		return
 	}
+	// An unknown project does not exist: the answer is a 404 (spec 02, the
+	// error table). The soft delete of the store updates zero rows without
+	// an error, so the existence check has to happen here — otherwise the
+	// deletion of an unknown project answered 200.
+	p, ok := s.st.ProjectByName(name)
+	if !ok || p.DeletedAt != "" {
+		writeErr(w, 404, "not_found", "Project does not exist", "", nil)
+		return
+	}
 	// beta and production protect against deletion by agents (spec 07 §4.3)
 	envs, _ := s.st.ListEnvironments()
 	for _, e := range envs {
@@ -845,6 +906,26 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	if err := s.st.DeleteCredentialsOfProject(name); err != nil {
 		writeErr(w, 500, "internal", err.Error(), "", nil)
 		return
+	}
+	// The environments of the project go with it: their containers stop,
+	// their routes disappear and their secrets are removed. Without this
+	// the URLs of a deleted project would keep serving — the proxy renders
+	// the routes of every environment that is not destroyed, and the
+	// environment rows of a deleted project are not destroyed.
+	for _, e := range envs {
+		if e.Project != name || e.DestroyedAt != "" {
+			continue
+		}
+		if err := s.mgr.DestroyEnvironment(name, e.Kind, e.Branch); err != nil {
+			writeErr(w, 500, "internal", err.Error(), "", nil)
+			return
+		}
+		// The secrets of the environment do not survive the project: a
+		// re-created environment of the same name would inherit them.
+		if err := s.st.DeleteSecretsOfEnvironment(e.ID); err != nil {
+			writeErr(w, 500, "internal", err.Error(), "", nil)
+			return
+		}
 	}
 	if err := s.st.SoftDeleteProject(name); err != nil {
 		writeErr(w, 500, "internal", err.Error(), "", nil)
@@ -919,6 +1000,28 @@ func (s *Server) createEnv(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "conflict", "Environment already exists", "", nil)
 		return
 	}
+	// The quota of spec 02: at most 3 environments of a kind per project.
+	//
+	// The spec counts the environments "of a kind without a branch" and
+	// counts the branch environments separately. The database has a UNIQUE
+	// constraint on (project, kind, branch): there can be at most ONE
+	// environment of a kind without a branch — the "3 without a branch" of
+	// the spec can therefore never be reached (implementing it literally
+	// would be dead code). The limit is applied to the environments of the
+	// kind, the branch environments of that kind included (a branch
+	// environment IS an environment of that kind): that is the form the
+	// spec allows and it bounds the number of branch environments, which
+	// the spec leaves open.
+	n, err := s.st.CountEnvironmentsOfKind(projName, kind)
+	if err != nil {
+		writeErr(w, 500, "internal", err.Error(), "", nil)
+		return
+	}
+	if n >= maxEnvironmentsPerKind {
+		writeErr(w, 429, "quota_exceeded", "A project may have at most 3 environments of a kind",
+			"destroy an environment of this kind first", nil)
+		return
+	}
 	accessMode := body.AccessMode
 	if accessMode != "" && accessMode != "lan" && accessMode != "token" {
 		writeErr(w, 400, "invalid_request", "access_mode must be lan or token", "", nil)
@@ -940,29 +1043,69 @@ func (s *Server) createEnv(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal", err.Error(), "", nil)
 		return
 	}
+	// The access data is written BEFORE the reconciler starts: the
+	// reconciler reads the environment and writes its desired state back —
+	// it must never see an environment whose password is not stored yet.
+	//
+	// The write goes through the column-scoped setter: a full-row write
+	// would put the access data of the snapshot (the empty hash of the
+	// fresh row) into the row, and a writer with an older snapshot could
+	// wipe the password afterwards.
+	generated := ""
+	if accessMode == "token" {
+		pw := body.AccessPassword
+		if pw == "" {
+			// generate a random password and return it once
+			pwBytes := make([]byte, 12)
+			_, _ = rand.Read(pwBytes)
+			pw = hex.EncodeToString(pwBytes)
+			generated = pw
+		}
+		hash, herr := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
+		if herr != nil {
+			// A password that bcrypt cannot hash (too long) must not
+			// leave the environment without one: the mode and the hash go
+			// together.
+			writeErr(w, 500, "internal", herr.Error(), "", nil)
+			return
+		}
+		env.AccessHash = string(hash)
+	}
+	if err := s.st.SetEnvironmentAccess(env.ID, accessMode, env.AccessHash); err != nil {
+		writeErr(w, 500, "internal", err.Error(), "", nil)
+		return
+	}
+	s.reloadProxyAfterAccessChange(env)
 	if kind != "dev" {
 		go func() { _, _, _ = s.mgr.ReconcileEnv(projName, kind) }()
 	}
-	if accessMode == "token" && body.AccessPassword != "" {
-		hash, _ := bcrypt.GenerateFromPassword([]byte(body.AccessPassword), bcrypt.DefaultCost)
-		env.AccessHash = string(hash)
-		_ = s.st.UpdateEnvironment(env)
-	}
-	if accessMode == "token" && body.AccessPassword == "" {
-		// generate a random password and return it once
-		pwBytes := make([]byte, 12)
-		_, _ = rand.Read(pwBytes)
-		pw := hex.EncodeToString(pwBytes)
-		hash, _ := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
-		env.AccessHash = string(hash)
-		_ = s.st.UpdateEnvironment(env)
-		resp := map[string]any{"environment": s.envJSON(env), "access_password": pw}
+	if generated != "" {
+		resp := map[string]any{"environment": s.envJSON(env), "access_password": generated}
 		s.audit(r, tok, "env.create", envResource(projName, kind, branch), 201)
 		writeJSON(w, 201, resp)
 		return
 	}
 	s.audit(r, tok, "env.create", envResource(projName, kind, branch), 201)
 	writeJSON(w, 201, map[string]any{"environment": s.envJSON(env)})
+}
+
+// reloadProxyAfterAccessChange renders and loads the proxy configuration
+// after an intentional change of the access data: the route of the
+// environment must carry the new basic_auth right away and not only at the
+// next monitor pass.
+//
+// A failed reload is logged, never fatal: the access change is stored, and
+// the next monitor pass renders the route again.
+//
+// The reload only happens when the environment has a published port: without
+// one there is no route that could carry the password.
+func (s *Server) reloadProxyAfterAccessChange(env store.Environment) {
+	if s.mgr == nil || env.Port <= 0 {
+		return
+	}
+	if _, err := s.mgr.ReloadProxyCfg(s.Cfg()); err != nil {
+		log.Printf("api: the proxy reload after the access change of %s/%s failed: %v", env.Project, env.Kind, err)
+	}
 }
 
 func (s *Server) getEnv(w http.ResponseWriter, r *http.Request) {
@@ -1109,8 +1252,12 @@ func (s *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 	}
 	// The new deployment replaces the deployment that is still running.
 	_ = s.mgr.SupersedeOlder(projName, env.Kind, env.Branch, dep.ID)
+	// Only the desired ref is written: the environment is a snapshot from
+	// the beginning of the request, and a full-row write would revert what
+	// the pipeline wrote in the meantime (the state, the blue-green slot,
+	// the port) and the access data of the snapshot.
 	env.DesiredRef = ref
-	_ = s.st.UpdateEnvironment(env)
+	_ = s.st.SetEnvironmentDesired(env.ID, env.DesiredRef, env.DesiredSHA, env.PinnedSHA)
 	go s.mgr.RunDeployment(dep.ID)
 	s.audit(r, tok, "deployment.create", dep.ID, 202)
 	writeErrStatus := 202
@@ -1307,7 +1454,26 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, 400, "invalid_sha", "Target must be a deployment ID or a hex SHA", "", nil)
 				return
 			}
-			prev = store.Deployment{Project: projName, Env: env.Kind, Branch: env.Branch, Ref: target, SHA: target, ImageRefs: envImageRefsFallback(s.st, projName, env.Kind, env.Branch, target)}
+			if env.Kind == "preview" || env.Kind == "beta" {
+				// In preview and beta only a SHA that ALREADY ran
+				// successfully in THIS environment is allowed (spec 02,
+				// "Rollback"). A free SHA that never ran there would pin
+				// the environment to a state that was never built — the
+				// production path judges it the same way
+				// (production.go, rollbackProduction).
+				d2, ok3 := s.succeededDeploymentAtSHA(projName, env.Kind, env.Branch, target)
+				if !ok3 {
+					writeErr(w, 409, "conflict", "No deployment of this environment succeeded at this SHA",
+						"roll back to a deployment id of "+env.Kind+" or to 'previous'", nil)
+					return
+				}
+				prev = d2
+			} else {
+				// In dev every earlier SHA is allowed (spec 02): the agent
+				// may roll back to a commit that is not in the history of
+				// the environment.
+				prev = store.Deployment{Project: projName, Env: env.Kind, Branch: env.Branch, Ref: target, SHA: target, ImageRefs: envImageRefsFallback(s.st, projName, env.Kind, env.Branch, target)}
+			}
 			found = true
 		}
 	}
@@ -1324,18 +1490,45 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 	_ = s.mgr.SupersedeOlder(projName, env.Kind, env.Branch, dep.ID)
 	// Pinning: In preview/beta bleibt die Environment auf dem Zielstand, bis sich
 	// the target state changes (phase 2).
+	//
+	// Only the desired state is written: the environment is a snapshot from
+	// the beginning of the request, and a full-row write would revert what
+	// the pipeline wrote in the meantime.
 	if env.Kind == "preview" || env.Kind == "beta" {
 		env.PinnedSHA = prev.SHA
 		if dRef, dSHA, derr := s.mgr.DesiredFor(projName, env.Kind); derr == nil {
 			env.DesiredRef = dRef
 			env.DesiredSHA = dSHA
 		}
-		_ = s.st.UpdateEnvironment(env)
+		_ = s.st.SetEnvironmentDesired(env.ID, env.DesiredRef, env.DesiredSHA, env.PinnedSHA)
 	}
 	go s.mgr.RunDeployment(dep.ID)
 	s.audit(r, tok, "deployment.rollback", dep.ID, 202)
 	stored, _ := s.st.DeploymentByID(dep.ID)
 	writeJSON(w, 202, map[string]any{"deployment": s.depJSON(stored)})
+}
+
+// succeededDeploymentAtSHA returns the deployment of an environment that
+// succeeded at the given SHA. The target may be a prefix of the SHA of the
+// deployment (the rollback accepts a short SHA, like the production path
+// does).
+//
+// It is the rule of spec 02 for preview and beta: only a SHA that already
+// ran successfully in THAT environment may be the target of a rollback.
+func (s *Server) succeededDeploymentAtSHA(project, kind, branch, sha string) (store.Deployment, bool) {
+	if sha == "" {
+		return store.Deployment{}, false
+	}
+	deps, _ := s.st.ListDeployments(project, kind, branch, 100)
+	for _, d := range deps {
+		if d.State != "succeeded" || d.SHA == "" {
+			continue
+		}
+		if d.SHA == sha || strings.HasPrefix(d.SHA, sha) {
+			return d, true
+		}
+	}
+	return store.Deployment{}, false
 }
 
 func envImageRefsFallback(st *store.Store, project, env, branch, sha string) string {
@@ -1380,22 +1573,56 @@ func (s *Server) putSecrets(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid_request", "Invalid JSON", "", nil)
 		return
 	}
-	for k, v := range body.Secrets {
+	// Two passes: first EVERY key and value is validated, then everything is
+	// written. A body like {"A":"1","bad-key":"2"} must not store the "A"
+	// of the same body — the state would be half-written and the caller
+	// would not know which part of the body took effect.
+	//
+	// All problems of the body are collected, so that the caller sees every
+	// one of them and does not have to find them one call at a time.
+	keys := make([]string, 0, len(body.Secrets))
+	for k := range body.Secrets {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var problems []string
+	keyProblem := false
+	for _, k := range keys {
 		if !secretKeyRE.MatchString(k) || strings.HasPrefix(k, "AIPLOY_") || strings.HasPrefix(k, "DOCKER_") || strings.HasPrefix(k, "COMPOSE_") || k == "PATH" || k == "HOME" || k == "USER" {
-			writeErr(w, 400, "invalid_secret_key", "Key invalid or reserved: "+k, "", nil)
-			return
+			problems = append(problems, "Key invalid or reserved: "+k)
+			keyProblem = true
+			continue
 		}
+		if v := body.Secrets[k]; v != nil && strings.Contains(*v, "\n") {
+			problems = append(problems, "Values must not contain line breaks: "+k)
+		}
+	}
+	if len(problems) > 0 {
+		code := "invalid_secret_value"
+		if keyProblem {
+			code = "invalid_secret_key"
+		}
+		msg := problems[0]
+		if len(problems) > 1 {
+			msg = fmt.Sprintf("%d invalid secrets: %s", len(problems), strings.Join(problems, "; "))
+		}
+		writeErr(w, 400, code, msg, "", map[string]any{"errors": problems})
+		return
+	}
+	// The write pass: the body is valid, everything is stored.
+	for _, k := range keys {
+		v := body.Secrets[k]
 		if v == nil {
-			_ = s.st.DeleteSecret(env.ID, k)
-		} else {
-			if strings.Contains(*v, "\n") {
-				writeErr(w, 400, "invalid_secret_value", "Values must not contain line breaks", "", nil)
-				return
-			}
-			if err := s.st.SetSecret(env.ID, k, *v); err != nil {
+			// null deletes the secret.
+			if err := s.st.DeleteSecret(env.ID, k); err != nil {
 				writeErr(w, 500, "internal", err.Error(), "", nil)
 				return
 			}
+			continue
+		}
+		if err := s.st.SetSecret(env.ID, k, *v); err != nil {
+			writeErr(w, 500, "internal", err.Error(), "", nil)
+			return
 		}
 	}
 	s.audit(r, tok, "secret.set", envResource(projName, env.Kind, env.Branch), 200)

@@ -74,18 +74,18 @@
     <form method="post" action="/hosts/{{.HostID}}/tokens/create">
       <div class="field">
         <label class="field-label" for="token-name">Name</label>
-        <input id="token-name" type="text" name="name" value="{{$.Val "name" ""}}" required maxlength="128">
+        <input id="token-name" type="text" name="token_name" value="{{$.Val "token_name" ""}}" required maxlength="128">
       </div>
       <div class="field">
         <label class="field-label" for="token-role">Rolle</label>
-        <select id="token-role" name="role">
-          <option value="agent">agent</option>
-          <option value="operator">operator</option>
+        <select id="token-role" name="token_role">
+          <option value="agent"{{if eq ($.Val "token_role" "agent") "agent"}} selected{{end}}>agent</option>
+          <option value="operator"{{if eq ($.Val "token_role" "agent") "operator"}} selected{{end}}>operator</option>
         </select>
       </div>
       <div class="field">
         <label class="field-label" for="token-scope-project">Scope (Projekt, nur für agent)</label>
-        <input id="token-scope-project" type="text" name="scope_project" value="{{$.Val "scope_project" ""}}" maxlength="128">
+        <input id="token-scope-project" type="text" name="token_scope_project" value="{{$.Val "token_scope_project" ""}}" maxlength="128">
       </div>
       <input type="hidden" name="_csrf" value="{{.CSRF}}">
       <button type="submit" class="primary">Erstellen</button>
@@ -102,19 +102,19 @@
     <form method="post" action="/hosts/{{.HostID}}/tokens/setup">
       <div class="field">
         <label class="field-label" for="setup-name">Name</label>
-        <input id="setup-name" type="text" name="name" value="{{$.Val "setup_name" ""}}" required maxlength="128">
+        <input id="setup-name" type="text" name="setup_name" value="{{$.Val "setup_name" ""}}" required maxlength="128">
       </div>
       <div class="field">
         <label class="field-label" for="setup-scope-project">Scope (Projekt, leer = alle Projekte)</label>
-        <input id="setup-scope-project" type="text" name="scope_project" value="{{$.Val "scope_project" ""}}" maxlength="128">
+        <input id="setup-scope-project" type="text" name="setup_scope_project" value="{{$.Val "setup_scope_project" ""}}" maxlength="128">
       </div>
       <div class="field">
         <label class="field-label" for="setup-label">Label (Standard: Name)</label>
-        <input id="setup-label" type="text" name="label" value="{{$.Val "label" ""}}" maxlength="200">
+        <input id="setup-label" type="text" name="setup_label" value="{{$.Val "setup_label" ""}}" maxlength="200">
       </div>
       <div class="field">
         <label class="field-label" for="setup-ttl-minutes">Enrollment-TTL (Minuten)</label>
-        <input id="setup-ttl-minutes" type="text" name="ttl_minutes" inputmode="numeric" value="{{$.Val "ttl_minutes" "60"}}">
+        <input id="setup-ttl-minutes" type="text" name="setup_ttl_minutes" inputmode="numeric" value="{{$.Val "setup_ttl_minutes" "60"}}">
       </div>
       <input type="hidden" name="_csrf" value="{{.CSRF}}">
       <button type="submit" class="primary">Agent-Token und Enrollment erstellen</button>
@@ -136,16 +136,16 @@
       <div class="field">
         <label class="field-label" for="enroll-token-id">API-Token</label>
         <select id="enroll-token-id" name="token_id">
-          {{range .Data.Enrollable}}<option value="{{.ID}}">{{.Name}} ({{.Role}})</option>{{end}}
+          {{range .Data.Enrollable}}<option value="{{.ID}}"{{if eq ($.Val "token_id" "") .ID}} selected{{end}}>{{.Name}} ({{.Role}})</option>{{end}}
         </select>
       </div>
       <div class="field">
         <label class="field-label" for="enroll-label">Label</label>
-        <input id="enroll-label" type="text" name="label" value="{{$.Val "label" ""}}" maxlength="200">
+        <input id="enroll-label" type="text" name="enroll_label" value="{{$.Val "enroll_label" ""}}" maxlength="200">
       </div>
       <div class="field">
         <label class="field-label" for="enroll-ttl-minutes">TTL (Minuten)</label>
-        <input id="enroll-ttl-minutes" type="text" name="ttl_minutes" inputmode="numeric" value="{{$.Val "ttl_minutes" "60"}}">
+        <input id="enroll-ttl-minutes" type="text" name="enroll_ttl_minutes" inputmode="numeric" value="{{$.Val "enroll_ttl_minutes" "60"}}">
       </div>
       <input type="hidden" name="_csrf" value="{{.CSRF}}">
       <button type="submit" class="primary">Ausstellen</button>

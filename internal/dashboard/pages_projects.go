@@ -467,12 +467,18 @@ func RegisterProjectPages(s *Server) {
 	s.Page("/hosts/{id}/projects/{p}", "project.html", pageProject)
 	s.Page("/hosts/{id}/projects/{p}/environments/{env}", "environment.html", pageEnvironment)
 	s.JSON("/hosts/{id}/json/projects/{p}/environments/{env}", jsonEnvStatus)
+	// The polling endpoint of the overview (the landing page): one answer
+	// for every environment of the host.
+	s.JSON("/hosts/{id}/json/overview", jsonOverviewStatus)
 	s.Page("/hosts/{id}/projects/{p}/environments/{env}/logs", "environment.html", pageEnvLogsDownload)
 
 	s.Action("/hosts/{id}/projects", actionCreateProject)
 	s.Action("/hosts/{id}/projects/{p}/save", actionSaveProject)
 	s.Action("/hosts/{id}/projects/{p}/delete", actionDeleteProject)
+	s.Action("/hosts/{id}/projects/{p}/verify", actionVerifyProject)
 	s.Action("/hosts/{id}/projects/{p}/github/check", actionCheckProjectGitHub)
+	s.Action("/hosts/{id}/projects/{p}/github", actionPutProjectGitHub)
+	s.Action("/hosts/{id}/projects/{p}/github/delete", actionDeleteProjectGitHub)
 	s.Action("/hosts/{id}/projects/{p}/registry", actionPutRegistry)
 	s.Action("/hosts/{id}/projects/{p}/registry/delete", actionDeleteRegistry)
 	s.Action("/hosts/{id}/projects/{p}/build-secrets", actionPutBuildSecret)
@@ -513,10 +519,16 @@ type ovProject struct {
 }
 
 type overviewPage struct {
-	Base     string
+	Base string
+	// PollPath is the JSON endpoint of the polling (the state of every
+	// environment of the host).
+	PollPath string
 	Projects []ovProject
 	Note     string
 }
+
+// overviewPollPath is the JSON endpoint of the overview.
+func overviewPollPath(host string) string { return "/hosts/" + host + "/json/overview" }
 
 // pageOverview renders the projects of one host with their environments.
 // For a production environment the newest stable tag is compared with the
@@ -527,7 +539,7 @@ func pageOverview(w http.ResponseWriter, r *http.Request, cx *Context) (any, err
 	if err != nil {
 		return nil, err
 	}
-	p := overviewPage{Base: hostPath(host)}
+	p := overviewPage{Base: hostPath(host), PollPath: overviewPollPath(host)}
 	status, out, aerr := cx.API(http.MethodGet, "overview", nil, nil)
 	if aerr != nil {
 		return nil, aerr
@@ -639,10 +651,17 @@ type projectPage struct {
 	DeployKey                                 string
 	GHInstalled                               bool
 	GHInstallLabel                            string
-	GHAppLink                                 bool
-	Registries                                []regRow
-	BuildSecrets                              []string
-	EnvWarning                                string
+	// GHInstallationID is the stored installation id (the form of the
+	// connection shows it as the value to keep or to change).
+	GHInstallationID string
+	GHAppLink        bool
+	// GHLocal is true on the local host: the GitHub registration of a
+	// project (check, connect, disconnect) is operator-only there — the
+	// allowlist of an attached host refuses every write below /github.
+	GHLocal      bool
+	Registries   []regRow
+	BuildSecrets []string
+	EnvWarning   string
 }
 
 func pageProject(w http.ResponseWriter, r *http.Request, cx *Context) (any, error) {
@@ -673,6 +692,7 @@ func pageProject(w http.ResponseWriter, r *http.Request, cx *Context) (any, erro
 		Name: ap.Name, RepoURL: ap.RepoURL, DefaultBranch: ap.DefaultBranch,
 		ComposePath: ap.ComposePath, State: ap.State, StateClass: stateClass(ap.State),
 		GHAppLink: host == "local",
+		GHLocal:   host == "local",
 	}
 	if ap.DeployKey != nil {
 		p.DeployKey = ap.DeployKey.PublicKey
@@ -685,6 +705,7 @@ func pageProject(w http.ResponseWriter, r *http.Request, cx *Context) (any, erro
 	if ok, _ := cx.APIJSON(http.MethodGet, "projects/"+name+"/github", nil, nil, &gh); ok && gh.InstallationID != nil {
 		p.GHInstalled = true
 		p.GHInstallLabel = "Installation " + strconv.FormatInt(*gh.InstallationID, 10)
+		p.GHInstallationID = strconv.FormatInt(*gh.InstallationID, 10)
 	}
 	var regs apiRegistries
 	if ok, _ := cx.APIJSON(http.MethodGet, "projects/"+name+"/registry", nil, nil, &regs); ok {
@@ -759,8 +780,114 @@ func actionDeleteProject(cx *Context) (string, error) {
 	return hostPath(host), nil
 }
 
+// actionVerifyProject verifies the repository of a project (POST
+// /v1/projects/{p}/verify): the deploy key (or the GitHub App) must be able
+// to read it. The answer of the API carries the head it found.
+func actionVerifyProject(cx *Context) (string, error) {
+	host, err := hostParam(cx)
+	if err != nil {
+		return "", err
+	}
+	name, err := projectParam(cx)
+	if err != nil {
+		return "", err
+	}
+	status, out, aerr := cx.API(http.MethodPost, "projects/"+name+"/verify", nil, nil)
+	if aerr != nil || status >= 300 {
+		return "", actionFail(cx, status, out, aerr)
+	}
+	var resp struct {
+		Head string `json:"head"`
+	}
+	_ = json.Unmarshal(out, &resp)
+	head := strings.TrimSpace(resp.Head)
+	if head == "" {
+		head = "HEAD"
+	}
+	if r := []rune(head); len(r) > 80 {
+		head = string(r[:80]) + "…"
+	}
+	cx.Flash("ok", "Repository geprüft: "+head+" ist lesbar.")
+	return projectPath(host, name), nil
+}
+
+// actionPutProjectGitHub connects the GitHub App with the project (PUT
+// /v1/projects/{p}/github): the installation id of the repository.
+//
+// The write belongs to the local host: the installation is operator-only
+// there and the allowlist of an attached host refuses every write below
+// /github (the dashboard only reads it there).
+func actionPutProjectGitHub(cx *Context) (string, error) {
+	host, err := hostParam(cx)
+	if err != nil {
+		return "", err
+	}
+	name, err := projectParam(cx)
+	if err != nil {
+		return "", err
+	}
+	if !githubWritable(cx.HostID()) {
+		return "", cx.Fail(http.StatusConflict, "invalid_request",
+			failFlash("invalid_request", "Die GitHub-Verbindung kann nur für Projekte des lokalen Hosts geändert werden."), "")
+	}
+	raw := strings.TrimSpace(cx.R.PostForm.Get("installation_id"))
+	if raw == "" {
+		return "", cx.Fail(http.StatusBadRequest, "invalid_request",
+			failFlash("invalid_request", "Die Installations-ID wird benötigt (die Nummer unter github.com/settings/installations)."), "")
+	}
+	id, perr := strconv.ParseInt(raw, 10, 64)
+	if perr != nil || id <= 0 {
+		return "", cx.Fail(http.StatusBadRequest, "invalid_request",
+			failFlash("invalid_request", "Die Installations-ID muss eine positive Zahl sein."), "")
+	}
+	body := map[string]any{"installation_id": id}
+	status, out, aerr := cx.API(http.MethodPut, "projects/"+name+"/github", nil, jsonBody(body))
+	if aerr != nil || status >= 300 {
+		return "", actionFail(cx, status, out, aerr)
+	}
+	cx.Flash("ok", "GitHub-Verbindung gesetzt (Installation "+strconv.FormatInt(id, 10)+").")
+	return projectPath(host, name), nil
+}
+
+// actionDeleteProjectGitHub disconnects the GitHub App from the project
+// (DELETE /v1/projects/{p}/github): a destructive action, so the form must
+// carry the confirmation.
+func actionDeleteProjectGitHub(cx *Context) (string, error) {
+	host, err := hostParam(cx)
+	if err != nil {
+		return "", err
+	}
+	name, err := projectParam(cx)
+	if err != nil {
+		return "", err
+	}
+	if !githubWritable(cx.HostID()) {
+		return "", cx.Fail(http.StatusConflict, "invalid_request",
+			failFlash("invalid_request", "Die GitHub-Verbindung kann nur für Projekte des lokalen Hosts geändert werden."), "")
+	}
+	if cx.R.PostForm.Get("confirm") != "on" {
+		return "", cx.Fail(http.StatusBadRequest, "invalid_request",
+			failFlash("invalid_request", "Bitte das Trennen der GitHub-Verbindung bestätigen."), "")
+	}
+	status, out, aerr := cx.API(http.MethodDelete, "projects/"+name+"/github", nil, nil)
+	if aerr != nil || status >= 300 {
+		return "", actionFail(cx, status, out, aerr)
+	}
+	cx.Flash("ok", "GitHub-Verbindung getrennt — das Projekt nutzt wieder den Deploy-Key.")
+	return projectPath(host, name), nil
+}
+
+// githubWritable reports whether the GitHub registration of a project may
+// be written: only on the local host (the installation is operator-only
+// there, the allowlist of an attached host refuses the write).
+func githubWritable(hostID string) bool { return hostID == "local" }
+
 // actionCheckProjectGitHub runs "Verbindung prüfen" (POST
 // /v1/projects/{p}/github/check) and flashes the result.
+//
+// The check belongs to the local host: the allowlist of an attached host
+// refuses every write below /github — there the call would answer
+// "host_unreachable" instead of checking anything.
 func actionCheckProjectGitHub(cx *Context) (string, error) {
 	host, err := hostParam(cx)
 	if err != nil {
@@ -769,6 +896,10 @@ func actionCheckProjectGitHub(cx *Context) (string, error) {
 	name, err := projectParam(cx)
 	if err != nil {
 		return "", err
+	}
+	if !githubWritable(cx.HostID()) {
+		return "", cx.Fail(http.StatusConflict, "invalid_request",
+			failFlash("invalid_request", "Die GitHub-Verbindung kann nur auf dem lokalen Host geprüft werden."), "")
 	}
 	status, out, aerr := cx.API(http.MethodPost, "projects/"+name+"/github/check", nil, nil)
 	if aerr != nil || status >= 300 {
@@ -1427,6 +1558,55 @@ func pageEnvLogsDownload(w http.ResponseWriter, r *http.Request, cx *Context) (a
 }
 
 // --- JSON polling endpoint ---------------------------------------------------
+
+// jsonOverviewStatus answers the polling data of the overview (the landing
+// page): one flat map with a key per environment and field
+// ("<project>/<env>/state"). The page's data-poll attributes address the
+// values with that key, so the existing polling mechanism (app.js writes the
+// named field as text) serves the overview without a second mechanism.
+//
+// The answer carries no secret: state, ref, SHA, drift and the last error
+// of every environment of the host.
+func jsonOverviewStatus(cx *Context) (any, error) {
+	if _, err := hostParam(cx); err != nil {
+		return nil, err
+	}
+	status, out, aerr := cx.API(http.MethodGet, "overview", nil, nil)
+	if aerr != nil {
+		return nil, aerr
+	}
+	if status >= 300 {
+		return nil, pageFail(cx, status, out)
+	}
+	var ov apiOverview
+	if err := json.Unmarshal(out, &ov); err != nil {
+		return nil, err
+	}
+	fields := map[string]any{}
+	for _, ap := range ov.Projects {
+		for _, ae := range ap.Environments {
+			key := ap.Name + "/" + ae.pathName()
+			fields[key+"/state"] = ae.State
+			fields[key+"/ref"] = ""
+			fields[key+"/sha"] = ""
+			if ae.Current != nil {
+				fields[key+"/ref"] = ae.Current.Ref
+				fields[key+"/sha"] = shortSHA(ae.Current.SHA)
+			}
+			fields[key+"/drift"] = ""
+			if ae.Drift {
+				fields[key+"/drift"] = "Drift"
+			}
+			fields[key+"/error_code"] = ""
+			fields[key+"/error_message"] = ""
+			if ae.LastError != nil {
+				fields[key+"/error_code"] = ae.LastError.Code
+				fields[key+"/error_message"] = ae.LastError.Message
+			}
+		}
+	}
+	return fields, nil
+}
 
 // jsonEnvStatus answers {state, phase, error_code, error_message,
 // current: {ref, sha, state}, deployments: […]}. The page's data-poll

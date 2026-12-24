@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +21,10 @@ type ClientConfig struct {
 	ClientKey  string `json:"client_key,omitempty"`
 	// EnrollURL is the enrollment endpoint (https://enroll.<domain>).
 	EnrollURL string `json:"enroll_url,omitempty"`
+	// SelfcheckRepo is the repository of the test project of the
+	// self-test (aiploy selfcheck, spec 05 §10). Empty: the deployment
+	// part of the self-test is skipped.
+	SelfcheckRepo string `json:"selfcheck_repo,omitempty"`
 }
 
 // Client wraps the shared client package (internal/client) with the
@@ -29,6 +34,9 @@ type ClientConfig struct {
 // for attached hosts (phase D).
 type Client struct {
 	*client.Client
+	// cfg is the configuration the client was built from (the paths of the
+	// CA and of the client certificate, the repository of the self-test).
+	cfg ClientConfig
 }
 
 // apiResp is the raw response of the shared client.
@@ -42,6 +50,18 @@ func configPath() string {
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".config", "aiploy", "config.json")
+}
+
+// configError is a broken configuration file: the path and the reason. It
+// is never swallowed — an operator who edited the file by hand must learn
+// that it is broken instead of getting "no API configured".
+type configError struct {
+	Path string
+	Err  error
+}
+
+func (e *configError) Error() string {
+	return fmt.Sprintf("the configuration file %s is not valid JSON: %v", e.Path, e.Err)
 }
 
 // loadConfig reads the environment and the configuration file. It fails when
@@ -59,6 +79,10 @@ func loadConfig() (ClientConfig, error) {
 
 // loadConfigLenient reads the configuration without requiring an API: the
 // enrollment works before any platform access is configured.
+//
+// A configuration file that cannot be parsed is an error (with its path
+// and the reason) — it is never ignored, and it never looks like a missing
+// configuration.
 func loadConfigLenient() (ClientConfig, error) {
 	var cfg ClientConfig
 	cfg.API = os.Getenv("AIPLOY_API")
@@ -67,28 +91,33 @@ func loadConfigLenient() (ClientConfig, error) {
 	cfg.ClientCert = os.Getenv("AIPLOY_CLIENT_CERT")
 	cfg.ClientKey = os.Getenv("AIPLOY_CLIENT_KEY")
 	cfg.EnrollURL = os.Getenv("AIPLOY_ENROLL_URL")
+	cfg.SelfcheckRepo = os.Getenv("AIPLOY_SELFCHECK_REPO")
 	path := configPath()
 	if data, err := os.ReadFile(path); err == nil {
 		var fileCfg ClientConfig
-		if err := json.Unmarshal(data, &fileCfg); err == nil {
-			if cfg.API == "" {
-				cfg.API = fileCfg.API
-			}
-			if cfg.Token == "" {
-				cfg.Token = fileCfg.Token
-			}
-			if cfg.CAFile == "" {
-				cfg.CAFile = fileCfg.CAFile
-			}
-			if cfg.ClientCert == "" {
-				cfg.ClientCert = fileCfg.ClientCert
-			}
-			if cfg.ClientKey == "" {
-				cfg.ClientKey = fileCfg.ClientKey
-			}
-			if cfg.EnrollURL == "" {
-				cfg.EnrollURL = fileCfg.EnrollURL
-			}
+		if err := json.Unmarshal(data, &fileCfg); err != nil {
+			return cfg, &configError{Path: path, Err: err}
+		}
+		if cfg.API == "" {
+			cfg.API = fileCfg.API
+		}
+		if cfg.Token == "" {
+			cfg.Token = fileCfg.Token
+		}
+		if cfg.CAFile == "" {
+			cfg.CAFile = fileCfg.CAFile
+		}
+		if cfg.ClientCert == "" {
+			cfg.ClientCert = fileCfg.ClientCert
+		}
+		if cfg.ClientKey == "" {
+			cfg.ClientKey = fileCfg.ClientKey
+		}
+		if cfg.EnrollURL == "" {
+			cfg.EnrollURL = fileCfg.EnrollURL
+		}
+		if cfg.SelfcheckRepo == "" {
+			cfg.SelfcheckRepo = fileCfg.SelfcheckRepo
 		}
 	}
 	return cfg, nil
@@ -113,17 +142,29 @@ func newClient(cfg ClientConfig) (*Client, error) {
 	cc := client.Config{API: cfg.API, Token: cfg.Token, RootPEM: rootPEM}
 	if cfg.ClientCert != "" {
 		cc.CertFile, cc.KeyFile = cfg.ClientCert, cfg.ClientKey
+		// A pair that does not load any more (a crash between the two
+		// renames of the renewal) is repaired from the backup of the last
+		// valid pair — the operator must learn about it.
+		cc.RepairHook = func(certFile, keyFile string) {
+			fmt.Fprintf(os.Stderr, "warn: das Client-Zertifikat und der Schlüssel passten nicht mehr zusammen — die letzte gültige Paarung wurde wiederhergestellt (%s, %s); das Zertifikat wird beim nächsten Lauf erneuert.\n", certFile, keyFile)
+		}
 	}
 	inner, err := client.New(cc)
 	if err != nil {
 		return nil, err
 	}
-	return &Client{Client: inner}, nil
+	return &Client{Client: inner, cfg: cfg}, nil
 }
 
 // do performs a request after the opportunistic certificate renewal.
 func (c *Client) do(method, path string, body any) (apiResp, error) {
 	return c.Client.Do(method, path, body)
+}
+
+// doQuery performs a request with an escaped query (url.Values) after the
+// opportunistic certificate renewal.
+func (c *Client) doQuery(method, path string, query url.Values, body any) (apiResp, error) {
+	return c.Client.DoQuery(method, path, query, body)
 }
 
 // doRaw performs a request without the renewal check (the renewal itself
@@ -134,7 +175,15 @@ func (c *Client) doRaw(method, path string, body any) (apiResp, error) {
 
 // call performs a request and returns a readable message on errors.
 func (c *Client) call(method, path string, body any) (map[string]any, int, error) {
-	r, err := c.do(method, path, body)
+	return c.callQuery(method, path, nil, body)
+}
+
+// callQuery performs a request with an escaped query and returns a
+// readable message on errors. The query values are encoded by the client —
+// a service name with a space, an ampersand or a hash cannot break the
+// request.
+func (c *Client) callQuery(method, path string, query url.Values, body any) (map[string]any, int, error) {
+	r, err := c.doQuery(method, path, query, body)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -167,8 +216,7 @@ func main() {
 		os.Exit(runMTLS(os.Args[2:]))
 	}
 	if len(os.Args) > 1 && os.Args[1] == "mcp" {
-		runMCP()
-		return
+		os.Exit(runMCP())
 	}
 	cfg, err := loadConfig()
 	if err != nil {
@@ -195,6 +243,7 @@ func usage() {
 	fmt.Println(`Usage:
   aiploy ping
   aiploy whoami
+  aiploy doctor
   aiploy project create <name> <repo-url> [branch]
   aiploy project list
   aiploy project verify <name>
@@ -208,6 +257,10 @@ func usage() {
   aiploy secret list <projekt> <env>
   aiploy deployment status <id>
   aiploy deployment cancel <id>
+  aiploy token list
+  aiploy token create <name> [--role agent|operator] [--scope-project <projekt>]
+  aiploy token revoke <id>
+  aiploy selfcheck [--project <name>] [--repo <url>] [--env <env>] [--keep]
   aiploy ca init-root --out DIR [--cn ...] [--days 3650] [--force]
   aiploy ca issue-intermediate --root-cert F --root-key F --out DIR [--cn ...] [--days 1825] [--force]
   aiploy ca verify --root-cert F --intermediate-cert F --intermediate-key F
@@ -245,6 +298,10 @@ func runCLI(c *Client, args []string) error {
 		return envCLI(c, args[1:])
 	case "secret":
 		return secretCLI(c, args[1:])
+	case "token":
+		return tokenCLI(c, args[1:])
+	case "selfcheck":
+		return selfcheckCLI(c, args[1:])
 	case "deployment":
 		if len(args) >= 3 && args[1] == "status" {
 			m, _, err := c.call("GET", "/v1/deployments/"+args[2], nil)
@@ -366,11 +423,14 @@ func envCLI(c *Client, args []string) error {
 				service = a
 			}
 		}
-		path := "/v1/deployments/" + depID + "/logs?stream=" + stream + "&tail=300"
+		// The query is built with url.Values: a service name with a space
+		// or an ampersand must not break the request (and must not inject
+		// a parameter).
+		q := url.Values{"stream": {stream}, "tail": {"300"}}
 		if service != "" {
-			path += "&service=" + service
+			q.Set("service", service)
 		}
-		m, _, err = c.call("GET", path, nil)
+		m, _, err = c.callQuery("GET", "/v1/deployments/"+depID+"/logs", q, nil)
 		if err != nil {
 			return err
 		}

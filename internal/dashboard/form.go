@@ -5,8 +5,9 @@
 // session (like the one-time secrets in oneshot.go), are consumed by the
 // first render of the target page and die with the session.
 //
-// Secrets are never preserved: passwords, tokens, codes, private keys and
-// the secret values of the secret forms are filtered out on save.
+// Secrets are never preserved: passwords, tokens, codes, private keys, the
+// pasted host line (it carries the operator token) and the secret values of
+// the secret forms are filtered out on save.
 package dashboard
 
 import (
@@ -84,16 +85,26 @@ func (o *formStore) drop(sessionID string) {
 
 // formFieldSkip reports whether a submitted field must never be preserved
 // (secrets and confirmations).
+//
+// The host line ("line") carries the operator token of the installer — it
+// is a secret like the token field itself and never comes back.
 func formFieldSkip(name string) bool {
 	lower := strings.ToLower(name)
 	switch name {
-	case "_csrf", "code", "confirm", "private_key", "value":
+	case "_csrf", "code", "confirm", "private_key", "value", "line":
 		return true
 	}
 	if strings.Contains(lower, "password") {
 		return true
 	}
-	return strings.Contains(lower, "token") && lower != "token_id"
+	return strings.Contains(lower, "token") && !nonSecretTokenFields[lower]
+}
+
+// nonSecretTokenFields are the fields whose name carries "token" but no
+// secret: the id of a token and the fields of the "Token erstellen" form
+// (the secret of a token is never submitted — the API mints it).
+var nonSecretTokenFields = map[string]bool{
+	"token_id": true, "token_name": true, "token_role": true, "token_scope_project": true,
 }
 
 // saveForm keeps the non-secret inputs of a failed submission for the

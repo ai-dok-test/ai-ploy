@@ -28,7 +28,7 @@ func (s *Server) registerHostsRoutes(mux *http.ServeMux) {
 	if s.hostsManager() == nil {
 		return
 	}
-	mux.HandleFunc("GET /v1/hosts", s.auth(s.listHosts, false))
+	mux.HandleFunc("GET /v1/hosts", s.authRead("read.host.list", s.listHosts))
 	mux.HandleFunc("POST /v1/hosts", s.auth(s.attachHost, true))
 	mux.HandleFunc("POST /v1/hosts/{id}/enroll", s.auth(s.enrollHost, true))
 	mux.HandleFunc("POST /v1/hosts/{id}/check", s.auth(s.checkHost, true))

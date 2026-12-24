@@ -23,7 +23,7 @@ import (
 // stays small). All operator only (spec 07 §4.1).
 func (s *Server) registerGuardedSettingsRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /v1/settings/proxy", s.auth(s.putProxySettings, true))
-	mux.HandleFunc("GET /v1/settings/pending", s.auth(s.getSettingsPending, false))
+	mux.HandleFunc("GET /v1/settings/pending", s.authRead("read.settings.pending", s.getSettingsPending))
 	mux.HandleFunc("POST /v1/settings/pending/confirm", s.auth(s.confirmSettingsPending, true))
 	mux.HandleFunc("POST /v1/settings/pending/revert", s.auth(s.revertSettingsPending, true))
 }

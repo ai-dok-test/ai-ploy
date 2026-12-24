@@ -318,16 +318,16 @@ func TestPipelineGitCredentialEnvPassedToGit(t *testing.T) {
 	// delegate.
 	var mu sync.Mutex
 	var gitCalls []capturedGitCall
-	base := runCmdCtx
-	runCmdCtx = func(ctx context.Context, e []string, dir, name string, args []string, stdout io.Writer) (string, error) {
+	base := commandRunner()
+	setCommandRunner(func(ctx context.Context, e []string, dir, name string, args []string, stdout io.Writer) (string, error) {
 		if name == "git" {
 			mu.Lock()
 			gitCalls = append(gitCalls, capturedGitCall{args: append([]string{}, args...), env: envMap(e)})
 			mu.Unlock()
 		}
 		return base(ctx, e, dir, name, args, stdout)
-	}
-	t.Cleanup(func() { runCmdCtx = base })
+	})
+	t.Cleanup(func() { setCommandRunner(base) })
 
 	dep := f.newDeployment("ghshop", "dev", "main", "agent")
 	mgr.RunDeployment(dep.ID)

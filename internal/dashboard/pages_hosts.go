@@ -37,6 +37,7 @@ type hostsPage struct {
 	Hosts       []hostRow
 	Warning     string // the warning of spec 07 §4.7 above the attach form
 	ManagerNote string // set when the API offers no host routes (not wired)
+	Error       string // the mapped error of a failed host list
 }
 
 // apiHostsList is the answer of GET /v1/hosts.
@@ -44,17 +45,36 @@ type apiHostsList struct {
 	Hosts []hosts.Entry `json:"hosts"`
 }
 
+// hostsNotWired reports whether the API answered that its host manager is
+// not wired (the API's own message — the code is the generic "internal").
+// Every other error is a real error and gets its mapped message.
+func hostsNotWired(e APIError) bool {
+	return e.Status == http.StatusInternalServerError &&
+		strings.Contains(strings.ToLower(e.Message), "host manager is not wired")
+}
+
 func pageHosts(w http.ResponseWriter, r *http.Request, cx *Context) (any, error) {
 	p := hostsPage{
 		Warning: "Dieser Host hält ein Operatortoken für jeden angebundenen Host — eine Kompromittierung dieses Hosts ist eine Kompromittierung aller angebundenen Hosts.",
 	}
-	var list apiHostsList
-	ok, err := cx.APIJSON(http.MethodGet, "hosts", nil, nil, &list)
-	if err != nil {
-		return nil, err
+	status, out, aerr := cx.API(http.MethodGet, "hosts", nil, nil)
+	if aerr != nil {
+		return nil, aerr
 	}
-	if !ok {
-		p.ManagerNote = "Die Host-Verwaltung ist auf diesem Host nicht aktiv (kein Host-Manager an die API angebunden)."
+	if status >= 300 {
+		e := parseAPIError(status, out)
+		if hostsNotWired(e) {
+			p.ManagerNote = "Die Host-Verwaltung ist auf diesem Host nicht aktiv (kein Host-Manager an die API angebunden)."
+		} else {
+			// Every other error is shown as it is — the page must not claim
+			// a missing host manager for a failing API.
+			p.Error = errFlash(e.Code, e.Message)
+		}
+		return p, nil
+	}
+	var list apiHostsList
+	if err := json.Unmarshal(out, &list); err != nil {
+		return nil, err
 	}
 	for _, e := range list.Hosts {
 		p.Hosts = append(p.Hosts, hostRow{

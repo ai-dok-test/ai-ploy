@@ -7,6 +7,7 @@ package dashboard
 
 import (
 	"errors"
+	"html/template"
 	"net/http"
 	"time"
 
@@ -29,6 +30,10 @@ func (s *Server) registerAuthPages() {
 	s.Action("/account/logout-all", s.accountLogoutAll)
 	s.Action("/account/totp/enroll", s.accountTOTPEnroll)
 	s.Action("/account/totp/confirm", s.accountTOTPConfirm)
+	// The re-enrollment page (the target of the enroll action): it shows the
+	// candidate seed of the session as the secret, the otpauth:// URI and
+	// the QR code.
+	s.Page("/account/totp", "account-totp.html", s.accountTOTPPage)
 }
 
 // Messages of the login form: exactly ONE generic message — unknown name,
@@ -331,6 +336,43 @@ func (s *Server) accountTOTPConfirm(cx *Context) (string, error) {
 	cx.srv.audit("dashboard.totp_enrolled", http.StatusOK, cx.Session.IP)
 	cx.Flash("ok", "Zwei-Faktor-Authentifizierung ist aktiv.")
 	return "/account", nil
+}
+
+// accountTOTPData is the model of account-totp.html: the candidate seed of
+// the session (the secret, the otpauth:// URI and the QR code of it).
+type accountTOTPData struct {
+	// Pending is true while a candidate seed waits for its confirmation.
+	Pending bool
+	// TOTPSecret is the seed in base32 (never rendered anywhere else).
+	TOTPSecret string
+	// TOTPURI is the otpauth:// URI of the seed.
+	TOTPURI string
+	// TOTPQR is the QR code of the URI (server-rendered SVG).
+	TOTPQR template.HTML
+}
+
+// accountTOTPPage renders the re-enrollment of the authenticator (GET
+// /account/totp, session required): the candidate seed the enroll action
+// stored for this session, as the secret, the otpauth:// URI and the QR
+// code — like the enrollment of the first login (spec 07 §7.2: the seed is
+// shown once, at the enrollment).
+//
+// The seed never travels through a URL or a cookie: it stays on the server
+// (the confirm step needs it) and the page shows it. After the confirmation
+// the candidate is dropped and the page shows no seed any more.
+func (s *Server) accountTOTPPage(w http.ResponseWriter, r *http.Request, cx *Context) (any, error) {
+	seed, ok := peekCandidate("sess:" + cx.Session.ID)
+	if !ok {
+		// No open enrollment: the page says so instead of showing an empty
+		// form (the operator starts a new key on the account page).
+		return accountTOTPData{}, nil
+	}
+	uri := totpURI(cx.Session.Username, seed)
+	qrSVG, err := totpQRSVG(uri)
+	if err != nil {
+		return nil, err
+	}
+	return accountTOTPData{Pending: true, TOTPSecret: seed, TOTPURI: uri, TOTPQR: qrSVG}, nil
 }
 
 // retryLoginForm re-renders the login form with a rotated CSRF token.

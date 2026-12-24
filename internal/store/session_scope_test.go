@@ -17,12 +17,16 @@ func TestMigrationSessionScope(t *testing.T) {
 	defer st.Close()
 
 	// The version of the schema is the last migration.
+	//
+	// The version changed with the migration v12 (the creator of a project,
+	// the quota of spec 02): the test follows the last migration, not a
+	// fixed number.
 	var v int
 	if err := st.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&v); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if v != 11 {
-		t.Fatalf("the schema version is %d, want 11", v)
+	if v != len(migrations) {
+		t.Fatalf("the schema version is %d, want %d (the last migration)", v, len(migrations))
 	}
 	// The column exists with the default of the dashboard.
 	var dflt string
