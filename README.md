@@ -209,6 +209,7 @@ Details: `docs/spec/06-sicherheit.md`, `docs/plan/phaseC.md`.
 | [`docs/plan/fehlende-features.md`](docs/plan/fehlende-features.md) | Still missing features and their status (P0–P3) |
 | [`docs/plan/phaseC.md`](docs/plan/phaseC.md) | Phase C: hardening, validator in Go, mTLS — spikes, decisions, results |
 | [`docs/plan/phaseD.md`](docs/plan/phaseD.md) | Phase D: dashboard, production, settings, attached hosts — spikes, decisions, results |
+| [`docs/plan/agent-ui.md`](docs/plan/agent-ui.md) | Agent-UI: OpenCode + OMOS als Container auf dem Hosting-Host, `opencode.<domain>` mit Passwort + TOTP |
 | [`docs/adr/0002-rootless-docker.md`](docs/adr/0002-rootless-docker.md) | Decision: rootless Docker evaluated, not adopted |
 | [`docs/runbook.md`](docs/runbook.md) | Operations: backup, rotation, incident response |
 | [`docs/research/`](docs/research/) | Research on Dokploy, alternatives, building blocks, agent machine |
