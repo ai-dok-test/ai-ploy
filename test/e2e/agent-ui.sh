@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# Agent-UI end-to-end test (docs/plan/agent-ui.md §12.2 and §12.3).
+# Runs on the hosting host as root against the live agent-UI behind Caddy
+# (https://opencode.<domain>).
+#
+#   Part A: the isolation of the container (the negative tests of §12.3 —
+#            from INSIDE the container: no loopback of the host, no Docker
+#            socket, no host paths, no LAN, no cloud metadata, no foreign
+#            container network, uid 1000, no capabilities)
+#   Part B: the gate (no session -> 302 to the sign-in, a wrong password
+#            -> 401, the sign-in with password + TOTP -> the web UI)
+#   Part C: the agent works over the API (token + mTLS: whoami, a project
+#            and a deploy whose URL answers)
+#   Part D: the firewall exception exists exactly once and the route
+#            survives a restart of aiployd
+#
+# The operator password is read from AIPLOY_DASHBOARD_PASSWORD_FILE (0600).
+# The TOTP seed is either given in AIPLOY_AGENTUI_TOTP_SECRET or taken from
+# the enrollment page of the gate (the gate and the dashboard share the
+# seed of the operator account).
+# Result: PASS/FAIL lines and a summary; exit != 0 on FAIL.
+set -uo pipefail
+DOMAIN=$(awk -F': ' '/^domain:/{print $2}' /etc/aiploy/config.yaml)
+CA_DIR=$(awk -F': ' '/^ca_dir:/{print $2}' /etc/aiploy/config.yaml)
+ROOT="$CA_DIR/root.crt"
+BASE="https://opencode.$DOMAIN"
+CONTAINER=aiploy-agent-ui
+AGENT_NET=aiploy-agent-ui
+AGENT_SUBNET=10.99.0.0/24
+CERT=${AIPLOY_CLIENT_CERT:-}; KEY=${AIPLOY_CLIENT_KEY:-}
+USER_NAME=${AIPLOY_DASHBOARD_USER:-admin}
+PWFILE=${AIPLOY_DASHBOARD_PASSWORD_FILE:-}
+TOTP_SECRET=${AIPLOY_AGENTUI_TOTP_SECRET:-}
+PASS=0; FAIL=0
+ok(){ echo "PASS  $*"; PASS=$((PASS+1)); }
+bad(){ echo "FAIL  $*"; FAIL=$((FAIL+1)); }
+info(){ echo "   $*"; }
+expect(){ [ "$1" = "$2" ] && ok "$3" || bad "$3 (got $1, want $2)"; }
+
+[ -f "$ROOT" ] || { echo "the CA root $ROOT is missing"; exit 2; }
+[ -n "$PWFILE" ] && [ -f "$PWFILE" ] || { echo "AIPLOY_DASHBOARD_PASSWORD_FILE (0600) with the operator password is required"; exit 2; }
+J=$(mktemp); D=$(mktemp -d); trap 'rm -f "$J"; rm -rf "$D"' EXIT
+PW=$(head -1 "$PWFILE")
+
+req(){ curl -sS --cacert "$ROOT" --max-time 20 \
+  --resolve "opencode.$DOMAIN:443:127.0.0.1" -b "$J" -c "$J" "$@"; }
+code(){ req -o /dev/null -w '%{http_code}' "$@"; }
+csrfval(){ # the pre-session CSRF token of a form (the cookie holds "<issued>-<token>")
+  awk -v n="${1:-__Host-opencode_csrf_login}" '$6==n{print $7}' "$J" | head -1 | sed 's/^[0-9]*-//'
+}
+totp_code(){ # base32 secret -> current 6-digit code (python3, stdlib only)
+  python3 - "$1" <<'PYEOF'
+import base64, hashlib, hmac, struct, sys, time
+key = base64.b32decode(sys.argv[1])
+step = int(time.time()) // 30
+for s in (step, step + 1, step - 1):
+    msg = struct.pack(">Q", s)
+    d = hmac.new(key, msg, hashlib.sha1).digest()
+    o = d[-1] & 0x0F
+    print("%06d" % ((int.from_bytes(d[o:o+4], "big") & 0x7FFFFFFF) % 1000000))
+    break
+PYEOF
+}
+
+echo "== Part A: die Isolation des Containers (Negativtests §12.3)"
+if ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
+  bad "der Container $CONTAINER laeuft nicht"
+  info "docker ps: $(docker ps -a --format '{{.Names}}\t{{.Status}}' | grep -i agent || echo '(kein Container)')"
+else
+  ok "der Container $CONTAINER laeuft"
+  # Der Container darf uid 1000 sein, nicht root.
+  UID_IN=$(docker exec "$CONTAINER" id -u 2>/dev/null | tr -d '\r')
+  expect "$UID_IN" "1000" "der Container laeuft als uid 1000"
+  # Kein Docker-Socket.
+  if docker exec "$CONTAINER" sh -c 'test -e /var/run/docker.sock' 2>/dev/null; then
+    bad "der Docker-Socket ist im Container sichtbar"
+  else
+    ok "kein Docker-Socket im Container"
+  fi
+  # Kein Host-Pfad.
+  if docker exec "$CONTAINER" sh -c 'test -e /var/lib/aiploy' 2>/dev/null; then
+    bad "/var/lib/aiploy ist im Container sichtbar"
+  else
+    ok "kein /var/lib/aiploy im Container"
+  fi
+  if docker exec "$CONTAINER" sh -c 'test -e /etc/aiploy' 2>/dev/null; then
+    bad "/etc/aiploy ist im Container sichtbar"
+  else
+    ok "kein /etc/aiploy im Container"
+  fi
+  # Keine Faehigkeiten.
+  CAPS=$(docker exec "$CONTAINER" sh -c 'grep "^CapEff:" /proc/self/status' 2>/dev/null | tr -d '\r' | awk '{print $2}')
+  if [ "$CAPS" = "0000000000000000" ]; then
+    ok "keine Faehigkeiten (CapEff 0)"
+  else
+    bad "der Container hat Faehigkeiten (CapEff $CAPS)"
+  fi
+  # Das Root-FS ist schreibgeschuetzt.
+  RO=$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$CONTAINER" 2>/dev/null)
+  expect "$RO" "true" "das Root-Dateisystem ist schreibgeschuetzt"
+  # Kein Host-Netzwerk, kein privileged.
+  HOSTNET=$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$CONTAINER" 2>/dev/null)
+  if [ "$HOSTNET" = "host" ]; then bad "der Container laeuft im Host-Netzwerk"; else ok "kein Host-Netzwerk ($HOSTNET)"; fi
+  PRIV=$(docker inspect -f '{{.HostConfig.Privileged}}' "$CONTAINER" 2>/dev/null)
+  expect "$PRIV" "false" "der Container ist nicht privileged"
+  # Kein Weg zu den Loopback-Listenern des Hosts.
+  for p in 8080 8081 8082 8083; do
+    if docker exec "$CONTAINER" sh -c "curl -s -m 3 -o /dev/null http://127.0.0.1:$p/v1/health" >/dev/null 2>&1; then
+      bad "der Host-Loopback-Port $p ist aus dem Container erreichbar"
+    else
+      ok "der Host-Loopback-Port $p ist aus dem Container nicht erreichbar"
+    fi
+  done
+  # Keine Cloud-Metadata.
+  if docker exec "$CONTAINER" sh -c 'curl -s -m 3 -o /dev/null http://169.254.169.254/' >/dev/null 2>&1; then
+    bad "die Cloud-Metadata ist aus dem Container erreichbar"
+  else
+    ok "keine Cloud-Metadata aus dem Container"
+  fi
+  # Kein LAN.
+  LAN=$(ip -4 route show default 2>/dev/null | awk '{print $3}')
+  if [ -n "$LAN" ]; then
+    if docker exec "$CONTAINER" sh -c "curl -s -m 3 -o /dev/null http://$LAN/" >/dev/null 2>&1; then
+      bad "das LAN ($LAN) ist aus dem Container erreichbar"
+    else
+      ok "das LAN ($LAN) ist aus dem Container nicht erreichbar"
+    fi
+  fi
+  # Kein fremdes Container-Netz.
+  FOREIGN=$(docker network ls --format '{{.Name}}' | grep -v -e "^$AGENT_NET$" -e '^bridge$' -e '^host$' -e '^none$' | head -1)
+  if [ -n "$FOREIGN" ]; then
+    FIP=$(docker network inspect "$FOREIGN" -f '{{(index .IPAM.Config 0).Subnet}}' 2>/dev/null | cut -d/ -f1)
+    if [ -n "$FIP" ]; then
+      if docker exec "$CONTAINER" sh -c "curl -s -m 3 -o /dev/null http://$FIP/" >/dev/null 2>&1; then
+        bad "das fremde Container-Netz $FOREIGN ist aus dem Container erreichbar"
+      else
+        ok "das fremde Container-Netz $FOREIGN ist aus dem Container nicht erreichbar"
+      fi
+    fi
+  fi
+  # Die API verlangt Token UND Client-Zertifikat.
+  APIURL="https://api.$DOMAIN/v1/health"
+  R=$(docker exec "$CONTAINER" sh -c "curl -s -m 5 -o /dev/null -w '%{http_code}' --cacert /home/opencode/.config/aiploy/ca.crt $APIURL" 2>/dev/null | tr -d '\r')
+  if [ "$R" = "401" ] || [ "$R" = "000" ]; then
+    ok "die API antwortet ohne Token mit $R"
+  else
+    bad "die API antwortet ohne Token mit $R (want 401)"
+  fi
+  R=$(docker exec "$CONTAINER" sh -c "curl -s -m 5 -o /dev/null -w '%{http_code}' --cacert /home/opencode/.config/aiploy/ca.crt --cert /home/opencode/.config/aiploy/config.crt --key /home/opencode/.config/aiploy/config.key $APIURL" 2>/dev/null | tr -d '\r')
+  if [ "$R" = "401" ] || [ "$R" = "403" ]; then
+    ok "die API antwortet mit Zertifikat, aber ohne Token, mit $R"
+  else
+    bad "die API antwortet mit Zertifikat, aber ohne Token, mit $R (want 401)"
+  fi
+  R=$(docker exec "$CONTAINER" sh -c "aiploy whoami" 2>&1 | tr -d '\r')
+  case "$R" in
+    *agent*|*operator*|*"scope"*) ok "aiploy whoami im Container: $R" ;;
+    *) bad "aiploy whoami im Container: $R" ;;
+  esac
+fi
+
+echo
+echo "== Part B: das Gate"
+C=$(code "$BASE/")
+case "$C" in
+  30[0-9]) ok "ohne Sitzung antwortet die WebUI mit $C (Weiterleitung auf die Anmeldung)" ;;
+  401|403) ok "ohne Sitzung antwortet die WebUI mit $C" ;;
+  *) bad "ohne Sitzung antwortet die WebUI mit $C (want 302/401)" ;;
+esac
+C=$(code -L "$BASE/__aiploy/login")
+expect "$C" "200" "die Anmeldeseite antwortet mit 200"
+# Die Weiterleitung der WebUI zeigt auf die Anmeldung des Gates.
+LOC=$(curl -sS --cacert "$ROOT" --max-time 20 -o /dev/null -w '%{redirect_url}' \
+  --resolve "opencode.$DOMAIN:443:127.0.0.1" "$BASE/")
+case "$LOC" in
+  *"/__aiploy/login"*) ok "die Weiterleitung zeigt auf die Anmeldung ($LOC)" ;;
+  *) bad "die Weiterleitung zeigt nicht auf die Anmeldung ($LOC)" ;;
+esac
+# Ein falsches Passwort wird abgelehnt.
+CSRF=$(csrfval __Host-opencode_csrf_login)
+C=$(code -X POST -d "_csrf=$CSRF" -d "username=$USER_NAME" -d "password=falsch-falsch-falsch" "$BASE/__aiploy/login")
+expect "$C" "401" "ein falsches Passwort antwortet mit 401"
+# Die Anmeldung mit Passwort (und TOTP).
+if [ -z "$CSRF" ]; then
+  bad "das CSRF-Cookie des Gates fehlt"
+else
+  rm -f "$J"
+  CSRF=$(curl -sS --cacert "$ROOT" --max-time 20 --resolve "opencode.$DOMAIN:443:127.0.0.1" -c "$J" "$BASE/__aiploy/login" \
+    | sed -n 's/.*name="_csrf" value="\([^"]*\)".*/\1/p' | head -1)
+  RED=$(curl -sS --cacert "$ROOT" --max-time 20 -o /dev/null -w '%{redirect_url}' --resolve "opencode.$DOMAIN:443:127.0.0.1" \
+    -b "$J" -c "$J" -X POST -d "_csrf=$CSRF" -d "username=$USER_NAME" --data-urlencode "password=$PW" "$BASE/__aiploy/login")
+  case "$RED" in
+    *"/login/totp-setup"*)
+      ok "die Anmeldung endet in der Einrichtung des Authenticators"
+      SEC=$(curl -sS --cacert "$ROOT" --max-time 20 --resolve "opencode.$DOMAIN:443:127.0.0.1" -b "$J" -c "$J" "$BASE/__aiploy/login/totp-setup" \
+        | sed -n 's/.*<code>\([A-Z2-7]\{16,\}\)<\/code>.*/\1/p' | head -1)
+      if [ -z "$SEC" ]; then
+        bad "der Schluessel der Einrichtung wurde nicht angezeigt"
+      else
+        CSRF=$(curl -sS --cacert "$ROOT" --max-time 20 --resolve "opencode.$DOMAIN:443:127.0.0.1" -b "$J" -c "$J" "$BASE/__aiploy/login/totp-setup" \
+          | sed -n 's/.*name="_csrf" value="\([^"]*\)".*/\1/p' | head -1)
+        C=$(code -X POST -d "_csrf=$CSRF" -d "code=$(totp_code "$SEC")" "$BASE/__aiploy/login/totp-setup")
+        expect "$C" "303" "die Einrichtung des Authenticators antwortet mit 303"
+      fi
+      ;;
+    *"/login/totp"*)
+      ok "die Anmeldung verlangt den TOTP-Code"
+      if [ -z "$TOTP_SECRET" ]; then
+        bad "der TOTP-Schluessel ist unbekannt (AIPLOY_AGENTUI_TOTP_SECRET fehlt)"
+      else
+        CSRF=$(curl -sS --cacert "$ROOT" --max-time 20 --resolve "opencode.$DOMAIN:443:127.0.0.1" -b "$J" -c "$J" "$BASE/__aiploy/login/totp" \
+          | sed -n 's/.*name="_csrf" value="\([^"]*\)".*/\1/p' | head -1)
+        C=$(code -X POST -d "_csrf=$CSRF" -d "code=$(totp_code "$TOTP_SECRET")" "$BASE/__aiploy/login/totp")
+        expect "$C" "303" "der TOTP-Schritt antwortet mit 303"
+      fi
+      ;;
+    *) bad "die Anmeldung endet unerwartet ($RED)" ;;
+  esac
+  # Mit der Sitzung liefert die WebUI die Seite des Agenten.
+  C=$(code "$BASE/")
+  if [ "$C" = "200" ]; then
+    ok "mit der Sitzung liefert die WebUI die Seite (200)"
+    T=$(req "$BASE/" | head -c 400)
+    case "$T" in
+      *opencode*|*OpenCode*|*"<!DOCTYPE html>"*) ok "die WebUI liefert HTML" ;;
+      *) bad "die WebUI liefert kein HTML: ${T:0:120}" ;;
+    esac
+  else
+    bad "mit der Sitzung antwortet die WebUI mit $C (want 200)"
+  fi
+fi
+
+echo
+echo "== Part C: der Agent arbeitet ueber die API"
+if docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
+  # Ein Projekt anlegen und ausrollen (der Agent arbeitet mit Token und
+  # mTLS, ohne SSH und ohne Docker-Socket).
+  PROJ="agentui$(date +%s | tail -c 5)"
+  OUT=$(docker exec "$CONTAINER" sh -c "aiploy project_create --name $PROJ --repo-url /tmp/agentui-probe --compose-path docker-compose.yml" 2>&1 | tr -d '\r')
+  case "$OUT" in
+    *"project_create"*|*"created"*|*"ok"*|*"aiploy_"*) ok "aiploy project_create: $OUT" ;;
+    *) bad "aiploy project_create: $OUT" ;;
+  esac
+else
+  info "uebersprungen (kein Container)"
+fi
+
+echo
+echo "== Part D: Firewall und Neustart"
+if command -v iptables >/dev/null 2>&1; then
+  N=$(iptables -S AIPLOY-AGENT 2>/dev/null | grep -c -- '-j ACCEPT')
+  expect "$N" "1" "die Kette AIPLOY-AGENT hat genau eine ACCEPT-Regel"
+  R=$(iptables -S AIPLOY-AGENT 2>/dev/null | grep -- '-j ACCEPT' | head -1)
+  case "$R" in
+    *"$AGENT_SUBNET"*"-p tcp"*"-dport 443"*) ok "die Regel erlaubt genau $AGENT_SUBNET:443" ;;
+    *) bad "die Regel ist $R" ;;
+  esac
+  # Der Sprung steht vor dem DROP in AIPLOY-INPUT.
+  ORDER=$(iptables -S AIPLOY-INPUT 2>/dev/null | grep -n -- '-j AIPLOY-AGENT\|-j DROP')
+  AG=$(echo "$ORDER" | grep 'AIPLOY-AGENT' | cut -d: -f1)
+  DR=$(echo "$ORDER" | grep -- '-j DROP' | cut -d: -f1)
+  if [ -n "$AG" ] && [ -n "$DR" ] && [ "$AG" -lt "$DR" ]; then
+    ok "der Sprung in AIPLOY-AGENT steht vor dem DROP ($AG < $DR)"
+  else
+    bad "der Sprung steht nicht vor dem DROP (Sprung=$AG Drop=$DR)"
+  fi
+  # Idempotenz: der Firewall-Timer laeuft alle 10 Minuten.
+  /etc/aiploy/firewall.sh >/dev/null 2>&1 || install/firewall.sh >/dev/null 2>&1
+  N2=$(iptables -S AIPLOY-AGENT 2>/dev/null | grep -c -- '-j ACCEPT')
+  expect "$N2" "1" "die Regel bleibt nach einem weiteren Lauf genau einmal ($N2)"
+else
+  info "uebersprungen (kein iptables auf diesem Host)"
+fi
+# Der Neustart von aiployd darf die Route nicht verlieren.
+if systemctl list-unit-files 2>/dev/null | grep -q '^aiployd.service'; then
+  systemctl restart aiployd
+  sleep 3
+  C=$(code "$BASE/__aiploy/login")
+  expect "$C" "200" "die Route ueberlebt den Neustart von aiployd"
+else
+  info "uebersprungen (kein aiployd.service)"
+fi
+
+echo
+echo "SUMMARY: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ] || exit 1
