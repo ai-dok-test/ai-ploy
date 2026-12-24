@@ -111,6 +111,16 @@ else
   log "OMOS wird installiert (Preset: $PRESET)"
   if bunx oh-my-opencode-slim@latest install --no-tui --preset="$PRESET"; then
     log "OMOS installiert"
+  elif (cd "$HOME/.config/opencode" \
+        && bun add oh-my-opencode-slim@latest >/dev/null 2>&1 \
+        && bun node_modules/oh-my-opencode-slim/dist/cli/index.js install --no-tui --preset="$PRESET"); then
+    # Zweitweg: bunx legt das Paket in einem temporaeren Verzeichnis ab und
+    # startet es ueber die Shebang — das scheitert im read-only-Container
+    # (EACCES beim Ausfuehren des Bins, LIVE-Befund test-03). Der Zweischritt
+    # (bun add in das Config-Volume + direkter Aufruf mit bun) funktioniert
+    # auch mit read-only Root-Dateisystem; die Abhaengigkeiten liegen dann
+    # persistent im Config-Volume.
+    log "OMOS installiert (Zweischritt: bun add + direkter Aufruf)"
   else
     warn "die OMOS-Installation ist fehlgeschlagen — der Start läuft weiter (der Agent arbeitet ohne OMOS)"
   fi
