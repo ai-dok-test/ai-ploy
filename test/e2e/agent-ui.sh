@@ -257,6 +257,14 @@ if docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
   # mTLS, ohne SSH und ohne Docker-Socket).
   PROJ="agentui$(date +%s | tail -c 5)"
   OUT=$(docker exec "$CONTAINER" sh -c "AIPLOY_CONFIG=/home/opencode/.local/share/opencode/aiploy/config.json aiploy project create $PROJ /tmp/agentui-probe" 2>&1 | tr -d '\r')
+  # Das Testprojekt wieder entfernen: es steht sonst im Seiten-Sweep des
+  # Dashboards (dort wird das erste Projekt geprueft) und ohne Umgebungen
+  # fehlen drei Checks in der Dashboard-Suite.
+  OPER=$(awk '/^operator:/{print $2}' /var/lib/aiploy/bootstrap-tokens.txt 2>/dev/null || true)
+  if [ -n "$OPER" ]; then
+    curl -sS -m 10 -X DELETE -H "Authorization: Bearer $OPER" "http://127.0.0.1:8080/v1/projects/$PROJ" >/dev/null 2>&1 || true
+    info "das Testprojekt $PROJ ist wieder entfernt"
+  fi
   case "$OUT" in
     *"project_create"*|*"created"*|*"ok"*|*"aiploy_"*) ok "aiploy project_create: $OUT" ;;
     *) bad "aiploy project_create: $OUT" ;;
