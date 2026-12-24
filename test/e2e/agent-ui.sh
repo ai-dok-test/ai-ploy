@@ -42,7 +42,8 @@ expect(){ [ "$1" = "$2" ] && ok "$3" || bad "$3 (got $1, want $2)"; }
 J=$(mktemp); D=$(mktemp -d); trap 'rm -f "$J"; rm -rf "$D"' EXIT
 PW=$(head -1 "$PWFILE")
 
-req(){ curl -sS --cacert "$ROOT" --max-time 20 \
+ORIGIN="https://opencode.$DOMAIN"
+req(){ curl -sS --cacert "$ROOT" --max-time 20 -H "Origin: $ORIGIN" \
   --resolve "opencode.$DOMAIN:443:127.0.0.1" -b "$J" -c "$J" "$@"; }
 code(){ req -o /dev/null -w '%{http_code}' "$@"; }
 csrfval(){ # the pre-session CSRF token of a form (the cookie holds "<issued>-<token>")
@@ -182,7 +183,7 @@ esac
 C=$(code -L "$BASE/__aiploy/login")
 expect "$C" "200" "die Anmeldeseite antwortet mit 200"
 # Die Weiterleitung der WebUI zeigt auf die Anmeldung des Gates.
-LOC=$(curl -sS --cacert "$ROOT" --max-time 20 -o /dev/null -w '%{redirect_url}' \
+LOC=$(curl -sS --cacert "$ROOT" --max-time 20 -H "Origin: $ORIGIN" -o /dev/null -w '%{redirect_url}' \
   --resolve "opencode.$DOMAIN:443:127.0.0.1" "$BASE/")
 case "$LOC" in
   *"/__aiploy/login"*) ok "die Weiterleitung zeigt auf die Anmeldung ($LOC)" ;;
@@ -197,19 +198,19 @@ if [ -z "$CSRF" ]; then
   bad "das CSRF-Cookie des Gates fehlt"
 else
   rm -f "$J"
-  CSRF=$(curl -sS --cacert "$ROOT" --max-time 20 --resolve "opencode.$DOMAIN:443:127.0.0.1" -c "$J" "$BASE/__aiploy/login" \
+  CSRF=$(curl -sS --cacert "$ROOT" --max-time 20 -H "Origin: $ORIGIN" --resolve "opencode.$DOMAIN:443:127.0.0.1" -c "$J" "$BASE/__aiploy/login" \
     | sed -n 's/.*name="_csrf" value="\([^"]*\)".*/\1/p' | head -1)
-  RED=$(curl -sS --cacert "$ROOT" --max-time 20 -o /dev/null -w '%{redirect_url}' --resolve "opencode.$DOMAIN:443:127.0.0.1" \
+  RED=$(curl -sS --cacert "$ROOT" --max-time 20 -H "Origin: $ORIGIN" -o /dev/null -w '%{redirect_url}' --resolve "opencode.$DOMAIN:443:127.0.0.1" \
     -b "$J" -c "$J" -X POST -d "_csrf=$CSRF" -d "username=$USER_NAME" --data-urlencode "password=$PW" "$BASE/__aiploy/login")
   case "$RED" in
     *"/login/totp-setup"*)
       ok "die Anmeldung endet in der Einrichtung des Authenticators"
-      SEC=$(curl -sS --cacert "$ROOT" --max-time 20 --resolve "opencode.$DOMAIN:443:127.0.0.1" -b "$J" -c "$J" "$BASE/__aiploy/login/totp-setup" \
+      SEC=$(curl -sS --cacert "$ROOT" --max-time 20 -H "Origin: $ORIGIN" --resolve "opencode.$DOMAIN:443:127.0.0.1" -b "$J" -c "$J" "$BASE/__aiploy/login/totp-setup" \
         | sed -n 's/.*<code>\([A-Z2-7]\{16,\}\)<\/code>.*/\1/p' | head -1)
       if [ -z "$SEC" ]; then
         bad "der Schluessel der Einrichtung wurde nicht angezeigt"
       else
-        CSRF=$(curl -sS --cacert "$ROOT" --max-time 20 --resolve "opencode.$DOMAIN:443:127.0.0.1" -b "$J" -c "$J" "$BASE/__aiploy/login/totp-setup" \
+        CSRF=$(curl -sS --cacert "$ROOT" --max-time 20 -H "Origin: $ORIGIN" --resolve "opencode.$DOMAIN:443:127.0.0.1" -b "$J" -c "$J" "$BASE/__aiploy/login/totp-setup" \
           | sed -n 's/.*name="_csrf" value="\([^"]*\)".*/\1/p' | head -1)
         C=$(code -X POST -d "_csrf=$CSRF" -d "code=$(totp_code "$SEC")" "$BASE/__aiploy/login/totp-setup")
         expect "$C" "303" "die Einrichtung des Authenticators antwortet mit 303"
@@ -220,7 +221,7 @@ else
       if [ -z "$TOTP_SECRET" ]; then
         bad "der TOTP-Schluessel ist unbekannt (AIPLOY_AGENTUI_TOTP_SECRET fehlt)"
       else
-        CSRF=$(curl -sS --cacert "$ROOT" --max-time 20 --resolve "opencode.$DOMAIN:443:127.0.0.1" -b "$J" -c "$J" "$BASE/__aiploy/login/totp" \
+        CSRF=$(curl -sS --cacert "$ROOT" --max-time 20 -H "Origin: $ORIGIN" --resolve "opencode.$DOMAIN:443:127.0.0.1" -b "$J" -c "$J" "$BASE/__aiploy/login/totp" \
           | sed -n 's/.*name="_csrf" value="\([^"]*\)".*/\1/p' | head -1)
         C=$(code -X POST -d "_csrf=$CSRF" -d "code=$(totp_code "$TOTP_SECRET")" "$BASE/__aiploy/login/totp")
         expect "$C" "303" "der TOTP-Schritt antwortet mit 303"
@@ -232,9 +233,9 @@ else
   C=$(code "$BASE/")
   if [ "$C" = "200" ]; then
     ok "mit der Sitzung liefert die WebUI die Seite (200)"
-    T=$(req "$BASE/" | head -c 400)
+    T=$(req "$BASE/" 2>/dev/null | head -c 400)
     case "$T" in
-      *opencode*|*OpenCode*|*"<!DOCTYPE html>"*) ok "die WebUI liefert HTML" ;;
+      *opencode*|*OpenCode*|*doctype*|*DOCTYPE*) ok "die WebUI liefert HTML" ;;
       *) bad "die WebUI liefert kein HTML: ${T:0:120}" ;;
     esac
   else
@@ -248,7 +249,7 @@ if docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
   # Ein Projekt anlegen und ausrollen (der Agent arbeitet mit Token und
   # mTLS, ohne SSH und ohne Docker-Socket).
   PROJ="agentui$(date +%s | tail -c 5)"
-  OUT=$(docker exec "$CONTAINER" sh -c "aiploy project_create --name $PROJ --repo-url /tmp/agentui-probe --compose-path docker-compose.yml" 2>&1 | tr -d '\r')
+  OUT=$(docker exec "$CONTAINER" sh -c "AIPLOY_CONFIG=/home/opencode/.local/share/opencode/aiploy/config.json aiploy project create $PROJ /tmp/agentui-probe" 2>&1 | tr -d '\r')
   case "$OUT" in
     *"project_create"*|*"created"*|*"ok"*|*"aiploy_"*) ok "aiploy project_create: $OUT" ;;
     *) bad "aiploy project_create: $OUT" ;;
