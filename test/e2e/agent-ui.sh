@@ -146,7 +146,7 @@ else
   else
     bad "die API antwortet ohne Token mit $R (want 401)"
   fi
-  R=$(docker exec "$CONTAINER" sh -c "curl -s -m 5 -o /dev/null -w '%{http_code}' --cacert /home/opencode/.config/aiploy/ca.crt --cert /home/opencode/.config/aiploy/config.crt --key /home/opencode/.config/aiploy/config.key $APIURL" 2>/dev/null | tr -d '\r')
+  R=$(docker exec "$CONTAINER" sh -c "curl -s -m 5 -o /dev/null -w '%{http_code}' --cacert /home/opencode/.config/aiploy/ca.crt --cert /home/opencode/.local/share/opencode/aiploy/config.crt --key /home/opencode/.local/share/opencode/aiploy/config.key $APIURL" 2>/dev/null | tr -d '\r')
   if [ "$R" = "401" ] || [ "$R" = "403" ]; then
     ok "die API antwortet mit Zertifikat, aber ohne Token, mit $R"
   else

@@ -537,6 +537,15 @@ for f in /etc/aiploy/firewall.sh "$SCRIPT_DIR/firewall.sh"; do
   [ -x "$f" ] && FIREWALL_SCRIPT="$f" && break
 done
 if [ -n "$FIREWALL_SCRIPT" ]; then
+  # Die Umgebung kommt aus der Datei — wie im systemd-Unit
+  # (EnvironmentFile=-/etc/aiploy/firewall.env). Ohne sie fehlt die
+  # DNS-Ausnahme und der Container kann nichts aufloesen.
+  if [ -f /etc/aiploy/firewall.env ]; then
+    set -a
+    # shellcheck disable=SC1091
+    . /etc/aiploy/firewall.env
+    set +a
+  fi
   if "$FIREWALL_SCRIPT" >/dev/null 2>&1; then
     info "die Firewall-Ausnahme ist aktiv (chain AIPLOY-AGENT, $FIREWALL_SCRIPT)"
   else
@@ -550,6 +559,32 @@ fi
 mkdir -p "$COMPOSE_DIR"
 install -m 0644 "$AIPLOY_VERIFY_DIR/agent-ui-compose.yaml" "$COMPOSE_FILE"
 info "$COMPOSE_FILE written (verified release asset)"
+
+# --- Zusatz-Datei: die Plattform-Hosts auf das Gateway des Agent-Netzes ---
+# Der Container muss die Plattform-Hosts (api./enroll./ca.<domain>) auf dem
+# HOST erreichen. Auf der Agent-Maschine macht das die /etc/hosts; im
+# Container uebernimmt extra_hosts (die Datei enthaelt KEIN Geheimnis und
+# ist nicht Teil des signierten Release — die compose-Datei bleibt
+# unveraendert). Ziel ist das Gateway des Agent-Netzes (10.99.0.1): der
+# Weg dorthin ist die EINE Firewall-Ausnahme (TCP 443 aus 10.99.0.0/24).
+AGENT_GATEWAY="${AGENT_SUBNET%.*}.1"
+OVERRIDE_FILE="$COMPOSE_DIR/compose.override.yaml"
+{
+  printf '# Erzeugt von install-agent-ui.sh: die Plattform-Hosts zeigen auf das\n'
+  printf '# Gateway des Agent-Netzes (%s) — die /etc/hosts der Agent-Maschine\n' "$AGENT_GATEWAY"
+  printf '# als Entsprechung im Container.\n'
+  printf 'services:\n'
+  printf '  opencode:\n'
+  printf '    extra_hosts:\n'
+  for h in "api.$DOMAIN" "enroll.$DOMAIN" "ca.$DOMAIN" "$AGENT_HOST"; do
+    printf '      - "%s:%s"\n' "$h" "$AGENT_GATEWAY"
+  done
+} > "$OVERRIDE_FILE"
+chmod 0644 "$OVERRIDE_FILE"
+info "$OVERRIDE_FILE written (extra_hosts: die Plattform-Hosts auf $AGENT_GATEWAY)"
+
+# Die compose-Aufrufe verwenden beide Dateien.
+COMPOSE=(docker compose -f "$COMPOSE_FILE" -f "$OVERRIDE_FILE")
 
 # --- Image bauen ---
 log "Image bauen"
@@ -566,11 +601,11 @@ info "image $IMAGE_NAME built"
 
 # --- Container starten ---
 log "Container starten"
-docker compose -f "$COMPOSE_FILE" create \
+"${COMPOSE[@]}" create \
   || die "docker compose create failed"
 # Das Secrets-Volume (Named Volume) bekommt den Inhalt des Host-
 # Verzeichnisses; der Container mountet es read-only.
-CONTAINER_ID=$(docker compose -f "$COMPOSE_FILE" ps -q -a opencode 2>/dev/null || true)
+CONTAINER_ID=$("${COMPOSE[@]}" ps -q -a opencode 2>/dev/null || true)
 [ -n "$CONTAINER_ID" ] || die "the container was not created by docker compose"
 VOL_NAME=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/home/opencode/.config/aiploy"}}{{.Name}}{{end}}{{end}}' "$CONTAINER_ID")
 [ -n "$VOL_NAME" ] || die "the compose file does not mount the secrets volume at /home/opencode/.config/aiploy"
@@ -579,7 +614,7 @@ docker run --rm --user 0:0 --entrypoint /bin/sh \
   "$IMAGE_NAME" -c 'cp -a /src/. /dst/ && chown -R 1000 /dst && chmod 0700 /dst' \
   || die "could not fill the secrets volume $VOL_NAME"
 info "secrets volume $VOL_NAME filled (uid 1000)"
-docker compose -f "$COMPOSE_FILE" up -d \
+"${COMPOSE[@]}" up -d \
   || die "docker compose up failed"
 
 # --- Netz prüfen: genau ein Subnetz, ausserhalb des gepinnten Docker-Pools ---
@@ -614,7 +649,7 @@ if [ "$READY" != 1 ]; then
   docker logs --tail 20 "$CONTAINER_NAME" >&2 || true
   echo "--- Hinweis ---" >&2
   echo "Die Container der Agent-UI koennen aus einem frueheren Lauf stammen (die Volumes gehoeren dann root, der uid-1000-Prozess kann nicht schreiben)." >&2
-  echo "Abhilfe: docker compose -f $COMPOSE_FILE down -v && docker network rm aiploy-agent-ui && den Installer erneut laufen lassen." >&2
+  echo "Abhilfe: docker compose -f $COMPOSE_FILE -f $OVERRIDE_FILE down -v && docker network rm aiploy-agent-ui && den Installer erneut laufen lassen." >&2
   die "the container did not answer on http://$LISTEN_ADDR/api/info (60 attempts, ca. 60 s)"
 fi
 info "the container answers on http://$LISTEN_ADDR/api/info"
