@@ -584,6 +584,23 @@ rendered from the configuration, and the persisted Caddyfile is verified at the
 start — a missing block or a `client_auth` block refuses the start with a
 message naming the missing part.
 
+### Name resolution of the web UI
+
+The hostname of the web UI (`opencode.<domain>`) is a **new** name — it
+needs an entry like the other platform hosts:
+
+- with the DNS mode `install` (dnsmasq on the host) the whole zone
+  `address=/<domain>/<host-ip>` already covers it — nothing to do;
+- with an external DNS the wildcard `*.<domain>` of the host installer
+  covers it; a zone without a wildcard needs its own
+  `opencode.<domain> A <host-ip>` record;
+- clients that resolve the name through the public DNS instead of the
+  dnsmasq of the host need a host entry (`/etc/hosts`), exactly like
+  `api.<domain>` and `ai-ploy.<domain>`.
+
+Without the entry the browser lands on an address that does not belong to
+the platform — the gate is never asked.
+
 ### Update of the container
 
 The image is built locally from the release assets; the update is a new run of
