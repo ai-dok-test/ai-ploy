@@ -11,6 +11,11 @@ Base URL: `https://api.<domain>/v1` · Authentication: `Authorization: Bearer ai
 - Names follow RFC 1123: `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`. Reserved are `ca`, `api`, `www`, `admin`, `auth`, `login`, `sso`, `mail`, `git`, `registry`, `docker`, `aiploy`, `aiploy-selfcheck`.
 - All mutating calls are idempotent or return `409 conflict` with the existing object on repetition.
 - Every call is recorded in the audit log (token, action, resource, time, status).
+  The write actions keep their own names (`project.create`, `deployment.rollback`, …);
+  the read actions carry the prefix `read.` (`read.project.list`, `read.env.get`, …),
+  so the two can be filtered apart. `GET /v1/audit` is not audited — it would feed
+  itself. The read events are volume-guarded (the dashboard and the metrics poll
+  every few seconds); a dropped event is counted in the journal, never silently.
 - The dashboard and its API extensions (settings with the guarded switch, production,
   attached hosts, platform logs, metrics) are specified in `docs/spec/07-dashboard.md`
   — implemented on 2026-12-22 (Phase D).

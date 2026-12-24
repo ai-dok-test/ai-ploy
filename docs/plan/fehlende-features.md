@@ -59,6 +59,50 @@ the form for app id and key works. Results per id: `docs/plan/verifikation.md`.
 
 ---
 
+## Audit 2026-12-24 — Fehler und fehlende Funktionen (geschlossen)
+
+A read-only audit of the whole repository (control plane, dashboard, CLI/MCP, installers,
+test suites) against the specs found defects that the existing suites did not cover. All
+of them are fixed; the evidence is in `docs/plan/verifikation.md` (the rows AUD-01 to
+AUD-14) and the progress line in `docs/plan/phase1-fortschritt.md`.
+
+**The four P0 findings (closed):**
+
+1. **The daemon refused to start with a quoted value in the configuration file** — the
+   form `dashboard_listen: ""` that the installer itself writes. The parser strips now
+   quotes and trailing comments (spec 05).
+2. **An agent-controlled manifest killed the whole daemon** — `health.path` without a
+   leading `/` → a nil-pointer panic in the deployment goroutine, without a `recover()`
+   in the package.
+3. **The access password of an environment could be wiped** — a stale full-row write
+   from the reconciler → a `token` environment was published without a password.
+4. **The firewall could end up fail-open** — an unusable resolver (an IPv6 literal)
+   aborted the script after the chains had been flushed and before the final DROP.
+
+**The P1 findings (closed):** the rollback to a free SHA in preview/beta, `DELETE
+/v1/projects/{p}` (404 and the destruction of the environments), the partial write
+behind a 400 in `PUT …/secrets`, the two quotas of spec 02 (50 projects per token with
+the migration v12 `projects.created_by`; the environment quota applies to the branch
+environments — the without-branch case is unique in the database), the project-scoped
+agent and its own project, the auditing of the read calls (prefix `read.`, `GET
+/v1/audit` excluded), the rollback with the image digest (and `pull_policy: never` only
+in the rollback), the `recover()` in every daemon loop, the redaction of an opaque
+restic URL, `caddy run --environ` (the agent-UI password landed in the journal), the
+key/certificate pair of the client, the documented installer options and `aiploy
+selfcheck` at the end of the installation, the missing dashboard functions (the TOTP
+page, the project actions, the polling of the overview), `aiploy selfcheck` and `aiploy
+token` in the CLI, the `details` of the MCP errors, and the false passes of the test
+suites (a check that never ran must not look green).
+
+**Still open from the audit:** the live counterpart on test-03 (the E2E suites with the
+new discipline, the installer with the new options, `aiploy selfcheck` after the
+installation) and the limit for the branch environments of one project — that limit is a
+product decision and is not in any spec (the environment quota of spec 02 counts the
+branch environments of a kind, but the number three is meant for the without-branch
+case, which the database already makes unique).
+
+---
+
 ## Phase A — Production Preparation (P0)
 
 ### A1. Production Environment on Own Server (L) — DEFERRED (20.12.2026), REACTIVATED 22.12.2026 IN CHANGED FORM — IMPLEMENTED (Phase D, 22.12.2026)

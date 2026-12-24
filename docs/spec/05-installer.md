@@ -170,7 +170,15 @@ egress allowlists).
 7. **Firewall.** Apply rules for `DOCKER-USER` and `INPUT` from `/etc/aiploy/firewall.sh`; a systemd unit applies them again after every Docker start. SSH remains untouched.
 8. **Initialization.** aiployd creates database, master key, `operator` and `agent` tokens; Caddy generates the internal CA on first start; the restic repository is opened or initialized (a local directory is created, a remote URL is initialized with `restic init`). If the repository can neither be opened nor initialized, the installer aborts — a silent failure would mean that all backups are broken.
 9. **Off-host state backup (optional).** Only with `--offhost-target`: install `rsync`, write `/etc/aiploy/offhost-backup.env` (0600), install `aiploy-state-backup.sh` and its systemd units, enable the timer. The script runs `aiployd backup-state`, moves the restic passphrase out of the backup (it stays on the host), writes a SHA-256 manifest, keeps `current` and `previous` locally and on the target, mirrors both with `rsync -a --delete` and verifies the copy against the manifest. Without `--offhost-target` nothing of it is installed or enabled.
-10. **Self-test.** `aiploy selfcheck` deploys the built-in project `aiploy-selfcheck`, checks the HTTPS URL against its own CA and destroys it again. If the test fails, the installer ends with an error and a pointer to `/var/log/aiploy/install.log`.
+10. **Self-test.** `aiploy selfcheck` checks the API, the identity, the health and the API
+    over HTTPS against its own CA; with a repository it deploys the test project
+    `aiploy-selfcheck-probe` (the name `aiploy-selfcheck` is reserved by the platform),
+    checks the HTTPS URL against its own CA and destroys it again. The installer calls it
+    at the end of the installation; the repository comes from `--selfcheck-repo`,
+    `AIPLOY_SELFCHECK_REPO` or the key `selfcheck_repo` of the client configuration —
+    without a repository the deployment part is skipped and named in the output (the
+    platform ships no built-in test repository). If the test fails, the installer ends
+    with an error and a pointer to `/var/log/aiploy/install.log`.
 11. **Output.** API URL, `operator` and `agent` tokens (one-time), SHA-256 fingerprint of the root CA, DNS records for router and clients, the finished command for the agent machine. Phase D adds (only on a real run): the dashboard URL `https://ai-ploy.<domain>`; a **setup code** while no dashboard account exists (fresh installation and every re-run until the setup is done — single use, 24 h, shown once, stored hashed); after a re-run the settings the database overrides, read-only (`aiployd settings show`); and the **host line** for attaching this host from another dashboard (it contains the operator token and goes only into the operator's terminal):
 
 ```

@@ -87,6 +87,47 @@ bash install-host.sh --domain example.com --dashboard-reset
 - After a re-run the installer prints the settings the database overrides,
   read-only (`aiployd settings show`).
 
+### The self-test and the options of the installers
+
+At the end of the host installation the installer runs `aiploy selfcheck`: it checks
+the API, the identity, the health and the API over HTTPS against its own CA. The
+deployment part of the self-test needs a repository — the platform ships none:
+
+```bash
+# the repository of the test project (a path or an URL)
+bash install-host.sh --domain example.com --selfcheck-repo /srv/aiploy-test/shop
+# or in the client configuration: "selfcheck_repo": "/srv/aiploy-test/shop"
+```
+
+Without a repository the self-test runs without the deployment part and says so; the
+installation does not fail because of it. `aiploy selfcheck` can also be run by hand at
+any time (the same configuration, the same output).
+
+The options of the host installer that change the run (the complete list is in
+`--help`):
+
+| Option | Effect |
+|---|---|
+| `--force` | allows a re-run that changes the domain or the modes (without it the run aborts and names the difference) |
+| `--upgrade` | an explicit upgrade run (back up the database, install the new binary, run the migrations, restart the service) |
+| `--unattended` | no interaction; the automatic security updates and the basic firewall rules for the LAN |
+| `--dns-upstream ADDR` | the resolver the containers get (a literal IPv4 or IPv6 address; the same key as `--dns-addr`) |
+| `--backup-repo REPO`, `--backup-passphrase-file FILE` | the off-host backup target and the file with the passphrase |
+| `--selfcheck-repo URL` | the repository of the self-test (see above) |
+
+The agent installer knows `--dry-run` (print what would be done, change nothing),
+`--uninstall` (remove what the installer created), `--omos-config PATH` (place a
+ready-made OMOS configuration instead of installing OMOS), `--opencode-version VER`
+and the aliases `--no-omos` and `--no-trust`.
+
+**If the installation aborts with the firewall:** the rules of
+`/etc/aiploy/firewall.sh` could not be applied and the container network would stay
+unprotected — the installation stops on purpose. The journal names the cause
+(`journalctl -u aiploy-firewall`). A warning about the resolver
+(`AIPLOY_DNS_ADDR='…' is not an IPv4 literal - the DNS exception is skipped`) is not
+fatal: the protection rules are applied anyway, the containers then resolve over their
+own path.
+
 ### Provider Auth on the Agent Machine
 
 Agent runs need a provider credential. The installer stores it in OpenCode's own
@@ -496,7 +537,9 @@ RFC 6238 app). Per device: install the platform root (above), open
 setup code from the host; the first login then shows the TOTP secret once: as a
 **QR code** (scan it with the authenticator app), as base32 text and as
 `otpauth://` URI — confirm with the first code of the app. Re-enrollment is on the account page (current password
-required). **Lost authenticator:** mint a new setup code on the host
+required): the page „TOTP neu einrichten" starts the enrollment, the page that follows shows the
+secret (QR code, base32 text and `otpauth://` URI) and the confirmation with the first code of
+the app finishes it. **Lost authenticator:** mint a new setup code on the host
 (`aiployd operator setup-code`) — the reset sets a new password and clears the
 TOTP seed, the next login enrolls afresh. `aiployd operator set` clears the
 seed the same way.
