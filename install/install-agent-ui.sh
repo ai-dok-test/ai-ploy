@@ -374,6 +374,7 @@ log "CA trust"
 API_HOST=$(printf '%s' "$API" | sed -E 's#^https?://([^/:]+).*#\1#')
 CA_HOST=$(printf '%s' "$API_HOST" | sed -E 's#^api\.#ca.#')
 CA_URL="http://${CA_HOST}/root.crt"
+DOMAIN="${API_HOST#api.}"
 mkdir -p "$SECRETS_DIR"
 chmod 0700 "$SECRETS_DIR"
 curl -fsSL --max-time 15 "$CA_URL" -o "$SECRETS_DIR/ca.crt" \
@@ -474,6 +475,37 @@ chmod 0600 "$ENV_FILE"
 info "$ENV_FILE written (0600 root): OPENCODE_PASSWORD, AIPLOY_AGENTUI_BASIC, AIPLOY_PRESET=$PRESET"
 unset PW BASIC EXISTING_PW
 
+# --- aiployd-Konfiguration: das Gate muss laufen ---
+# Die drei Start-up-Keys der Agent-UI stehen in /etc/aiploy/config.yaml.
+# Sie fehlen in einer frischen Installation (der Default ist "aus": ein
+# Upgrade von aiployd darf keine neue oeffentliche Hostname erzeugen).
+# Ein vorhandener Wert wird NICHT ueberschrieben — der Operator hat ihn
+# bewusst gesetzt; der Installer meldet einen Widerspruch und bricht ab.
+log "aiployd-Konfiguration"
+AIPLOYD_CONFIG=/etc/aiploy/config.yaml
+GATE_LISTEN=127.0.0.1:8083
+UPSTREAM=127.0.0.1:4097
+AGENT_HOST="opencode.${DOMAIN}"
+[ -f "$AIPLOYD_CONFIG" ] || die "the aiployd configuration $AIPLOYD_CONFIG is missing — the agent-UI installer runs on an installed hosting host"
+aiploy_set_config() { # aiploy_set_config KEY VALUE
+  local key="$1" want="$2" have
+  have=$(sed -n "s/^[[:space:]]*${key}:[[:space:]]*//p" "$AIPLOYD_CONFIG" | head -n 1 | sed 's/[[:space:]]*$//')
+  if [ -n "$have" ]; then
+    if [ "$have" = "$want" ]; then
+      info "$key: $have (unveraendert)"
+    else
+      die "$key steht in $AIPLOYD_CONFIG auf '$have', der Installer braucht '$want' — bitte den Wert anpassen und den Installer erneut laufen lassen"
+    fi
+    return 0
+  fi
+  printf '%s: %s\n' "$key" "$want" >> "$AIPLOYD_CONFIG"
+  info "$key: $want (in $AIPLOYD_CONFIG ergaenzt)"
+}
+aiploy_set_config agent_ui_listen "$GATE_LISTEN"
+aiploy_set_config agent_ui_upstream "$UPSTREAM"
+aiploy_set_config agent_ui_host "$AGENT_HOST"
+info "aiployd neu starten, damit das Gate und die Route aktiv werden: systemctl restart aiployd"
+
 # --- compose-Datei ablegen ---
 mkdir -p "$COMPOSE_DIR"
 install -m 0644 "$AIPLOY_VERIFY_DIR/agent-ui-compose.yaml" "$COMPOSE_FILE"
@@ -549,7 +581,6 @@ info "the container answers on http://$LISTEN_ADDR/api/info"
 
 # --- Marker-Datei für die Firewall-Ausnahme ---
 log "Marker-Datei"
-DOMAIN="${API_HOST#api.}"
 case "$API_HOST" in
   api.*) ;;
   *) warn "the API host '$API_HOST' does not follow the api.<domain> scheme — the agent-ui host must match aiployd's agent_ui_host setting" ;;
@@ -570,10 +601,11 @@ info "$CONF_FILE written (0600 root): subnet=$AGENT_SUBNET, enabled=1"
 log "Caddy"
 if [ -f "$CADDY_DROPIN" ] && grep -q 'EnvironmentFile=-/etc/aiploy/agent-ui.env' "$CADDY_DROPIN"; then
   info "the Caddy drop-in $CADDY_DROPIN already contains 'EnvironmentFile=-/etc/aiploy/agent-ui.env'"
+  info "Caddy needs a RESTART (the environment is read at the start, a reload does not re-read it): systemctl restart caddy"
 else
-  warn "the Caddy drop-in $CADDY_DROPIN does not contain 'EnvironmentFile=-/etc/aiploy/agent-ui.env' — add this line under [Service] and reload Caddy:"
+  warn "the Caddy drop-in $CADDY_DROPIN does not contain 'EnvironmentFile=-/etc/aiploy/agent-ui.env' — add this line under [Service] and restart Caddy:"
   printf '   [Service]\n   EnvironmentFile=-/etc/aiploy/agent-ui.env\n' >&2
-  printf '   systemctl reload caddy   (oder: systemctl restart caddy)\n' >&2
+  printf '   systemctl restart caddy   (ein Reload liest die Umgebung nicht neu)\n' >&2
 fi
 
 echo
@@ -581,3 +613,4 @@ echo "Done. Die Agent-UI ist erreichbar unter:"
 echo "   https://opencode.$DOMAIN"
 echo "   (Caddy injiziert den Basic-Header; der Browser kennt nur das TOTP-Gate)"
 echo "   Firewall-Ausnahme: subnet=$AGENT_SUBNET (aktiviert über $CONF_FILE)"
+echo "   Noch zu tun: systemctl restart aiployd && systemctl restart caddy"

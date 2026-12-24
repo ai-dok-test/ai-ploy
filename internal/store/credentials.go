@@ -38,6 +38,34 @@ func (s *Store) SetCredential(scope, kind, name, value string) error {
 	return err
 }
 
+// SetCredentialIfAbsent stores a credential encrypted (AES-GCM, master
+// key) ONLY when no row exists yet. It reports whether the row was
+// written.
+//
+// The conditional write is atomic (one INSERT with a NOT EXISTS guard),
+// not a read-then-write: two processes (the dashboard's sign-in and the
+// gate of the agent-UI) must not be able to enroll two different seeds
+// for the same account — the second would break the authenticator of the
+// first.
+func (s *Store) SetCredentialIfAbsent(scope, kind, name, value string) (bool, error) {
+	enc, err := s.encrypt(value)
+	if err != nil {
+		return false, err
+	}
+	res, err := s.db.Exec(`INSERT INTO credentials(scope, kind, name, value_enc, updated_at) SELECT ?,?,?,?,?
+		WHERE NOT EXISTS(SELECT 1 FROM credentials WHERE scope=? AND kind=? AND name=?)`,
+		scope, kind, name, enc, time.Now().UTC().Format(time.RFC3339),
+		scope, kind, name)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
 // Credential returns the decrypted value; ok is false when none is stored.
 func (s *Store) Credential(scope, kind, name string) (value string, ok bool, err error) {
 	var enc []byte

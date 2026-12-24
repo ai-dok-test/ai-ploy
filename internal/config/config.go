@@ -178,8 +178,15 @@ const (
 // a start-up setting: an empty value switches the dashboard off.
 const DefaultDashboardListen = "127.0.0.1:8082"
 
-// The defaults of the agent-UI (docs/plan/agent-ui.md §6.1): the gate
-// listens on 8083, the OpenCode container publishes 4097 on the loopback.
+// DefaultAgentUIListen and DefaultAgentUIUpstream are the values of the
+// agent-UI (docs/plan/agent-ui.md §6.1): the gate listens on 8083, the
+// OpenCode container publishes 4097 on the loopback.
+//
+// The DEFAULT of agent_ui_listen is EMPTY — the agent-UI is OFF until the
+// installer writes the key. An installation that only upgrades aiployd
+// must not get a new public hostname (opencode.<domain>) and must not
+// lose a project that is called "opencode" (the name is reserved for the
+// platform site) — the agent-UI is switched on explicitly.
 const (
 	DefaultAgentUIListen   = "127.0.0.1:8083"
 	DefaultAgentUIUpstream = "127.0.0.1:4097"
@@ -224,7 +231,7 @@ func Defaults() Config {
 		GitHubAPIURL: "https://api.github.com",
 
 		DashboardListen:        DefaultDashboardListen,
-		AgentUIListen:          DefaultAgentUIListen,
+		AgentUIListen:          "",
 		AgentUIUpstream:        DefaultAgentUIUpstream,
 		ReconcileIntervalSec:   DefaultReconcileIntervalSec,
 		PortRefreshIntervalSec: DefaultPortRefreshIntervalSec,
@@ -814,10 +821,12 @@ func (c Config) CertTTL() time.Duration {
 func (c Config) EgressAllowPrivateEnabled() bool { return c.EgressAllowPrivate == "true" }
 
 // AgentUIHostname returns the hostname of the agent-UI web UI: the
-// configured agent_ui_host, or opencode.<domain> when it is not set.
+// configured agent_ui_host, or opencode.<domain> when it is not set. A
+// trailing dot is removed (the browser sends the origin without it — the
+// Origin check would otherwise refuse every write).
 func (c Config) AgentUIHostname() string {
-	if strings.TrimSpace(c.AgentUIHost) != "" {
-		return strings.TrimSpace(c.AgentUIHost)
+	if h := strings.TrimSpace(c.AgentUIHost); h != "" {
+		return strings.TrimSuffix(h, ".")
 	}
 	return DefaultAgentUIHostPrefix + "." + c.Domain
 }

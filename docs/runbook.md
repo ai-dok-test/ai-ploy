@@ -639,6 +639,17 @@ Two passwords are involved:
   ```
   The file stays 0600 root; the password appears in no output.
 
+Two properties of the shared account are worth knowing:
+
+- **One TOTP seed, one replay guard.** The dashboard and the gate use the
+  same seed (one encrypted credential). A code that was accepted on one
+  surface cannot be used on the other within the same 30-second step —
+  wait for the next code.
+- **The enrollment never overwrites.** If a seed is already enrolled, the
+  enrollment page of the other surface refuses to replace it (the
+  authenticator of the operator would break). The explicit replacement
+  happens on the account page of the dashboard.
+
 ### Restart
 
 ```bash

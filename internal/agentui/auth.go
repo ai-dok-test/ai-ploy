@@ -67,9 +67,13 @@ func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 		// account itself — it points to the dashboard.
 		s.plainError(w, r, http.StatusServiceUnavailable, "Kein Konto vorhanden",
 			"Es ist noch kein Operator-Konto eingerichtet. Bitte richten Sie das Dashboard auf dem Host ein (aiployd operator setup-code).")
-	case errors.Is(err, dashboard.ErrInvalidCredentials), errors.Is(err, dashboard.ErrAccountLocked), errors.Is(err, dashboard.ErrBusy):
+	case errors.Is(err, dashboard.ErrInvalidCredentials), errors.Is(err, dashboard.ErrAccountLocked):
 		s.audit("agent_ui.login_failed", http.StatusUnauthorized, ip)
 		s.retryLoginForm(w, r, loginFailedMessage)
+	case errors.Is(err, dashboard.ErrBusy):
+		// The argon2id concurrency gate is momentarily saturated — that is
+		// not a wrong password.
+		s.plainError(w, r, http.StatusServiceUnavailable, "Bitte warten", "Zu viele Anmeldungen gleichzeitig — bitte erneut versuchen.")
 	default:
 		s.plainError(w, r, http.StatusInternalServerError, "Interner Fehler", "Bitte erneut versuchen.")
 	}
@@ -104,7 +108,10 @@ func (s *Server) startPending(w http.ResponseWriter, row store.DashboardOperator
 		p.candidateKey = "pend:" + id
 		s.cands.put(p.candidateKey, seed)
 	}
-	s.pending.putWithID(id, p)
+	// The seeds of abandoned logins are dropped with them.
+	for _, key := range s.pending.putWithID(id, p) {
+		s.cands.drop(key)
+	}
 	setPendingCookie(w, id)
 	if enrolled {
 		return PathLoginTOTP, nil
@@ -117,7 +124,10 @@ func (s *Server) startPending(w http.ResponseWriter, row store.DashboardOperator
 // source address: the pending state is bound to the address that verified
 // the password (a cookie copied elsewhere must not complete the sign-in).
 func (s *Server) pendingFor(r *http.Request) (pendingLogin, bool) {
-	p, ok := s.pending.get(pendingFrom(r))
+	p, ok, stale := s.pending.get(pendingFrom(r))
+	if stale != "" {
+		s.cands.drop(stale)
+	}
 	if !ok {
 		return pendingLogin{}, false
 	}
@@ -130,8 +140,10 @@ func (s *Server) pendingFor(r *http.Request) (pendingLogin, bool) {
 
 // dropPending removes the pending login and its candidate seed.
 func (s *Server) dropPending(id string) {
-	if p, ok := s.pending.get(id); ok && p.candidateKey != "" {
+	if p, ok, stale := s.pending.get(id); ok && p.candidateKey != "" {
 		s.cands.drop(p.candidateKey)
+	} else if stale != "" {
+		s.cands.drop(stale)
 	}
 	s.pending.drop(id)
 }
@@ -249,9 +261,14 @@ func (s *Server) totpSetupSubmit(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, PathLogin, http.StatusSeeOther)
 		return
 	}
-	if err := s.accounts().ActivateTOTP(seed, r.PostForm.Get("code")); err != nil {
+	// The enrollment writes the seed ONLY when none exists yet: the
+	// dashboard shares this credential, and the authenticator of the
+	// operator must not be broken by a parallel sign-in on the other
+	// surface.
+	written, aerr := s.accounts().ActivateTOTPIfUnenrolled(seed, r.PostForm.Get("code"))
+	if aerr != nil {
 		s.audit("agent_ui.totp_failed", http.StatusUnauthorized, ip)
-		if errors.Is(err, dashboard.ErrAccountLocked) || errors.Is(err, dashboard.ErrTOTPInvalid) {
+		if errors.Is(aerr, dashboard.ErrAccountLocked) || errors.Is(aerr, dashboard.ErrTOTPInvalid) {
 			tok, terr := randomToken()
 			if terr != nil {
 				s.plainError(w, r, http.StatusInternalServerError, "Interner Fehler", "Bitte erneut versuchen.")
@@ -270,6 +287,13 @@ func (s *Server) totpSetupSubmit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.plainError(w, r, http.StatusInternalServerError, "Interner Fehler", "Bitte erneut versuchen.")
+		return
+	}
+	if !written {
+		// A seed was enrolled in the meantime (on the dashboard): the
+		// operator signs in with the current seed.
+		s.dropPending(pendingFrom(r))
+		http.Redirect(w, r, PathLogin, http.StatusSeeOther)
 		return
 	}
 	row, exists, err := s.accounts().OperatorRow()

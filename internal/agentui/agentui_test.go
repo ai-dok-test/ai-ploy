@@ -42,6 +42,10 @@ type testEnv struct {
 	// testSeed is the enrolled seed of the tests (the tests enroll it
 	// directly, so the seed is known).
 	testSeed string
+	// pending and cands are the server-side states of the gate (the
+	// tests inspect them).
+	pending *pendingStore
+	cands   *candidateStore
 }
 
 // newTestEnv builds the gate with two account instances over one store:
@@ -79,6 +83,8 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("New: %v", err)
 	}
 	env.srv = srv
+	env.pending = srv.pending
+	env.cands = srv.cands
 	return env
 }
 

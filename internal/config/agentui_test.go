@@ -15,8 +15,13 @@ func TestAgentUIKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if cfg.AgentUIListen != DefaultAgentUIListen {
-		t.Errorf("agent_ui_listen = %q, want %q", cfg.AgentUIListen, DefaultAgentUIListen)
+	// The agent-UI is OFF by default: an installation that only upgrades
+	// aiployd must not get a new public hostname.
+	if cfg.AgentUIListen != "" {
+		t.Errorf("agent_ui_listen = %q, want empty (the agent-UI is off by default)", cfg.AgentUIListen)
+	}
+	if cfg.AgentUIEnabled() {
+		t.Error("the agent-UI must be off by default")
 	}
 	if cfg.AgentUIUpstream != DefaultAgentUIUpstream {
 		t.Errorf("agent_ui_upstream = %q, want %q", cfg.AgentUIUpstream, DefaultAgentUIUpstream)
@@ -24,8 +29,14 @@ func TestAgentUIKeys(t *testing.T) {
 	if got := cfg.AgentUIHostname(); got != "opencode.test.local" {
 		t.Errorf("agent_ui_host = %q, want opencode.test.local", got)
 	}
+
+	// The installer switches it on.
+	cfg, err = Load(writeConfig(t, base+"agent_ui_listen: 127.0.0.1:8083\n"))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
 	if !cfg.AgentUIEnabled() {
-		t.Error("the agent-UI must be enabled by default")
+		t.Error("a configured agent_ui_listen must switch the agent-UI on")
 	}
 
 	// An empty agent_ui_listen switches the whole agent-UI off (no gate,

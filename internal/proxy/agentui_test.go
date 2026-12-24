@@ -38,6 +38,7 @@ func TestRenderAgentUIRoute(t *testing.T) {
 		"forward_auth 127.0.0.1:8083",
 		"uri /__aiploy/auth",
 		"reverse_proxy 127.0.0.1:4097",
+		"reverse_proxy 127.0.0.1:8083",
 		"header_up Authorization \"Basic {env.AIPLOY_AGENTUI_BASIC}\"",
 		"header_up X-Real-IP {remote_host}",
 		"header_up X-Aiploy-Client-Serial {http.request.tls.client.serial}",
@@ -47,6 +48,11 @@ func TestRenderAgentUIRoute(t *testing.T) {
 		if !strings.Contains(block, want) {
 			t.Errorf("the agent-UI site block misses %q\n%s", want, block)
 		}
+	}
+	// The cookies of the gate must not reach the container: the session
+	// cookie IS the credential.
+	if !strings.Contains(block, "header_up Cookie \"__Host-opencode_") {
+		t.Errorf("the agent-UI site block must strip the cookies of the gate\n%s", block)
 	}
 	// The access is a password + TOTP gate, never a client certificate.
 	if strings.Contains(block, "client_auth") {

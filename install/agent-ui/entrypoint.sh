@@ -76,7 +76,7 @@ require_writable() {
     rm -f "$d/.aiploy-write-probe" 2>/dev/null || true
   done
 }
-require_writable "$HOME/.local/share/opencode" "$HOME/.config/opencode" "$AI_STATE_DIR"
+require_writable "$HOME/.local/share/opencode" "$HOME/.config/opencode" "$AI_STATE_DIR" /workspace
 
 # Die Client-Config wird in den beschreibbaren Bereich kopiert: das
 # Secrets-Volume ist read-only gemountet, das Client-Zertifikat entsteht

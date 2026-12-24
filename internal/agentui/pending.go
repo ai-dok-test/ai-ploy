@@ -34,37 +34,45 @@ func newPendingStore() *pendingStore {
 	return &pendingStore{entries: map[string]pendingLogin{}}
 }
 
-// putWithID stores a pending login under a known id. Abandoned entries are
-// swept opportunistically.
-func (p *pendingStore) putWithID(id string, e pendingLogin) {
+// putWithID stores a pending login under a known id. Abandoned entries
+// are swept opportunistically; the candidate seeds of the swept entries
+// are returned, so that the caller can drop them (a seed of an expired
+// login must not stay in memory forever).
+func (p *pendingStore) putWithID(id string, e pendingLogin) []string {
 	p.mu.Lock()
 	now := time.Now()
+	var stale []string
 	for k, v := range p.entries {
 		if now.After(v.expires) {
 			delete(p.entries, k)
+			if v.candidateKey != "" {
+				stale = append(stale, v.candidateKey)
+			}
 		}
 	}
 	p.entries[id] = e
 	p.mu.Unlock()
+	return stale
 }
 
 // get returns the pending login of an id (false when it is unknown or
-// expired).
-func (p *pendingStore) get(id string) (pendingLogin, bool) {
+// expired). The candidate seed of an expired entry is returned as well,
+// so that the caller can drop it.
+func (p *pendingStore) get(id string) (pendingLogin, bool, string) {
 	if id == "" {
-		return pendingLogin{}, false
+		return pendingLogin{}, false, ""
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.entries[id]
 	if !ok {
-		return pendingLogin{}, false
+		return pendingLogin{}, false, ""
 	}
 	if time.Now().After(e.expires) {
 		delete(p.entries, id)
-		return pendingLogin{}, false
+		return pendingLogin{}, false, e.candidateKey
 	}
-	return e, true
+	return e, true, ""
 }
 
 // drop removes a pending login.

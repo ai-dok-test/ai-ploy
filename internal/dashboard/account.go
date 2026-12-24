@@ -655,9 +655,10 @@ func (a *Accounts) Logout(id string) error {
 	return a.st.RevokeDashboardSession(store.HashToken(id), a.scope)
 }
 
-// RevokeAll ends every session of the account except the current one — of
-// this instance's scope only ("log out everywhere" on the dashboard does
-// not end the sessions of the agent-UI gate and the other way round).
+// RevokeAll ends every session of the account — of this instance's scope
+// only ("log out everywhere" on the dashboard does not end the sessions
+// of the agent-UI gate and the other way round). The current session is
+// ended as well: the caller decides whether it keeps working.
 func (a *Accounts) RevokeAll() error {
 	_, err := a.st.RevokeDashboardSessions(operatorRowID, "", a.scope)
 	return err

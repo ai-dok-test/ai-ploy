@@ -244,9 +244,13 @@ func (s *Server) totpSetupSubmit(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
-	if err := s.accounts().ActivateTOTP(seed, r.PostForm.Get("code")); err != nil {
+	// The enrollment writes the seed ONLY when none exists yet: the gate
+	// of the agent-UI shares this credential, and a second surface must
+	// not overwrite the seed the operator has already scanned.
+	written, aerr := s.accounts().ActivateTOTPIfUnenrolled(seed, r.PostForm.Get("code"))
+	if aerr != nil {
 		s.audit("dashboard.totp_failed", http.StatusUnauthorized, ip)
-		if errors.Is(err, ErrAccountLocked) || errors.Is(err, ErrTOTPInvalid) {
+		if errors.Is(aerr, ErrAccountLocked) || errors.Is(aerr, ErrTOTPInvalid) {
 			tok, terr := randomToken()
 			if terr != nil {
 				s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
@@ -263,6 +267,13 @@ func (s *Server) totpSetupSubmit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.plainError(w, r, 500, "Interner Fehler", "Bitte erneut versuchen.")
+		return
+	}
+	if !written {
+		// A seed was enrolled in the meantime (the gate of the agent-UI
+		// shares the account): the operator signs in with the current seed.
+		dropPending(id)
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
 	sess, err := s.accounts().FinishLogin(row, p.ip, p.passwordHash)

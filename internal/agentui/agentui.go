@@ -142,7 +142,11 @@ func (s *Server) register() {
 	s.mux.HandleFunc("POST "+PathLoginTOTPSe, s.totpSetupSubmit)
 	s.mux.HandleFunc("GET "+PathLogout, s.logoutForm)
 	s.mux.HandleFunc("POST "+PathLogout, s.logoutSubmit)
-	s.mux.HandleFunc("GET "+PathAuth, s.authEndpoint)
+	// The forward_auth endpoint is registered for every method: Caddy asks
+	// with a GET today, but a change of the block (for example the
+	// expanded form with the original method) must not break the gate
+	// with a 404 or 403.
+	s.mux.HandleFunc(PathAuth, s.authEndpoint)
 	s.mux.HandleFunc("GET "+PathStatic, s.staticHandler)
 	s.mux.HandleFunc("/", s.notFound)
 }
@@ -203,16 +207,32 @@ func (s *Server) pipeline(next http.Handler) http.Handler {
 		// The session of the gate: its own scope, so a dashboard session
 		// is not a session here.
 		if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
-			if sess, serr := s.accounts().Lookup(c.Value); serr == nil {
+			sess, serr := s.accounts().Lookup(c.Value)
+			switch {
+			case serr == nil:
 				r = r.WithContext(withSession(r.Context(), sess))
-			} else {
+			case errors.Is(serr, dashboard.ErrSession):
 				// Unknown, revoked, idle or expired: the cookie is
 				// forgotten, the request runs unauthenticated.
 				deleteCookie(w, sessionCookie)
+			case errors.Is(serr, dashboard.ErrNoAccount):
+				// The account vanished (a purge): unauthenticated, but
+				// the cookie is not deleted (the store may recover).
+			default:
+				// A database error must NOT end the session of the
+				// operator: the request fails with 500, the cookie
+				// stays. A transient busy database would otherwise sign
+				// the operator out on every busy moment.
+				s.plainError(w, r, http.StatusInternalServerError, "Interner Fehler", "Bitte erneut versuchen.")
+				return
 			}
 		}
 
-		if stateChanging(r) && !s.preState(w, r) {
+		// The forward_auth endpoint of Caddy is always a GET and carries
+		// no form: it must not be held up by the CSRF check (the check
+		// would answer 403 for a POST — harmless today, fatal if the
+		// Caddy block ever asks for the original method).
+		if r.URL.Path != PathAuth && stateChanging(r) && !s.preState(w, r) {
 			return // 400/403 already written
 		}
 		next.ServeHTTP(w, r)
@@ -448,10 +468,15 @@ func setPreSessionCSRF(w http.ResponseWriter, r *http.Request, name, token strin
 	if c, err := r.Cookie(name); err == nil {
 		if v := c.Value; v != "" {
 			if i := strings.IndexByte(v, '-'); i > 0 {
-				if issued, perr := strconv.ParseInt(v[:i], 10, 64); perr == nil &&
-					time.Since(time.Unix(issued, 0)) < csrfGraceSeconds*time.Second {
-					setCSRFCookie(w, name, v)
-					return v[i+1:]
+				// The grace period counts from the ISSUE time: a token
+				// with a timestamp in the future is refused (the client
+				// must not be able to pin its own token).
+				if issued, perr := strconv.ParseInt(v[:i], 10, 64); perr == nil {
+					age := time.Since(time.Unix(issued, 0))
+					if age >= 0 && age < csrfGraceSeconds*time.Second {
+						setCSRFCookie(w, name, v)
+						return v[i+1:]
+					}
 				}
 			}
 		}

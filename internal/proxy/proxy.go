@@ -63,6 +63,14 @@ const agentUIAuthPath = agentUIGatePrefix + "/auth"
 // browser never sees it (Caddy overwrites the header of the request).
 const agentUIBasicEnv = "AIPLOY_AGENTUI_BASIC"
 
+// agentUICookieStrip is the regular expression that removes the cookies
+// of the gate from the request that goes to the OpenCode container. The
+// session cookie IS the credential (the database keeps only its SHA-256):
+// the third-party container must not receive it — it would be a session
+// that bypasses the password and the TOTP for everyone who can read the
+// request headers of the container.
+const agentUICookieStrip = `__Host-opencode_(session|pending|csrf_login|csrf_totp|csrf_totp_setup)=[^;\s]*`
+
 // platformHosts returns the hosts the platform itself serves. An
 // environment route with one of these hosts is skipped by Render: a
 // project name reserved since phase D (e.g. "ai-ploy") must not shadow a
@@ -188,6 +196,9 @@ func RenderGeneration(cfg config.Config, routes []Route, generation string) stri
 			b.WriteString("\thandle {\n")
 			b.WriteString("\t\tforward_auth " + r.GateUpstream + " {\n")
 			b.WriteString("\t\t\turi " + agentUIAuthPath + "\n")
+			// The source address of the subrequest is stamped here as
+			// well: the gate trusts X-Real-IP (audit, rate limit).
+			b.WriteString("\t\t\theader_up X-Real-IP {remote_host}\n")
 			b.WriteString("\t\t}\n")
 			b.WriteString("\t\treverse_proxy " + r.Upstream + " {\n")
 			b.WriteString("\t\t\theader_up X-Aiploy-Client-Serial {http.request.tls.client.serial}\n")
@@ -199,6 +210,11 @@ func RenderGeneration(cfg config.Config, routes []Route, generation string) stri
 				b.WriteString("\t\t\theader_up -X-Aiploy-Proxy-Generation\n")
 			}
 			b.WriteString("\t\t\theader_up Authorization \"Basic {env." + agentUIBasicEnv + "}\"\n")
+			// The cookies of the gate are the credential of the session:
+			// the container must not receive them. The header_up form with
+			// a regular expression removes them from the Cookie header
+			// (Caddy replaces every match).
+			b.WriteString("\t\t\theader_up Cookie \"" + agentUICookieStrip + "\" \"\"\n")
 			b.WriteString("\t\t}\n")
 			b.WriteString("\t}\n")
 			b.WriteString("}\n\n")
@@ -558,9 +574,11 @@ func VerifyAgentUIRendered(caddyfile string, cfg config.Config) error {
 		return fmt.Errorf("the agent-UI site block carries a client_auth block; the sign-in is password + TOTP, not a client certificate — re-render the proxy configuration")
 	}
 	for _, want := range []string{
+		"@gate path " + agentUIGatePrefix + "/*",
 		"forward_auth " + cfg.AgentUIListen,
 		"uri " + agentUIAuthPath,
 		"reverse_proxy " + cfg.AgentUIUpstream,
+		"reverse_proxy " + cfg.AgentUIListen,
 		"header_up Authorization \"Basic {env." + agentUIBasicEnv + "}\"",
 		"header_up X-Aiploy-Client-Serial {http.request.tls.client.serial}",
 		"header_up X-Aiploy-Client-Fingerprint {http.request.tls.client.fingerprint}",

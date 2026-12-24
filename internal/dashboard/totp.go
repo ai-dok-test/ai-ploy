@@ -216,6 +216,40 @@ func (a *Accounts) ActivateTOTP(secretB32, code string) error {
 	return a.saveTOTP(totpRecord{Secret: secretB32, LastStep: step})
 }
 
+// ActivateTOTPIfUnenrolled proves possession of a candidate seed and
+// persists it ONLY when no seed is enrolled yet. It reports false when a
+// seed exists (the enrollment of another surface won the race).
+//
+// The dashboard and the gate of the agent-UI share ONE seed (one
+// credential row). Without the conditional write, a sign-in that opened
+// the enrollment page before the other surface enrolled a seed would
+// overwrite it — and the authenticator of the operator would stop
+// working. The explicit "replace the authenticator" of the account page
+// keeps the unconditional ActivateTOTP.
+func (a *Accounts) ActivateTOTPIfUnenrolled(secretB32, code string) (bool, error) {
+	now := a.clock()
+	if a.lock.locked(now) {
+		return false, ErrAccountLocked
+	}
+	totpMu.Lock()
+	defer totpMu.Unlock()
+	step, valid := matchTOTPStep(secretB32, normalizeTOTPCode(code), now, -1)
+	if !valid {
+		a.lock.recordFailure(now)
+		return false, ErrTOTPInvalid
+	}
+	rec := totpRecord{Secret: secretB32, LastStep: step}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return false, err
+	}
+	written, err := a.st.SetCredentialIfAbsent(store.CredentialScopePlatform, store.CredentialKindDashboardTOTP, "operator", string(b))
+	if err != nil {
+		return false, err
+	}
+	return written, nil
+}
+
 // Candidate seeds kept in memory until activation (never persisted, never
 // logged). Keys are pending-login ids or "sess:<session id>".
 var (
