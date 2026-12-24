@@ -66,15 +66,16 @@ jobs:
           for f in aiployd-amd64 aiployd-arm64 aiploy-amd64 aiploy-arm64; do
             sha256sum -c "$f.sha256"
           done
-          for f in SHA256SUMS install-host.sh install-agent.sh; do
+          for f in SHA256SUMS install-host.sh install-agent.sh install-agent-ui.sh; do
             test -s "$f.minisig" || { echo "::error::$f.minisig missing"; exit 1; }
           done
           test -s install-host.sh
           test -s install-agent.sh
+          test -s install-agent-ui.sh
       - name: Verify signatures against pinned public keys
         run: |
           fail=0
-          for f in SHA256SUMS install-host.sh install-agent.sh; do
+          for f in SHA256SUMS install-host.sh install-agent.sh install-agent-ui.sh; do
             ok=""
             while IFS= read -r key; do
               case "$key" in RW*) ;;
