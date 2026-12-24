@@ -13,6 +13,17 @@ import (
 	"aiploy/internal/store"
 )
 
+// expiredHint is the message of a form that was too old: the CSRF token
+// of the form no longer matches the cookie (the page was loaded before a
+// reset of the account or before a restart of the gate). The form is
+// rendered anew — the operator only has to try again.
+func expiredHint(r *http.Request) string {
+	if r.URL.Query().Get("expired") == "1" {
+		return "Die Anmeldung ist abgelaufen — bitte erneut versuchen."
+	}
+	return ""
+}
+
 // loginFailedMessage is the one generic message of a refused sign-in:
 // an unknown name, a wrong password and a locked account are
 // indistinguishable (nothing can be enumerated).
@@ -38,7 +49,7 @@ func (s *Server) loginForm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok = setPreSessionCSRF(w, r, csrfCookieFor(PathLogin), tok)
-	s.render(w, r, "login.html", http.StatusOK, pageData{CSRF: tok})
+	s.render(w, r, "login.html", http.StatusOK, pageData{CSRF: tok, Message: expiredHint(r)})
 }
 
 // loginSubmit verifies the password (step 1). It creates NO session: with
@@ -161,7 +172,7 @@ func (s *Server) totpForm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok = setPreSessionCSRF(w, r, csrfCookieFor(PathLoginTOTP), tok)
-	s.render(w, r, "login-totp.html", http.StatusOK, pageData{CSRF: tok})
+	s.render(w, r, "login-totp.html", http.StatusOK, pageData{CSRF: tok, Message: expiredHint(r)})
 }
 
 // retryTOTPForm re-renders the TOTP form with a rotated CSRF token.
@@ -240,7 +251,7 @@ func (s *Server) totpSetupForm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.render(w, r, "login-totp-setup.html", http.StatusOK, pageData{
-		CSRF: tok, TOTPSecret: seed, TOTPURI: uri, TOTPQR: qr,
+		CSRF: tok, Message: expiredHint(r), TOTPSecret: seed, TOTPURI: uri, TOTPQR: qr,
 	})
 }
 

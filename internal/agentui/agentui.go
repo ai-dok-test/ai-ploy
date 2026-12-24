@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"html/template"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -240,12 +241,13 @@ func (s *Server) pipeline(next http.Handler) http.Handler {
 }
 
 // preState runs the checks every state-changing request must pass: the
-// body must parse, the CSRF token must match and the Origin must be the
-// origin of the gate.
+// body must parse, the Origin must be the origin of the gate and the
+// CSRF token must match.
 //
-// The pre-session forms (the sign-in, the TOTP step, the enrollment) carry
-// their own CSRF cookie; every other state-changing request (the logout)
-// uses the CSRF token of the session.
+// The Origin comes first: a request from a foreign origin is refused with
+// 403 in every case (nothing about the token is disclosed). The CSRF
+// check answers with the page again (see csrfExpired) — a form that is
+// older than the token must not lock the operator out.
 func (s *Server) preState(w http.ResponseWriter, r *http.Request) bool {
 	if err := r.ParseForm(); err != nil {
 		var tooLarge *http.MaxBytesError
@@ -256,11 +258,15 @@ func (s *Server) preState(w http.ResponseWriter, r *http.Request) bool {
 		}
 		return false
 	}
+	if !s.checkOrigin(w, r) {
+		return false
+	}
 	want := ""
 	if name := csrfCookieFor(r.URL.Path); name != "" {
 		c, err := r.Cookie(name)
 		if err != nil || c.Value == "" {
-			s.plainError(w, r, http.StatusForbidden, "Zugriff verweigert", "CSRF-Token fehlt.")
+			log.Printf("agentui: CSRF refused on %s: the cookie %s is missing (no cookie sent?)", r.URL.Path, name)
+			s.csrfExpired(w, r)
 			return false
 		}
 		want = csrfTokenOf(c.Value)
@@ -269,17 +275,38 @@ func (s *Server) preState(w http.ResponseWriter, r *http.Request) bool {
 	} else {
 		// No session and no pre-session form: there is nothing to
 		// protect (the logout of a session that does not exist).
-		return s.checkOrigin(w, r)
+		return true
 	}
 	got := r.PostForm.Get("_csrf")
 	if got == "" {
 		got = r.Header.Get("X-CSRF-Token")
 	}
 	if got == "" || want == "" || subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
-		s.plainError(w, r, http.StatusForbidden, "Zugriff verweigert", "CSRF-Token ungültig.")
+		log.Printf("agentui: CSRF refused on %s: the submitted token does not match the cookie (%s: %d Zeichen uebermittelt, %d erwartet)", r.URL.Path, csrfCookieFor(r.URL.Path), len(got), len(want))
+		s.csrfExpired(w, r)
 		return false
 	}
-	return s.checkOrigin(w, r)
+	return true
+}
+
+// csrfExpired answers a refused CSRF check with the SAME page again: the
+// form is rendered anew with a fresh token (and a fresh cookie), so the
+// operator can simply try once more.
+//
+// The usual cause is a form that is older than the token: the page was
+// loaded before the account was reset (setup code) or before the gate was
+// restarted, and the token of the form no longer matches the cookie. A
+// bare error page would leave the operator stuck on a form that can never
+// succeed.
+func (s *Server) csrfExpired(w http.ResponseWriter, r *http.Request) {
+	target := PathLogin
+	switch r.URL.Path {
+	case PathLoginTOTP:
+		target = PathLoginTOTP
+	case PathLoginTOTPSe:
+		target = PathLoginTOTPSe
+	}
+	http.Redirect(w, r, target+"?expired=1", http.StatusSeeOther)
 }
 
 // checkOrigin enforces that the state-changing request was initiated by

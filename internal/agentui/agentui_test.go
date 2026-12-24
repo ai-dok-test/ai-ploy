@@ -552,10 +552,11 @@ func TestGateCSRF(t *testing.T) {
 	env.seedAccount()
 	c := env.start()
 
-	// Without the cookie.
+	// Without the cookie: the gate answers the page again (the form is
+	// rendered anew, the operator can simply try once more).
 	resp := c.post(PathLogin, url.Values{"username": {testUser}, "password": {testPassword}})
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("a form without the CSRF cookie must be refused with 403, got %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("a form without the CSRF cookie must be refused, got %d", resp.StatusCode)
 	}
 	resp.Body.Close()
 
@@ -563,8 +564,8 @@ func TestGateCSRF(t *testing.T) {
 	resp = c.get(PathLogin)
 	csrfOf(t, body(t, resp))
 	resp = c.post(PathLogin, url.Values{"_csrf": {"wrong-token"}, "username": {testUser}, "password": {testPassword}})
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("a wrong CSRF token must be refused with 403, got %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("a wrong CSRF token must be refused, got %d", resp.StatusCode)
 	}
 	resp.Body.Close()
 }
