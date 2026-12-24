@@ -19,7 +19,7 @@ optional dnsmasq). Between them only the HTTPS API — no SSH, no Docker socket.
 Hosting host (fresh Debian 13 / Ubuntu 24.04 machine):
 
 ```bash
-REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.5.0
+REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.6.0
 
 # Verify the installer itself before running it — in `curl | bash` mode a
 # self-check is impossible, so fetch, verify, then run (public key from the
@@ -56,7 +56,7 @@ puts the beta volume backups on a remote restic repository (credentials in
 Agent machine:
 
 ```bash
-REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.5.0
+REL=https://github.com/ai-dok-test/ai-ploy/releases/download/v0.6.0
 
 # Verify first (curl | bash cannot self-check), then run:
 curl -fsSLO "$REL/install-agent.sh" && curl -fsSLO "$REL/install-agent.sh.minisig"
@@ -133,12 +133,26 @@ aiployd operator set --user ops --password-file secret.pw   # non-interactive ac
 aiployd operator revoke-sessions                            # end every session
 ```
 
-The published release **v0.5.0 contains the dashboard** (projects, environments,
+The published release **v0.6.0 contains the agent-UI** (the web UI of the agent as a
+container on the hosting host, behind a gate with password + TOTP — optional, the
+agent machine stays and keeps working) and, since **v0.5.0**, the dashboard (projects, environments,
 production, settings, attached hosts, logs, audit, metrics) and the **phase E
 changes**: the dashboard sign-in is password + TOTP (no browser certificate, no
 PKCS#12 import — every device needs only the platform root), and an agent is set
 up in one step (token + enrollment token together, `aiploy mtls enroll` unchanged
 for machines).
+
+**v0.6.0 adds the agent-UI** (plan `docs/plan/agent-ui.md`, ADR 0004): OpenCode +
+OMOS run as a container on the hosting host, `https://opencode.<domain>` serves the
+web UI, and a gate in front of it asks for password + TOTP (the operator account of
+the dashboard, with its own session scope and its own lockout). The access of the
+agent itself stays the API — token **and** mTLS client certificate, no SSH, no
+Docker socket, no host filesystem. The container is hardened (uid 1000, read-only
+root filesystem, no capabilities, no host path), published on the loopback only and
+reaches the host over exactly one firewall exception
+(`10.99.0.0/24 → host:443`). The price of the variant — the machine boundary
+between agent and host collapses, a runtime escape is root on the host — is
+documented in ADR 0004 and the threat T13 of `docs/spec/06-sicherheit.md`.
 
 **v0.5.0 redraws the dashboard** (spec 07 §3.1, ADR 0003): a dark sidebar in both
 themes, cards instead of table rows, an indigo accent, and four interactions that
