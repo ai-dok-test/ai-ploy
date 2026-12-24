@@ -238,6 +238,13 @@ else
       *opencode*|*OpenCode*|*doctype*|*DOCTYPE*) ok "die WebUI liefert HTML" ;;
       *) bad "die WebUI liefert kein HTML: ${T:0:120}" ;;
     esac
+    # Die API-Aufrufe der Oberflaeche MUESSEN 200 liefern: antworten sie
+    # 401, fehlt der Basic-Header des OpenCode-Servers (die Variable in der
+    # Umgebung von Caddy) und die Oberflaeche zeigt statt des
+    # Anwendungsfensters ihre Pairing-Seite (LIVE-Befund test-03: das
+    # Schema 'Basic' stand doppelt im Header).
+    ACODE=$(code "$BASE/api/info")
+    expect "$ACODE" "200" "die API der WebUI antwortet mit 200 (der Basic-Header wird gesetzt)"
   else
     bad "mit der Sitzung antwortet die WebUI mit $C (want 200)"
   fi

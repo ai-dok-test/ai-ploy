@@ -719,9 +719,37 @@ else
   warn "kein systemctl — der Caddy-Neustart (fuer die EnvironmentFile) muss von Hand erfolgen"
 fi
 
+# --- aiployd neu starten: das Gate und die Route ---
+# Die drei Keys stehen jetzt in der Konfiguration, aber aiployd liest sie
+# nur beim Start. Ohne den Neustart gibt es kein Gate und keine Route —
+# die WebUI waere nicht erreichbar.
+log "aiployd"
+# Achtung: kein 'grep -q' in einer Pipeline — bei 'set -o pipefail' bricht
+# grep nach dem Treffer ab, das SIGPIPE macht die Pipeline fehlgeschlagen
+# und die Unit wuerde nicht erkannt.
+if command -v systemctl >/dev/null 2>&1 && [ "$(systemctl list-unit-files 2>/dev/null | grep -c '^aiployd\.service')" -gt 0 ]; then
+  if systemctl restart aiployd >/dev/null 2>&1; then
+    info "aiployd neu gestartet (Gate und Route aktiv)"
+  else
+    warn "aiployd konnte nicht neu gestartet werden — bitte 'systemctl restart aiployd' von Hand, sonst gibt es kein Gate und keine Route"
+  fi
+  # Das Gate muss antworten (die Anmeldeseite).
+  i=0
+  while [ "$i" -lt 20 ]; do
+    if curl -fsS --max-time 2 -o /dev/null "http://$GATE_LISTEN/__aiploy/login" 2>/dev/null; then
+      info "das Gate antwortet auf http://$GATE_LISTEN/__aiploy/login"
+      break
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+  [ "$i" -lt 20 ] || warn "das Gate antwortet nicht — bitte 'journalctl -u aiployd' pruefen"
+else
+  warn "kein aiployd.service gefunden — bitte 'systemctl restart aiployd' von Hand (das Gate und die Route sind Start-up-Einstellungen)"
+fi
+
 echo
 echo "Done. Die Agent-UI ist erreichbar unter:"
 echo "   https://opencode.$DOMAIN"
 echo "   (Caddy injiziert den Basic-Header; der Browser kennt nur das TOTP-Gate)"
 echo "   Firewall-Ausnahme: subnet=$AGENT_SUBNET (aktiviert über $CONF_FILE)"
-echo "   Noch zu tun: systemctl restart aiployd && systemctl restart caddy"
