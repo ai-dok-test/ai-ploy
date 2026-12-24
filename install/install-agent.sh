@@ -55,6 +55,25 @@
 #                          (default: $AIPLOY_PROVIDER_AUTH)
 #   --skip-opencode        skip the OpenCode installation
 #   --skip-omos            skip the OMOS installation
+#   --no-omos              skip the OMOS installation (alias of --skip-omos)
+#   --no-trust             do NOT put the platform root into the system trust
+#                          store (the default; the store entry of an earlier
+#                          run is removed and the bundle is rebuilt). Cannot
+#                          be combined with --trust-system.
+#   --omos-config PATH|URL ready-made oh-my-opencode-slim.json (a path or a
+#                          URL). It is placed as
+#                          ~/.config/opencode/oh-my-opencode-slim.json and
+#                          the OMOS installer is skipped.
+#   --opencode-version VER version that "opencode upgrade" moves to after
+#                          the installation (e.g. 0.14.3, latest)
+#   --dry-run              print what would be done, change nothing
+#   --uninstall            remove what this installer created (the client
+#                          configuration, the credentials, the aiploy binary,
+#                          the aiploy entries of the OpenCode configuration
+#                          and the platform root in the system trust store).
+#                          The OpenCode installation itself, Bun and the OMOS
+#                          configuration are KEPT — they belong to the
+#                          tools of the user, not to ai-ploy.
 #   --insecure-ca          skip the fingerprint check (tests only)
 #
 # Provider auth file format (--provider-auth):
@@ -64,6 +83,8 @@ set -euo pipefail
 API="" TOKEN="${AIPLOY_TOKEN:-}" TOKEN_EXPLICIT=0 CA_FP="" BINARY="${AIPLOY_BINARY:-}" RELEASE_URL="${AIPLOY_RELEASE_URL:-}" VERIFY_ONLY=0 ALLOW_UNSIGNED=0 RELEASE_VERSION="" ENROLL_TOKEN_FILE="" ENROLL_EXPLICIT=0 SETUP_FILE="" ENROLL_TMP="" TRUST_SYSTEM=0
 PRESET="openai" SKIP_OPENCODE=0 SKIP_OMOS=0 INSECURE_CA=0 BIN_DIR="${HOME}/.local/bin"
 PROVIDER_AUTH="${AIPLOY_PROVIDER_AUTH:-}" PROVIDER_AUTH_IMPORTED=0
+# New in this release (spec 05, parameter table of the agent installer).
+DRY=0 UNINSTALL=0 OMOS_CONFIG="" OPENCODE_VERSION="" NO_TRUST=0
 PROVIDER_AUTH_EXAMPLE='[{"id":"cred_aiploy_1","integrationID":"opencode","label":"aiploy","active":true,"value":{"type":"key","key":"<API-KEY>"}}]'
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -80,18 +101,51 @@ while [ $# -gt 0 ]; do
     --preset) PRESET="$2"; shift 2 ;;
     --enroll-token-file) ENROLL_TOKEN_FILE="$2"; ENROLL_EXPLICIT=1; shift 2 ;;
     --trust-system) TRUST_SYSTEM=1; shift ;;
+    --no-trust) NO_TRUST=1; shift ;;
     --provider-auth) PROVIDER_AUTH="$2"; shift 2 ;;
     --skip-opencode) SKIP_OPENCODE=1; shift ;;
     --skip-omos) SKIP_OMOS=1; shift ;;
+    --no-omos) SKIP_OMOS=1; shift ;;
+    --omos-config) OMOS_CONFIG="$2"; shift 2 ;;
+    --opencode-version) OPENCODE_VERSION="$2"; shift 2 ;;
+    --dry-run) DRY=1; shift ;;
+    --uninstall) UNINSTALL=1; shift ;;
     --insecure-ca) INSECURE_CA=1; shift ;;
     -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unbekannte Option: $1" >&2; exit 2 ;;
   esac
 done
 
+# --trust-system puts the platform root into the system trust store,
+# --no-trust keeps it out — the two contradict each other.
+if [ "$TRUST_SYSTEM" = 1 ] && [ "$NO_TRUST" = 1 ]; then
+  echo "--trust-system and --no-trust contradict each other — pass only one" >&2
+  exit 2
+fi
+if [ "$NO_TRUST" = 1 ]; then TRUST_SYSTEM=0; fi
+# --omos-config places a ready-made OMOS configuration, --no-omos/--skip-omos
+# skips OMOS entirely — the two contradict each other.
+if [ -n "$OMOS_CONFIG" ] && [ "$SKIP_OMOS" = 1 ]; then
+  echo "--omos-config and --no-omos (--skip-omos) contradict each other — pass only one" >&2
+  exit 2
+fi
+# The version of OpenCode ends up as an argument of "opencode upgrade":
+# only a version string is accepted (no spaces, no shell metacharacters).
+if [ -n "$OPENCODE_VERSION" ]; then
+  case "$OPENCODE_VERSION" in
+    *[!A-Za-z0-9._+-]*) echo "--opencode-version must be a version (e.g. 0.14.3 or latest), got: $OPENCODE_VERSION" >&2; exit 2 ;;
+  esac
+fi
+
 log()  { printf '\n== %s\n' "$*"; }
 info() { printf '   %s\n' "$*"; }
 die()  { printf 'FEHLER: %s\n' "$*" >&2; exit 1; }
+# plan TEXT — in a dry run the step is only printed and nothing is changed;
+# the function returns 1 so that the caller skips the change.
+plan() {
+  if [ "$DRY" = 1 ]; then printf '[dry-run] %s\n' "$*"; return 1; fi
+  return 0
+}
 SUDO=""
 [ "$(id -u)" -ne 0 ] && SUDO="sudo"
 
@@ -275,6 +329,67 @@ if [ "$VERIFY_ONLY" = 1 ]; then
   exit 0
 fi
 
+# --- Uninstall (before the API/token requirement: the removal needs neither) ---
+# Conservative by design: only what this installer created is removed. The
+# OpenCode installation itself, Bun, the OMOS configuration and every other
+# entry of the OpenCode configuration belong to the tools of the user and
+# stay untouched.
+if [ "$UNINSTALL" = 1 ]; then
+  echo "== Uninstalling the ai-ploy agent"
+  CFG_DIR="$HOME/.config/aiploy"
+  echo "The following is removed:"
+  # 1. The configuration of the client and its credentials (the token, the
+  #    CA, the client certificate of the mTLS enrollment).
+  for u_f in "$CFG_DIR/config.json" "$CFG_DIR/ca.crt" "$CFG_DIR/config.crt" "$CFG_DIR/config.key"; do
+    if [ -e "$u_f" ]; then rm -f "$u_f"; echo "   removed $u_f"; fi
+  done
+  if [ -d "$CFG_DIR" ] && rmdir "$CFG_DIR" 2>/dev/null; then
+    echo "   removed $CFG_DIR (was empty)"
+  fi
+  # 2. The client binary.
+  if [ -e "$BIN_DIR/aiploy" ]; then rm -f "$BIN_DIR/aiploy"; echo "   removed $BIN_DIR/aiploy"; fi
+  # 3. The MCP entry "aiploy" — ours; the other entries stay.
+  if command -v opencode >/dev/null 2>&1; then
+    if opencode mcp remove aiploy >/dev/null 2>&1; then
+      echo "   removed the MCP entry 'aiploy' from the OpenCode configuration"
+    else
+      echo "   note: the MCP entry 'aiploy' could not be removed automatically (opencode mcp remove aiploy)"
+    fi
+  fi
+  # 4. The block of AGENTS.md — only our marked block; the rest of the file
+  #    (the notes of the user, the blocks of other tools) stays.
+  if [ -f "$HOME/.config/opencode/AGENTS.md" ]; then
+    if grep -q '<!-- aiploy:begin -->' "$HOME/.config/opencode/AGENTS.md" 2>/dev/null; then
+      sed -i '/<!-- aiploy:begin -->/,/<!-- aiploy:end -->/d' "$HOME/.config/opencode/AGENTS.md"
+      echo "   removed the aiploy block from $HOME/.config/opencode/AGENTS.md (the rest of the file stays)"
+    fi
+  fi
+  # 5. The skill and the orchestrator append of ai-ploy (ours).
+  if [ -d "$HOME/.config/opencode/skills/aiploy" ]; then
+    rm -rf "$HOME/.config/opencode/skills/aiploy"
+    echo "   removed $HOME/.config/opencode/skills/aiploy"
+  fi
+  if [ -f "$HOME/.config/opencode/oh-my-opencode-slim/orchestrator_append.md" ]; then
+    rm -f "$HOME/.config/opencode/oh-my-opencode-slim/orchestrator_append.md"
+    echo "   removed $HOME/.config/opencode/oh-my-opencode-slim/orchestrator_append.md"
+  fi
+  # 6. The platform root in the system trust store (our file: aiploy.crt).
+  if [ -f /usr/local/share/ca-certificates/aiploy.crt ]; then
+    $SUDO rm -f /usr/local/share/ca-certificates/aiploy.crt
+    if $SUDO update-ca-certificates --fresh >/dev/null 2>&1; then
+      echo "   removed /usr/local/share/ca-certificates/aiploy.crt and rebuilt the system trust store"
+    else
+      echo "   removed /usr/local/share/ca-certificates/aiploy.crt — update-ca-certificates --fresh FAILED, run it by hand: sudo update-ca-certificates --fresh"
+    fi
+  fi
+  echo
+  echo "Kept (they belong to your tools, not to ai-ploy): the OpenCode installation,"
+  echo "Bun, the OMOS configuration (~/.config/opencode/oh-my-opencode-slim.json) and every"
+  echo "other entry of the OpenCode configuration. Remove them yourself if you want to."
+  echo "Uninstall complete."
+  exit 0
+fi
+
 # --- Setup file (phase E): token= / enroll_token= lines, mode 0600 ---
 if [ -n "$SETUP_FILE" ]; then
   [ -f "$SETUP_FILE" ] || { echo "--setup-file not found: $SETUP_FILE" >&2; exit 2; }
@@ -312,13 +427,20 @@ fi
 
 # --- Grundpakete ---
 log "Base packages"
-$SUDO apt-get update -qq
-$SUDO apt-get install -y -qq ca-certificates curl git jq minisign openssl python3 unzip >/dev/null
+if plan "apt: ca-certificates curl git jq minisign openssl python3 unzip"; then
+  $SUDO apt-get update -qq
+  $SUDO apt-get install -y -qq ca-certificates curl git jq minisign openssl python3 unzip >/dev/null
+fi
 
 # C2: with a release URL, verify manifest + signature before anything else is
 # installed, so a tampered release fails before side effects (OpenCode, OMOS).
+# A dry run downloads nothing.
 if [ -n "$RELEASE_URL" ]; then
-  aiploy_verify_manifest
+  if [ "$DRY" = 1 ]; then
+    info "[dry-run] the release at $RELEASE_URL would be verified (Minisign signature, manifest version, checksums)"
+  else
+    aiploy_verify_manifest
+  fi
 fi
 
 # --- OpenCode ---
@@ -327,11 +449,23 @@ if [ "$SKIP_OPENCODE" != 1 ]; then
   log "OpenCode"
   if command -v opencode >/dev/null 2>&1; then
     info "already present: $(opencode --version 2>/dev/null | head -1)"
-  else
+  elif plan "opencode: install (official installation script)"; then
     curl -fsSL https://opencode.ai/install | bash >/dev/null 2>&1 || curl -fsSL https://opencode.ai/install | bash
+    command -v opencode >/dev/null || die "opencode is not on PATH after installation (open a new shell if needed)"
+    info "$(opencode --version 2>/dev/null | head -1)"
   fi
-  command -v opencode >/dev/null || die "opencode is not on PATH after installation (open a new shell if needed)"
-  info "$(opencode --version 2>/dev/null | head -1)"
+  # --opencode-version: the version the installation moves to (spec 05,
+  # "Agent Machine", step 2: "with --opencode-version, run
+  # 'opencode upgrade <version>' afterwards").
+  if [ -n "$OPENCODE_VERSION" ]; then
+    if plan "opencode upgrade $OPENCODE_VERSION"; then
+      if opencode upgrade "$OPENCODE_VERSION" >/dev/null 2>&1; then
+        info "opencode moved to $OPENCODE_VERSION: $(opencode --version 2>/dev/null | head -1)"
+      else
+        die "opencode upgrade $OPENCODE_VERSION failed — check the output of 'opencode upgrade $OPENCODE_VERSION'"
+      fi
+    fi
+  fi
 fi
 
 # --- Provider auth (persistent credential in the OpenCode credential store) ---

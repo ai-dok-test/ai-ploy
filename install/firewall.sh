@@ -7,6 +7,12 @@
 # Umgebungsvariablen:
 #   AIPLOY_DNS_ADDR  address of the DNS resolver containers may reach (port 53).
 #                    host IP with bundled dnsmasq, otherwise the external resolver.
+#                    Must be an IPv4 LITERAL: the rules below are IPv4 rules.
+#                    An unusable value (an IPv6 resolver on an IPv6-preferring
+#                    host, a hostname, a CIDR) is reported on stderr and the
+#                    DNS exception is SKIPPED — the protection rules are applied
+#                    anyway. An IPv6 resolver is reached over IPv6 and is not
+#                    affected by these IPv4 rules.
 #   AIPLOY_AGENT_UI_CONF  path of the agent-UI marker file
 #                    (default /etc/aiploy/agent-ui.conf). The chain
 #                    AIPLOY-AGENT exists only when the file exists and is
@@ -86,6 +92,77 @@ valid_cidr() {
   return 0
 }
 
+# valid_ipv4 ADDR -> 0 when ADDR is a well-formed IPv4 literal (four octets
+# 0-255, no prefix), 1 otherwise. The resolver is written into an IPv4 rule:
+# iptables rejects an IPv6 literal in an IPv4 table ("Invalid argument"), the
+# rule then fails and — under set -e — aborts this script BEFORE the final
+# DROP. The chain would stay empty while the jumps in INPUT/DOCKER-USER
+# still point at it: the containers would reach the host, the LAN and
+# 169.254.169.254 (spec 06 §T3). A value that is not an IPv4 literal is
+# therefore never passed to iptables.
+valid_ipv4() {
+  vi_addr="$1"
+  case "$vi_addr" in
+    */*) return 1 ;;
+    *[!0-9.]*) return 1 ;;
+  esac
+  vi_ifs="$IFS"
+  set -f
+  IFS='.'
+  set -- $vi_addr
+  IFS="$vi_ifs"
+  set +f
+  [ $# -eq 4 ] || return 1
+  for vi_octet in "$@"; do
+    case "$vi_octet" in
+      0|[1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-5]) ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
+}
+
+# The resolver must be an IPv4 literal — every rule below is an IPv4 rule.
+# An unusable value (an IPv6 resolver on an IPv6-preferring host, a
+# hostname, a CIDR) is reported on stderr and the DNS exception is SKIPPED:
+# the script continues with the protection rules (the container network
+# stays protected) and the DNS exception is simply absent — the containers
+# then resolve over their own path, not over the host resolver.
+if [ -n "$DNS_ADDR" ]; then
+  if ! valid_ipv4 "$DNS_ADDR"; then
+    echo "aiploy-firewall: AIPLOY_DNS_ADDR='$DNS_ADDR' is not an IPv4 literal - the DNS exception is skipped (the protection rules are applied anyway)" >&2
+    DNS_ADDR=""
+  fi
+fi
+
+# Fail-closed: this script must never leave the container network
+# unprotected. The rules are appended to the chains; a rule that iptables
+# rejects aborts the script (set -e) and the chain would stay incomplete —
+# e.g. an EMPTY AIPLOY-INPUT while the jumps in INPUT/DOCKER-USER still
+# point at it (the containers would reach the host, the LAN and the
+# metadata endpoint).
+#
+# The trap on EXIT closes that gap: it appends the missing "-j DROP" to
+# AIPLOY-INPUT and the missing DROPs of the protected ranges to AIPLOY-FWD.
+# It is idempotent (a rule that is already there is not added twice) and it
+# never fails the script (the exit status of the script stays the original
+# one). The DROP stays the LAST rule of AIPLOY-INPUT in the normal case:
+# iptables is first-match, a DROP in front of the accepts would drop the
+# DNS and the conntrack of every container.
+firewall_fail_closed() {
+  fc_status=$?
+  set +e
+  ipt -C AIPLOY-INPUT -j DROP >/dev/null 2>&1 || ipt -A AIPLOY-INPUT -j DROP >/dev/null 2>&1
+  for fc_net in $LAN_NETS; do
+    ipt -C AIPLOY-FWD -d "$fc_net" -j DROP >/dev/null 2>&1 || ipt -A AIPLOY-FWD -d "$fc_net" -j DROP >/dev/null 2>&1
+  done
+  if [ "$fc_status" -ne 0 ]; then
+    echo "aiploy-firewall: the script aborted (status $fc_status) - the exit trap closed the protection chains (DROP)" >&2
+  fi
+  return 0
+}
+trap firewall_fail_closed EXIT
+
 # remove_agent_chain drops AIPLOY-AGENT completely (no rule, no jump). Both
 # calls are non-fatal: a missing chain is the normal case.
 remove_agent_chain() {
@@ -98,8 +175,14 @@ remove_agent_chain() {
 ipt -N AIPLOY-INPUT 2>/dev/null || ipt -F AIPLOY-INPUT
 ipt -A AIPLOY-INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 if [ -n "$DNS_ADDR" ]; then
-  ipt -A AIPLOY-INPUT -d "$DNS_ADDR" -p udp --dport 53 -j ACCEPT
-  ipt -A AIPLOY-INPUT -d "$DNS_ADDR" -p tcp --dport 53 -j ACCEPT
+  # The DNS exception is optional: a rejected rule must only warn, never
+  # abort the script (an abort would leave the chain without the final
+  # DROP — the exit trap closes that gap, but the script must not stop
+  # here either).
+  ipt -A AIPLOY-INPUT -d "$DNS_ADDR" -p udp --dport 53 -j ACCEPT 2>/dev/null || \
+    echo "aiploy-firewall: the DNS exception (udp/53) was rejected - the containers cannot use the host resolver" >&2
+  ipt -A AIPLOY-INPUT -d "$DNS_ADDR" -p tcp --dport 53 -j ACCEPT 2>/dev/null || \
+    echo "aiploy-firewall: the DNS exception (tcp/53) was rejected - the containers cannot use the host resolver" >&2
 fi
 # AIPLOY-AGENT: the one exception for the agent-UI. Exactly one rule: the
 # agent network may reach the host on TCP 443 (Caddy). The chain is flushed
@@ -153,8 +236,12 @@ ensure_jump INPUT AIPLOY-INPUT -s "$DOCKER_NETS"
 # there is no rule against other Docker networks here.
 ipt -N AIPLOY-FWD 2>/dev/null || ipt -F AIPLOY-FWD
 if [ -n "$DNS_ADDR" ]; then
-  ipt -A AIPLOY-FWD -d "$DNS_ADDR" -p udp --dport 53 -j ACCEPT
-  ipt -A AIPLOY-FWD -d "$DNS_ADDR" -p tcp --dport 53 -j ACCEPT
+  # Optional rules: a rejection warns, it never aborts the script (the
+  # protected ranges below must always be written).
+  ipt -A AIPLOY-FWD -d "$DNS_ADDR" -p udp --dport 53 -j ACCEPT 2>/dev/null || \
+    echo "aiploy-firewall: the DNS exception (udp/53) was rejected - the containers cannot use the host resolver" >&2
+  ipt -A AIPLOY-FWD -d "$DNS_ADDR" -p tcp --dport 53 -j ACCEPT 2>/dev/null || \
+    echo "aiploy-firewall: the DNS exception (tcp/53) was rejected - the containers cannot use the host resolver" >&2
 fi
 for net in $LAN_NETS; do
   ipt -A AIPLOY-FWD -d "$net" -j DROP

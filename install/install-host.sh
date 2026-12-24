@@ -82,10 +82,54 @@
 #                   account.
 #   --non-interactive no prompts (not needed in phase 1 anyway)
 #   --dry-run         print the plan only, change nothing (after prechecks)
+#   --force           allow a re-run that changes the domain or the modes
+#                   (exposure/tls_mode). Without it such a run aborts as
+#                   long as /etc/aiploy/config.yaml exists (spec 05,
+#                   "Idempotency, Upgrade, Uninstall"). The change is
+#                   applied and announced when --force is given.
+#   --upgrade         explicit upgrade run of an existing installation: the
+#                   database is backed up before the new binary is
+#                   installed, the migrations run when aiployd starts.
+#                   The tokens and the CA are preserved. Apart from the
+#                   database backup this is the normal re-run.
+#   --unattended      no interaction: the automatic security updates are
+#                   configured and enabled (unattended-upgrades) and the
+#                   basic firewall rules for the LAN are applied (80/tcp,
+#                   443/tcp, 53/udp and 53/tcp from the LAN of this host;
+#                   the rules are re-applied at every boot by a oneshot
+#                   unit). The rest of the installer never asks anything.
+#   --dns-upstream ADDR
+#                   upstream resolver: written as dns_addr (the resolver
+#                   the containers get and the DNS exception of the
+#                   firewall) and used as the upstream server of dnsmasq
+#                   in --dns install mode. Validated like --dns-addr (a
+#                   literal IPv4 or IPv6 address).
+#   --backup-repo REPO
+#                   restic repository (alias of --restic-repo); written as
+#                   backup_repo into /etc/aiploy/config.yaml.
+#   --backup-passphrase-file FILE
+#                   file with the passphrase of the restic repository; it
+#                   is installed as /etc/aiploy/restic-passphrase (0600
+#                   root) and used for every restic call. Without the
+#                   option the passphrase is generated.
+#   --selfcheck-repo URL
+#                   repository of the test project of the self-test (aiploy
+#                   selfcheck, spec 05 §10). The platform ships no built-in
+#                   test repository: without this option (or without
+#                   AIPLOY_SELFCHECK_REPO or the key selfcheck_repo of the
+#                   client configuration) the deployment part of the
+#                   self-test is skipped — that is not an error.
 set -euo pipefail
 
 DOMAIN="" DNS_MODE="external" BINARY="${AIPLOY_BINARY:-}" RELEASE_URL="${AIPLOY_RELEASE_URL:-}" EXPOSURE="lan" DRY=0 TLS_MODE="internal" ACME_EMAIL="" ALLOW_PUBLIC_CA=0 UNINSTALL=0 PURGE=0 VERIFY_ONLY=0 ALLOW_UNSIGNED=0 RELEASE_VERSION="" CA_ROOT_CERT="" CA_INTER_CERT="" CA_INTER_KEY="" MTLS_MODE="" MTLS_ENROLL_CIDRS="" MTLS_CERT_TTL_HOURS="" DNS_ADDR_OPT="" OPERATOR_USER="" OPERATOR_PASSWORD_FILE="" DASHBOARD_RESET=0
 RESTIC_REPO="/var/lib/aiploy/backups/restic" RESTIC_ENV_FILE="" OFFHOST_TARGET="" OFFHOST_SSH_KEY=""
+# New in this release (spec 05, parameter table and "Idempotency, Upgrade,
+# Uninstall"). The environment variables are the documented ones.
+FORCE=0 UPGRADE=0 UNATTENDED=0
+DNS_UPSTREAM="${AIPLOY_DNS_UPSTREAM:-}"
+RESTIC_REPO_OPT="" BACKUP_REPO_OPT="${AIPLOY_BACKUP_REPO:-}"
+BACKUP_PASSPHRASE_FILE=""
+SELFCHECK_REPO_OPT="${AIPLOY_SELFCHECK_REPO:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --domain) DOMAIN="$2"; shift 2 ;;
@@ -105,7 +149,7 @@ while [ $# -gt 0 ]; do
     --exposure) EXPOSURE="$2"; shift 2 ;;
     --tls) TLS_MODE="$2"; shift 2 ;;
     --acme-email) ACME_EMAIL="$2"; shift 2 ;;
-    --restic-repo) RESTIC_REPO="$2"; shift 2 ;;
+    --restic-repo) RESTIC_REPO_OPT="$2"; shift 2 ;;
     --restic-env-file) RESTIC_ENV_FILE="$2"; shift 2 ;;
     --offhost-target) OFFHOST_TARGET="$2"; shift 2 ;;
     --offhost-ssh-key) OFFHOST_SSH_KEY="$2"; shift 2 ;;
@@ -117,6 +161,13 @@ while [ $# -gt 0 ]; do
     --purge) PURGE=1; shift ;;
     --non-interactive) shift ;;
     --dry-run) DRY=1; shift ;;
+    --force) FORCE=1; shift ;;
+    --upgrade) UPGRADE=1; shift ;;
+    --unattended) UNATTENDED=1; shift ;;
+    --dns-upstream) DNS_UPSTREAM="$2"; shift 2 ;;
+    --backup-repo) BACKUP_REPO_OPT="$2"; shift 2 ;;
+    --backup-passphrase-file) BACKUP_PASSPHRASE_FILE="$2"; shift 2 ;;
+    --selfcheck-repo) SELFCHECK_REPO_OPT="$2"; shift 2 ;;
     -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unbekannte Option: $1" >&2; exit 2 ;;
   esac
@@ -130,6 +181,17 @@ done
 aiploy_cfg_get() {
   sed -n "s/^[[:space:]]*$1:[[:space:]]*//p" "$2" 2>/dev/null | head -n 1 \
     | sed -E "s/^\"([^\"]*)\"([[:space:]]+#.*)?$/\1/; s/^'([^']*)'([[:space:]]+#.*)?$/\1/; s/[[:space:]]+#.*$//"
+}
+# aiploy_addr_is_literal ADDR — 0 when ADDR is a literal IPv4 or IPv6
+# address, 1 otherwise. A hostname is never accepted: the value ends up in
+# an iptables rule (dns_addr) and in the resolver of the containers.
+aiploy_addr_is_literal() {
+  case "$1" in
+    ''|*[!0-9A-Fa-f:.]*) return 1 ;;
+    # contains ':' → IPv6 literal (hostnames cannot contain ':'); ip(8) parses it exactly
+    *:*) ip -6 route get "$1" >/dev/null 2>&1 && return 0; return 1 ;;
+    *) printf '%s' "$1" | grep -qE '^((25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])$' && return 0; return 1 ;;
+  esac
 }
 die() { printf 'FEHLER: %s\n' "$*" >&2; exit 1; }
 
@@ -173,17 +235,54 @@ if [ -n "$MTLS_CERT_TTL_HOURS" ]; then
   fi
 fi
 if [ -n "$DNS_ADDR_OPT" ]; then
-  DNS_ADDR_OK=0
-  case "$DNS_ADDR_OPT" in
-    *[!0-9A-Fa-f:.]*) DNS_ADDR_OK=0 ;;
-    # contains ':' → IPv6 literal (hostnames cannot contain ':'); ip(8) parses it exactly
-    *:*) ip -6 route get "$DNS_ADDR_OPT" >/dev/null 2>&1 && DNS_ADDR_OK=1 ;;
-    *) printf '%s' "$DNS_ADDR_OPT" | grep -qE '^((25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])$' && DNS_ADDR_OK=1 ;;
-  esac
-  if [ "$DNS_ADDR_OK" != 1 ]; then
+  if ! aiploy_addr_is_literal "$DNS_ADDR_OPT"; then
     echo "--dns-addr must be a literal IPv4 or IPv6 address (got: $DNS_ADDR_OPT)" >&2
     exit 2
   fi
+fi
+# --dns-upstream is validated exactly like --dns-addr: the value is written
+# as dns_addr (the resolver of the containers, the DNS exception of the
+# firewall) and as the upstream server of dnsmasq.
+if [ -n "$DNS_UPSTREAM" ]; then
+  if ! aiploy_addr_is_literal "$DNS_UPSTREAM"; then
+    echo "--dns-upstream must be a literal IPv4 or IPv6 address (got: $DNS_UPSTREAM)" >&2
+    exit 2
+  fi
+fi
+# --dns-addr and --dns-upstream write the same key (dns_addr): two
+# different values are a usage error, not a silent precedence.
+if [ -n "$DNS_ADDR_OPT" ] && [ -n "$DNS_UPSTREAM" ] && [ "$DNS_ADDR_OPT" != "$DNS_UPSTREAM" ]; then
+  echo "--dns-addr ('$DNS_ADDR_OPT') and --dns-upstream ('$DNS_UPSTREAM') write the same key (dns_addr) and differ — pass only one" >&2
+  exit 2
+fi
+# --backup-repo and --restic-repo are the same setting (backup_repo in the
+# configuration): two different values are a usage error.
+if [ -n "$RESTIC_REPO_OPT" ] && [ -n "$BACKUP_REPO_OPT" ] && [ "$RESTIC_REPO_OPT" != "$BACKUP_REPO_OPT" ]; then
+  echo "--restic-repo ('$RESTIC_REPO_OPT') and --backup-repo ('$BACKUP_REPO_OPT') write the same key (backup_repo) and differ — pass only one" >&2
+  exit 2
+fi
+if [ -n "$RESTIC_REPO_OPT" ]; then RESTIC_REPO="$RESTIC_REPO_OPT"; fi
+if [ -n "$BACKUP_REPO_OPT" ]; then RESTIC_REPO="$BACKUP_REPO_OPT"; fi
+# --backup-passphrase-file: a regular, readable and non-empty file. The
+# passphrase itself is never read into a variable, never an argument and
+# never printed — the file is only copied (0600) to
+# /etc/aiploy/restic-passphrase.
+if [ -n "$BACKUP_PASSPHRASE_FILE" ]; then
+  [ -f "$BACKUP_PASSPHRASE_FILE" ] || { echo "--backup-passphrase-file must be a regular file: $BACKUP_PASSPHRASE_FILE" >&2; exit 2; }
+  [ -r "$BACKUP_PASSPHRASE_FILE" ] || { echo "--backup-passphrase-file: file is not readable: $BACKUP_PASSPHRASE_FILE" >&2; exit 2; }
+  [ -s "$BACKUP_PASSPHRASE_FILE" ] || { echo "--backup-passphrase-file: the file is empty (a passphrase is needed)" >&2; exit 2; }
+  PP_MODE=$(stat -c '%a' "$BACKUP_PASSPHRASE_FILE")
+  if [ $(( 8#$PP_MODE & 8#077 )) -ne 0 ]; then
+    echo "WARNING: --backup-passphrase-file is readable for group/other (mode $PP_MODE) — it is copied to /etc/aiploy/restic-passphrase (0600); remove the source file afterwards." >&2
+  fi
+fi
+# --selfcheck-repo: the repository of the test project of the self-test.
+# It ends up in the configuration of the client and in the API call — no
+# whitespace, no empty value.
+if [ -n "$SELFCHECK_REPO_OPT" ]; then
+  case "$SELFCHECK_REPO_OPT" in
+    *[[:space:]]*) echo "--selfcheck-repo must not contain whitespace (got: $SELFCHECK_REPO_OPT)" >&2; exit 2 ;;
+  esac
 fi
 if [ -n "$MTLS_ENROLL_CIDRS" ]; then
   cidr_rest="$MTLS_ENROLL_CIDRS"
@@ -263,6 +362,18 @@ if [ "$UNINSTALL" = 1 ]; then
   iptables -F AIPLOY-FWD >/dev/null 2>&1 || true
   iptables -X AIPLOY-INPUT >/dev/null 2>&1 || true
   iptables -X AIPLOY-FWD >/dev/null 2>&1 || true
+  # The basic rules for the LAN (--unattended): the unit and the script
+  # are removed, the rules themselves are deleted from the INPUT chain.
+  systemctl disable --now aiploy-lan-firewall.service >/dev/null 2>&1 || true
+  if [ -f /etc/aiploy/lan-firewall.sh ]; then
+    lan_cidr=$(sed -n 's/^LAN_CIDR="\(.*\)"$/\1/p' /etc/aiploy/lan-firewall.sh | head -n 1)
+    if [ -n "$lan_cidr" ]; then
+      for lp in "tcp 80" "tcp 443" "udp 53" "tcp 53"; do
+        lp_proto=${lp% *}; lp_port=${lp#* }
+        iptables -D INPUT -s "$lan_cidr" -p "$lp_proto" --dport "$lp_port" -j ACCEPT >/dev/null 2>&1 || true
+      done
+    fi
+  fi
   systemctl disable --now aiploy-firewall.timer >/dev/null 2>&1 || true
   systemctl disable --now aiploy-state-backup.timer >/dev/null 2>&1 || true
   rm -f /etc/systemd/system/aiployd.service \
@@ -270,10 +381,11 @@ if [ "$UNINSTALL" = 1 ]; then
         /etc/systemd/system/aiploy-firewall.timer \
         /etc/systemd/system/aiploy-state-backup.service \
         /etc/systemd/system/aiploy-state-backup.timer \
+        /etc/systemd/system/aiploy-lan-firewall.service \
         /etc/systemd/system/caddy.service.d/aiploy.conf \
-        /usr/local/bin/aiployd \
+        /usr/local/bin/aiployd /usr/local/bin/aiploy \
         /etc/aiploy/config.yaml /etc/aiploy/firewall.sh /etc/aiploy/firewall.env \
-        /etc/aiploy/aiploy-state-backup.sh
+        /etc/aiploy/aiploy-state-backup.sh /etc/aiploy/lan-firewall.sh
   if [ -f /etc/dnsmasq.d/aiploy.conf ]; then
     rm -f /etc/dnsmasq.d/aiploy.conf
     systemctl disable --now dnsmasq >/dev/null 2>&1 || true
@@ -318,6 +430,23 @@ aiploy_workdir() {
 aiploy_cleanup() {
   if [ -n "${AIPLOY_WORK_DIR:-}" ]; then rm -rf "$AIPLOY_WORK_DIR"; fi
   if [ -n "${AIPLOY_VERIFY_DIR:-}" ]; then rm -rf "$AIPLOY_VERIFY_DIR"; fi
+  aiploy_hosts_remove
+}
+# A temporary entry in /etc/hosts: the self-test of the installation must
+# reach THIS host even when the DNS of the LAN does not know api.<domain>
+# yet. The line is marked and removed at the end of the run (also when the
+# run is interrupted) — only our own line is ever removed.
+AIPLOY_HOSTS_MARK="# ai-ploy installer (temporary)"
+aiploy_hosts_add() {
+  [ -n "${1:-}" ] || return 0
+  [ -f /etc/hosts ] || return 0
+  grep -qF "$AIPLOY_HOSTS_MARK" /etc/hosts 2>/dev/null && return 0
+  printf '127.0.0.1 %s %s\n' "$1" "$AIPLOY_HOSTS_MARK" >> /etc/hosts
+}
+aiploy_hosts_remove() {
+  [ -f /etc/hosts ] || return 0
+  grep -qF "$AIPLOY_HOSTS_MARK" /etc/hosts 2>/dev/null || return 0
+  sed -i "\| $AIPLOY_HOSTS_MARK\$|d" /etc/hosts 2>/dev/null || true
 }
 trap aiploy_cleanup EXIT
 trap 'aiploy_cleanup; exit 130' INT
@@ -430,6 +559,39 @@ aiploy_fetch() { # aiploy_fetch ASSET DEST — only download what the signed man
     || die "checksum mismatch for $asset (manifest: $want, downloaded: $got) — refusing"
 }
 
+# aiploy_install_client ARCH — installs the aiploy client (the CLI of the
+# platform) from the verified release. The client runs the self-test of the
+# installation (spec 05 §10), so the hosting host needs it too.
+#
+# A release without the client asset does NOT abort the installation: the
+# self-test is then skipped and the reason is reported.
+aiploy_install_client() {
+  local arch="$1" asset="aiploy-$arch"
+  aiploy_workdir
+  if [ "$AIPLOY_SIGNED" = 1 ]; then
+    if ! awk -v f="$asset" '$2 == f { found = 1 } END { exit found ? 0 : 1 }' "$AIPLOY_MANIFEST"; then
+      echo "WARNING: the release does not contain the aiploy client ($asset) — the self-test of the installation is skipped" >&2
+      return 0
+    fi
+    aiploy_fetch "$asset" "$AIPLOY_WORK_DIR/$asset"
+  else
+    if ! curl -fsSL "$RELEASE_URL/$asset" -o "$AIPLOY_WORK_DIR/$asset" 2>/dev/null; then
+      echo "WARNING: the aiploy client ($asset) is not in the release — the self-test of the installation is skipped" >&2
+      return 0
+    fi
+    if ! curl -fsSL "$RELEASE_URL/$asset.sha256" -o "$AIPLOY_WORK_DIR/$asset.sha256" 2>/dev/null \
+       || ! (cd "$AIPLOY_WORK_DIR" && sha256sum -c "$asset.sha256" >/dev/null 2>&1); then
+      echo "WARNING: the checksum of the aiploy client could not be verified — the client is not installed and the self-test is skipped" >&2
+      rm -f "$AIPLOY_WORK_DIR/$asset"
+      return 0
+    fi
+  fi
+  install -m 0755 "$AIPLOY_WORK_DIR/$asset" /usr/local/bin/aiploy
+  rm -f "$AIPLOY_WORK_DIR/$asset"
+  info "the aiploy client is installed (/usr/local/bin/aiploy) — it runs the self-test of the installation"
+  return 0
+}
+
 # --- Offline root CA (phase C1) -------------------------------------------
 # The host only ever receives root.crt, intermediate.crt and intermediate.key
 # (0640 root:caddy). The root key is not accepted by any option.
@@ -512,7 +674,7 @@ aiploy_verify_only() {
   if [ "$AIPLOY_SIGNED" = 1 ]; then
     # Everything an installation would fetch must be listed in the manifest —
     # an unlisted asset is a hard failure, checked before any download.
-    for req in "aiployd-$arch" firewall.sh aiploy-firewall.service aiploy-firewall.timer; do
+    for req in "aiployd-$arch" "aiploy-$arch" firewall.sh aiploy-firewall.service aiploy-firewall.timer; do
       awk -v f="$req" '$2 == f { found = 1 } END { exit found ? 0 : 1 }' "$AIPLOY_MANIFEST" \
         || die "required asset '$req' is not listed in the signed manifest — refusing (unlisted asset)"
     done
@@ -581,6 +743,51 @@ if [ "$TLS_MODE" = acme ] && [ -z "$ACME_EMAIL" ]; then
   echo "--tls acme verlangt --acme-email" >&2; exit 2
 fi
 
+# --- Idempotency: the domain and the modes may not change silently -------
+# (spec 05, "Idempotency, Upgrade, Uninstall": "A run with a different
+# domain or different modes aborts as long as /etc/aiploy/config.yaml
+# exists, unless --force is given".)
+#
+# The check runs BEFORE anything is changed — an abort leaves the
+# installation untouched. The compared values are the ones this run would
+# write: domain, exposure and tls_mode are recomputed from the options
+# (or from their defaults) on every run — they are explicitly NOT carried
+# over (spec 05, "Re-runs and configuration carry-over"). The operator
+# therefore repeats the values of the installation (or uses --force).
+#
+# aiploy-config-guard-begin (extracted verbatim by test/installer-options.sh)
+check_config_change() {
+  cc_cfg="${AIPLOY_TEST_EXISTING_CFG:-/etc/aiploy/config.yaml}"
+  [ -f "$cc_cfg" ] || return 0
+  cc_domain=$(aiploy_cfg_get domain "$cc_cfg")
+  cc_exposure=$(aiploy_cfg_get exposure "$cc_cfg")
+  cc_tls=$(aiploy_cfg_get tls_mode "$cc_cfg")
+  cc_diffs=""
+  if [ -n "$cc_domain" ] && [ "$cc_domain" != "$DOMAIN" ]; then
+    cc_diffs="domain: '$cc_domain' -> '$DOMAIN'"
+  fi
+  if [ -n "$cc_exposure" ] && [ "$cc_exposure" != "$EXPOSURE" ]; then
+    cc_diffs="${cc_diffs}${cc_diffs:+, }exposure: '$cc_exposure' -> '$EXPOSURE'"
+  fi
+  if [ -n "$cc_tls" ] && [ "$cc_tls" != "$TLS_MODE" ]; then
+    cc_diffs="${cc_diffs}${cc_diffs:+, }tls_mode: '$cc_tls' -> '$TLS_MODE'"
+  fi
+  [ -n "$cc_diffs" ] || return 0
+  if [ "$FORCE" != 1 ]; then
+    printf 'FEHLER: the existing installation differs from this run:\n' >&2
+    printf '  - %s\n' "$cc_diffs" >&2
+    printf 'A run with a different domain or different modes aborts as long as %s exists\n' "$cc_cfg" >&2
+    printf '(spec 05, "Idempotency, Upgrade, Uninstall"). Nothing was changed.\n' >&2
+    printf 'Re-run with the same values or with --force (the change is then applied).\n' >&2
+    exit 1
+  fi
+  printf 'NOTICE: --force: the configuration of the existing installation is changed:\n' >&2
+  printf '  - %s\n' "$cc_diffs" >&2
+  return 0
+}
+check_config_change
+# aiploy-config-guard-end
+
 [ "$(id -u)" -eq 0 ] || die "please run as root"
 
 # shellcheck disable=SC1091
@@ -602,6 +809,35 @@ is_remote_repo() {
   esac
 }
 
+# aiploy_lan_info — the LAN address of this host and its network.
+# The variables AIPLOY_LAN_IF, AIPLOY_LAN_IP and AIPLOY_LAN_CIDR are set.
+# The return code is 1 when the host has no usable IPv4 address on the
+# default route (a host without a LAN: the DNS service of the platform
+# must not be configured then — it would answer on every interface).
+#
+# The paths/values are overridable for the hermetic tests
+# (AIPLOY_TEST_LAN_IF / AIPLOY_TEST_LAN_IP / AIPLOY_TEST_LAN_CIDR). Not
+# part of the documented interface, never set it in production.
+aiploy_lan_info() {
+  AIPLOY_LAN_IF="${AIPLOY_TEST_LAN_IF:-}"
+  AIPLOY_LAN_IP="${AIPLOY_TEST_LAN_IP:-}"
+  AIPLOY_LAN_CIDR="${AIPLOY_TEST_LAN_CIDR:-}"
+  if [ -n "$AIPLOY_LAN_IF" ] && [ -n "$AIPLOY_LAN_IP" ]; then
+    [ -n "$AIPLOY_LAN_CIDR" ] || AIPLOY_LAN_CIDR="$AIPLOY_LAN_IP/32"
+    return 0
+  fi
+  local route
+  route=$(ip -4 route get 1.1.1.1 2>/dev/null | head -n 1) || route=""
+  [ -n "$route" ] || return 1
+  AIPLOY_LAN_IF=$(printf '%s\n' "$route" | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  AIPLOY_LAN_IP=$(printf '%s\n' "$route" | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
+  [ -n "$AIPLOY_LAN_IF" ] && [ -n "$AIPLOY_LAN_IP" ] || return 1
+  AIPLOY_LAN_CIDR=$(ip -4 addr show dev "$AIPLOY_LAN_IF" 2>/dev/null \
+    | awk -v ip="$AIPLOY_LAN_IP" '$1=="inet"{split($2,a,"/"); if(a[1]==ip){print $2; exit}}')
+  [ -n "$AIPLOY_LAN_CIDR" ] || return 1
+  return 0
+}
+
 log "Prechecks"
 for p in 80 443; do
   if ss -ltn "( sport = :$p )" 2>/dev/null | grep -q LISTEN; then
@@ -611,8 +847,30 @@ for p in 80 443; do
     fi
   fi
 done
-if [ "$DNS_MODE" = install ] && ss -ltn "( sport = :53 )" 2>/dev/null | grep -q LISTEN; then
-  info "port 53 is in use (systemd-resolved stub is fine, handled below)"
+# Port 53 must be free for the DNS service of the platform (spec 05 §1:
+# "ports 80 and 443 free (with --dns install also 53)"). Two occupants are
+# tolerated: the stub listener of systemd-resolved (127.0.0.53 — it is
+# switched off below) and an already running dnsmasq (the configuration of
+# an earlier installation is replaced and the service is restarted).
+# Everything else on port 53 is an abort — a DNS service that cannot bind
+# would silently answer on another interface or not at all.
+if [ "$DNS_MODE" = install ]; then
+  p53_bad=""
+  while IFS= read -r p53_line; do
+    [ -n "$p53_line" ] || continue
+    p53_addr=$(printf '%s\n' "$p53_line" | awk '{print $4}')
+    p53_proc=$(printf '%s\n' "$p53_line" | grep -o '("[^"]*"' | head -n 1 | tr -d '("')
+    case "$p53_addr" in
+      127.0.0.53:*) continue ;;
+    esac
+    if [ "$p53_proc" = dnsmasq ]; then continue; fi
+    p53_bad="${p53_bad}${p53_bad:+, }$p53_addr (${p53_proc:-unknown process})"
+  done <<EOF
+$(ss -ltnp "( sport = :53 )" 2>/dev/null | tail -n +2)
+EOF
+  if [ -n "$p53_bad" ]; then
+    die "port 53 is already in use by: $p53_bad — the DNS service of the platform cannot bind it. Stop that service (or disable it) and re-run the installer; nothing was changed."
+  fi
 fi
 FREE_GB=$(df --output=avail -BG / 2>/dev/null | tail -1 | tr -dc '0-9')
 [ "${FREE_GB:-0}" -ge 15 ] || die "not enough disk space (${FREE_GB}G free, at least 15G required)"
@@ -622,6 +880,101 @@ if plan "apt: Grundpakete"; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
   apt-get install -y -qq ca-certificates curl gnupg jq minisign openssl git iproute2 iptables ipset ssh restic >/dev/null
+fi
+
+# --- Unattended mode (--unattended) --------------------------------------
+# Interpretation (the spec is short here): the parameter table of spec 05
+# says "--unattended: automatic security updates, basic firewall rules"
+# and "What the Installer Does Not Do" says "No interference with existing
+# firewalls, except the described container rules and, with --unattended,
+# opening 80, 443 and 53 for the LAN".
+# The safe minimum is therefore:
+#   1. unattended-upgrades is installed, configured (the periodic APT
+#      update/upgrade runs are enabled) and enabled.
+#   2. The basic firewall rules for the LAN are applied: 80/tcp, 443/tcp,
+#      53/udp and 53/tcp are accepted from the LAN of this host. The rules
+#      are written idempotently into the INPUT chain and are re-applied at
+#      every boot by a oneshot unit (the container rules of the platform
+#      live in the firewall timer and are not touched here).
+# The rest of the installer never asks anything — it is non-interactive
+# anyway; --unattended documents that the run needs no answer at all.
+if [ "$UNATTENDED" = 1 ]; then
+  log "Unattended mode"
+  if plan "unattended-upgrades: install, configure and enable"; then
+    apt-get install -y -qq unattended-upgrades >/dev/null
+    install -d -m 0755 /etc/apt/apt.conf.d
+    cat > /etc/apt/apt.conf.d/20auto-upgrades <<'UPD'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+UPD
+    chmod 0644 /etc/apt/apt.conf.d/20auto-upgrades
+    # The origins (the security suite of the distribution) are configured
+    # by the package; a missing file is written with the standard content.
+    if [ ! -f /etc/apt/apt.conf.d/50unattended-upgrades ]; then
+      cat > /etc/apt/apt.conf.d/50unattended-upgrades <<'UPD'
+Unattended-Upgrade::Allowed-Origins {
+        "${distro_id}:${distro_codename}-security";
+};
+UPD
+      chmod 0644 /etc/apt/apt.conf.d/50unattended-upgrades
+    fi
+    systemctl enable unattended-upgrades.service >/dev/null 2>&1 || true
+    systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
+    info "automatic security updates configured and enabled (unattended-upgrades)"
+  else
+    info "[dry-run] unattended-upgrades would be installed, configured and enabled"
+  fi
+  if plan "firewall: basic rules for the LAN (80, 443, 53)"; then
+    if aiploy_lan_info; then
+      install -d -m 0755 /etc/aiploy
+      cat > /etc/aiploy/lan-firewall.sh <<LANFW
+#!/bin/sh
+# The basic firewall rules for the LAN of ai-ploy (installed by
+# install/install-host.sh with --unattended).
+#
+# The platform is reachable from the LAN on 80/tcp and 443/tcp, the DNS
+# service on 53/udp and 53/tcp. The rules are idempotent: an existing rule
+# is not written twice. The container rules of the platform itself are NOT
+# touched here — they live in /etc/aiploy/firewall.sh (aiploy-firewall.timer).
+set -eu
+LAN_CIDR="${AIPLOY_LAN_CIDR}"
+for lp in "tcp 80" "tcp 443" "udp 53" "tcp 53"; do
+  lp_proto="\${lp% *}"
+  lp_port="\${lp#* }"
+  iptables -w -C INPUT -s "\$LAN_CIDR" -p "\$lp_proto" --dport "\$lp_port" -j ACCEPT 2>/dev/null \\
+    || iptables -w -I INPUT 1 -s "\$LAN_CIDR" -p "\$lp_proto" --dport "\$lp_port" -j ACCEPT
+done
+exit 0
+LANFW
+      chmod 0755 /etc/aiploy/lan-firewall.sh
+      cat > /etc/systemd/system/aiploy-lan-firewall.service <<'LANUNIT'
+[Unit]
+Description=ai-ploy: basic firewall rules for the LAN
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/etc/aiploy/lan-firewall.sh
+
+[Install]
+WantedBy=multi-user.target
+LANUNIT
+      systemctl daemon-reload
+      systemctl enable aiploy-lan-firewall.service >/dev/null 2>&1 || true
+      if systemctl restart aiploy-lan-firewall.service 2>/dev/null; then
+        info "the basic rules for the LAN are applied (80/tcp, 443/tcp, 53/udp, 53/tcp from $AIPLOY_LAN_CIDR)"
+      else
+        die "the LAN firewall rules could not be applied (aiploy-lan-firewall.service) — see 'journalctl -u aiploy-lan-firewall' and fix the rules (iptables) before re-running the installer"
+      fi
+    else
+      echo "WARNING: no usable LAN address found on this host — the basic rules for the LAN are NOT applied (the platform is then not reachable from the LAN)." >&2
+    fi
+  else
+    info "[dry-run] the basic rules for the LAN would be applied and re-applied at every boot"
+  fi
 fi
 
 # C2: with a release URL, verify manifest + signature once, before anything
@@ -828,6 +1181,42 @@ info "$(caddy version)"
 # --- Verzeichnisse, Config, Binary ---
 log "aiployd"
 STATE_DIR=/var/lib/aiploy
+
+# --- Upgrade: the database is backed up before the new binary is installed
+# (spec 05, "Idempotency, Upgrade, Uninstall": "--upgrade: back up
+# database, install new binary, run migrations, restart service. Tokens and
+# CA are preserved."). Apart from the backup an upgrade is the normal
+# re-run: the new binary is installed, aiployd is restarted (the migrations
+# run at its start) and the tokens and the CA stay untouched.
+if [ "$UPGRADE" = 1 ]; then
+  log "Upgrade"
+  if [ -f "$STATE_DIR/aiploy.db" ]; then
+    if plan "database backup before the upgrade"; then
+      UP_DIR="$STATE_DIR/backups/upgrade-$(date -u +%Y%m%dT%H%M%SZ)"
+      mkdir -p "$UP_DIR"
+      # sqlite3 makes a consistent copy of a database in WAL mode; without
+      # it the files are copied as they are (the WAL belongs to the copy).
+      if ! command -v sqlite3 >/dev/null 2>&1; then
+        apt-get install -y -qq sqlite3 >/dev/null || true
+      fi
+      if command -v sqlite3 >/dev/null 2>&1 && sqlite3 "$STATE_DIR/aiploy.db" ".backup '$UP_DIR/aiploy.db'" 2>/dev/null; then
+        info "the database was backed up: $UP_DIR/aiploy.db"
+      else
+        cp -p "$STATE_DIR/aiploy.db" "$UP_DIR/" 2>/dev/null || true
+        cp -p "$STATE_DIR/aiploy.db-wal" "$UP_DIR/" 2>/dev/null || true
+        cp -p "$STATE_DIR/aiploy.db-shm" "$UP_DIR/" 2>/dev/null || true
+        echo "WARNING: the database was copied as a file (no consistent snapshot without sqlite3) — restore it with: sqlite3 $UP_DIR/aiploy.db '.backup $STATE_DIR/aiploy.db'" >&2
+      fi
+      chmod 0700 "$UP_DIR"
+      info "the tokens and the CA are preserved; the migrations run when aiployd starts"
+    else
+      info "[dry-run] the database would be backed up before the new binary is installed"
+    fi
+  else
+    info "no database found — nothing to back up (this run installs the platform from scratch)"
+  fi
+fi
+
 if plan "binary + config"; then
   mkdir -p "$STATE_DIR" /etc/aiploy "$PKI_DIR" /var/lib/aiploy/caddy /var/lib/aiploy/work /var/lib/aiploy/keys /var/lib/aiploy/logs
   # Install the offline CA (the preflight above already validated the files
@@ -867,15 +1256,24 @@ if plan "binary + config"; then
     fi
     install -m 0755 "$AIPLOY_WORK_DIR/aiployd-$ARCH" /usr/local/bin/aiployd
     rm -f "$AIPLOY_WORK_DIR/aiployd-$ARCH"
+    # The aiploy client (the CLI of the platform) is installed next to the
+    # daemon: the self-test of the installation runs with it (spec 05 §10).
+    # It comes from the same signed release as the daemon. A release
+    # without the client asset does NOT abort the installation — the
+    # self-test is then skipped and reported.
+    aiploy_install_client "$ARCH"
   else
     die "--binary or --release is required (phase 1: test mode with a local binary)"
   fi
   HOST_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
   DNS_ADDR=""
   if [ "$DNS_MODE" = install ]; then DNS_ADDR="${HOST_IP}"; else DNS_ADDR=$(awk '/nameserver/{print $2; exit}' /etc/resolv.conf); fi
-  # --dns-addr pins the resolver for the containers (config) and the firewall
-  # DNS exception (AIPLOY_DNS_ADDR in firewall.env reads it from the config):
-  # without it a re-run would recompute the value from /etc/resolv.conf.
+  # --dns-upstream is the upstream resolver: it is written as dns_addr (the
+  # resolver the containers get and the DNS exception of the firewall) and
+  # it is the upstream server of dnsmasq in --dns install mode.
+  # --dns-addr pins the same key and wins over the computed value (both
+  # options with different values are a usage error, see above).
+  if [ -n "$DNS_UPSTREAM" ]; then DNS_ADDR="$DNS_UPSTREAM"; fi
   if [ -n "$DNS_ADDR_OPT" ]; then DNS_ADDR="$DNS_ADDR_OPT"; fi
   # aiploy-config-block-begin (extracted verbatim by the hermetic tests)
   # (b) capture the previous configuration BEFORE it is overwritten.
@@ -993,8 +1391,18 @@ EOF
     chown root:root /etc/aiploy/restic.env
     chmod 0600 /etc/aiploy/restic.env
   fi
-  # Generate the restic passphrase (if missing) and initialize the repository
-  if [ ! -f /etc/aiploy/restic-passphrase ]; then
+  # The passphrase of the restic repository: the file of the operator
+  # (--backup-passphrase-file) or a generated one. The passphrase itself is
+  # never printed and never an argument — the file is only copied (0600).
+  if [ -n "$BACKUP_PASSPHRASE_FILE" ]; then
+    if [ "$BACKUP_PASSPHRASE_FILE" != /etc/aiploy/restic-passphrase ]; then
+      install -m 0600 -o root -g root "$BACKUP_PASSPHRASE_FILE" /etc/aiploy/restic-passphrase \
+        || die "cannot install the passphrase file $BACKUP_PASSPHRASE_FILE"
+    fi
+    chown root:root /etc/aiploy/restic-passphrase
+    chmod 0600 /etc/aiploy/restic-passphrase
+    info "the passphrase of the backup repository was taken from the given file (/etc/aiploy/restic-passphrase, 0600 root)"
+  elif [ ! -f /etc/aiploy/restic-passphrase ]; then
     (umask 077; openssl rand -hex 32 > /etc/aiploy/restic-passphrase)
   fi
   RESTIC_ENV_VARS=()
@@ -1092,7 +1500,15 @@ UNIT
 RuntimeDirectory=caddy
 RuntimeDirectoryMode=0755
 ExecStart=
-ExecStart=/usr/bin/caddy run --environ --config /var/lib/aiploy/caddy/Caddyfile
+# WITHOUT "--environ": caddy run --environ PRINTS the whole environment of
+# the process into the journal of the unit. The drop-in below feeds
+# /etc/aiploy/agent-ui.env into the service — it carries OPENCODE_PASSWORD
+# and AIPLOY_AGENTUI_BASIC (base64 of opencode:<password>). With --environ
+# every start of Caddy wrote the agent-UI password in cleartext into the
+# journal (secret leak, spec 06 T11). The variables stay in the environment
+# of the process (that is what the readiness check of
+# install/install-agent-ui.sh reads from /proc/<pid>/environ).
+ExecStart=/usr/bin/caddy run --config /var/lib/aiploy/caddy/Caddyfile
 ExecReload=
 ExecReload=/usr/bin/caddy reload --config /var/lib/aiploy/caddy/Caddyfile --force
 # Agent-UI (optional): the file is written by install/install-agent-ui.sh
@@ -1103,6 +1519,53 @@ DROPIN
 fi
 
 # --- Firewall (Container-Netzregeln) ---
+# aiploy-firewall-env-begin (extracted verbatim by the hermetic tests)
+# write_firewall_env — writes the environment file of the firewall unit.
+#
+# Only a VALIDATED IPv4 literal is written: the firewall rules are IPv4
+# rules and an IPv6 resolver makes iptables reject the DNS exception — with
+# it the whole rule set of the unit, i.e. the protection of the host. A
+# resolver that is not an IPv4 literal (an IPv6 resolver on an
+# IPv6-preferring host, a hostname) or a missing resolver therefore leaves
+# the file EMPTY: a stale resolver of an earlier installation must not
+# survive either.
+#
+# The function NEVER fails: the installer must not abort because of the
+# resolver (the resolver is not the reason for the installation).
+#
+# The paths are overridable for the hermetic tests (AIPLOY_TEST_FIREWALL_CFG
+# / AIPLOY_TEST_FIREWALL_ENV). Not part of the documented interface, never
+# set it in production; it exists for test/firewall-dns-test.sh.
+write_firewall_env() {
+  wfe_cfg="${AIPLOY_TEST_FIREWALL_CFG:-/etc/aiploy/config.yaml}"
+  wfe_env="${AIPLOY_TEST_FIREWALL_ENV:-/etc/aiploy/firewall.env}"
+  wfe_addr=$(aiploy_cfg_get dns_addr "$wfe_cfg" 2>/dev/null || true)
+  wfe_ok=0
+  # A dotted quad with four octets 0-255 (no prefix, no leading zeros) —
+  # the same shape that install/firewall.sh accepts (valid_ipv4).
+  if [ -n "$wfe_addr" ] && grep -qE '^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])$' <<< "$wfe_addr"; then
+    wfe_ok=1
+  fi
+  if [ "$wfe_ok" = 1 ]; then
+    if printf 'AIPLOY_DNS_ADDR=%s\n' "$wfe_addr" > "$wfe_env" 2>/dev/null; then
+      info "firewall: the DNS resolver $wfe_addr (IPv4) is allowed for the containers"
+      return 0
+    fi
+    info "firewall: the DNS exception could not be written to $wfe_env - the firewall runs without a DNS exception"
+  elif [ -n "$wfe_addr" ]; then
+    info "firewall: the resolver '$wfe_addr' is not an IPv4 literal - no DNS exception is written (an IPv6 resolver is reached over IPv6 and is not affected by the IPv4 firewall rules)"
+  else
+    info "firewall: no resolver configured - no DNS exception is written"
+  fi
+  # No usable resolver: the file is emptied, so that no stale resolver
+  # survives. A file that cannot be written is removed instead.
+  if ! printf '' > "$wfe_env" 2>/dev/null; then
+    rm -f "$wfe_env" 2>/dev/null || true
+  fi
+  return 0
+}
+# aiploy-firewall-env-end
+
 # Files come from the repo directory or (curl|bash mode) from the release.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
 FW_SH=""; FW_SERVICE=""; FW_TIMER=""
@@ -1130,14 +1593,26 @@ if [ -n "$FW_SH" ]; then
     install -m 0755 "$FW_SH" /etc/aiploy/firewall.sh
     install -m 0644 "$FW_SERVICE" /etc/systemd/system/aiploy-firewall.service 2>/dev/null || true
     install -m 0644 "$FW_TIMER" /etc/systemd/system/aiploy-firewall.timer 2>/dev/null || true
-    # Copy dns_addr into the firewall env
-    DNS_NOW=$(awk -F': ' '/^dns_addr:/{print $2}' /etc/aiploy/config.yaml 2>/dev/null || true)
-    [ -n "$DNS_NOW" ] && printf 'AIPLOY_DNS_ADDR=%s\n' "$DNS_NOW" > /etc/aiploy/firewall.env
+    # Copy dns_addr into the firewall env (validated: only an IPv4 literal
+    # may reach the IPv4 rules of the firewall).
+    write_firewall_env
     systemctl daemon-reload
     # The unit is RemainAfterExit=yes: enable --now alone would not apply a
     # changed script on a re-run, so every run restarts the service.
     systemctl enable aiploy-firewall.service aiploy-firewall.timer >/dev/null 2>&1 || true
-    systemctl restart aiploy-firewall.service 2>/dev/null || true
+    # The restart applies the container rules. A failed unit means the
+    # rules are NOT applied: the installer must not report success then
+    # (the operator would believe the network is protected while it is
+    # not). The reason is in the journal of the unit.
+    # aiploy-firewall-restart-begin (extracted verbatim by the hermetic tests)
+    if systemctl restart aiploy-firewall.service 2>/dev/null; then
+      info "firewall rules applied (aiploy-firewall.service restarted)"
+    else
+      die "the firewall unit aiploy-firewall.service failed - the container isolation rules are NOT applied. See 'journalctl -u aiploy-firewall' for the reason, fix it and re-run the installer (or: systemctl restart aiploy-firewall.service)"
+    fi
+    # aiploy-firewall-restart-end
+  else
+    info "[dry-run] aiploy-firewall.service would be restarted and the result checked - no rules are applied in a dry run"
   fi
 else
   info "firewall.sh found neither next to the script nor in the release — firewall rules are skipped (catch up for production)"
@@ -1191,11 +1666,31 @@ fi
 # --- DNS mode install (phase 1 basis; details in spec 05) ---
 if [ "$DNS_MODE" = install ]; then
   log "dnsmasq (install mode)"
-  if plan "dnsmasq"; then
+  # The path of the configuration is overridable for the hermetic tests
+  # (AIPLOY_TEST_DNSMASQ_CONF). Not part of the documented interface,
+  # never set it in production; it exists for test/installer-options.sh.
+  DNSMASQ_CONF="${AIPLOY_TEST_DNSMASQ_CONF:-/etc/dnsmasq.d/aiploy.conf}"
+  if plan "dnsmasq (LAN only)"; then
     apt-get install -y -qq dnsmasq >/dev/null
     HOST_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
+    # The upstream resolver: --dns-upstream wins, otherwise the resolver of
+    # the host (/etc/resolv.conf).
     UPSTREAM=$(awk '/nameserver/{print $2; exit}' /etc/resolv.conf)
-    cat > /etc/dnsmasq.d/aiploy.conf <<EOF
+    if [ -n "$DNS_UPSTREAM" ]; then UPSTREAM="$DNS_UPSTREAM"; fi
+    # The DNS service answers only on the LAN address of this host (and on
+    # the loopback for the host itself): port 53 is not open to the
+    # internet (spec 05 §5: "open port 53 only for the LAN"). Without a
+    # usable LAN address NO configuration is written — an unrestricted
+    # dnsmasq would answer on every interface.
+    if aiploy_lan_info; then
+      # aiploy-dnsmasq-conf-begin (extracted verbatim by test/installer-options.sh)
+      cat > "$DNSMASQ_CONF" <<EOF
+# ai-ploy: the DNS service of the platform. It answers only on the LAN
+# address of this host (and on the loopback for the host itself) — port 53
+# is not open to the internet (bind-interfaces prevents the wildcard bind).
+listen-address=${AIPLOY_LAN_IP}
+listen-address=127.0.0.1
+bind-interfaces
 address=/${DOMAIN}/${HOST_IP}
 address=/dev.${DOMAIN}/${HOST_IP}
 address=/prev.${DOMAIN}/${HOST_IP}
@@ -1203,6 +1698,14 @@ address=/beta.${DOMAIN}/${HOST_IP}
 server=${UPSTREAM}
 local-service
 EOF
+      # aiploy-dnsmasq-conf-end
+      info "the DNS service answers on $AIPLOY_LAN_IP (and on 127.0.0.1) — port 53 is not open to the internet"
+    else
+      echo "WARNING: this host has no usable LAN address — the dnsmasq configuration is NOT written." >&2
+      echo "         An unrestricted dnsmasq would answer on every interface (port 53 for the whole internet)." >&2
+      echo "         Fix the network of this host and re-run the installer with --dns install." >&2
+      rm -f "$DNSMASQ_CONF"
+    fi
     # Stub-Listener auf 127.0.0.53:53 abschalten (Debian + Ubuntu), sonst Konflikt mit dnsmasq.
     mkdir -p /etc/systemd/resolved.conf.d
     printf '[Resolve]\nDNSStubListener=no\n' > /etc/systemd/resolved.conf.d/aiploy-no-stub.conf
@@ -1210,7 +1713,16 @@ EOF
     systemctl enable dnsmasq >/dev/null 2>&1 || true
     # Restart, not enable --now: the package may already run dnsmasq with the
     # previous (empty) configuration, and --now would leave it in place.
-    systemctl restart dnsmasq || true
+    # The status is CHECKED: a dnsmasq that refuses to start must not be
+    # reported as a success (the DNS service of the platform would be
+    # missing without a word).
+    if systemctl restart dnsmasq; then
+      info "dnsmasq restarted (the DNS service of the platform is available)"
+    else
+      die "dnsmasq did not start — the DNS service of the platform is NOT available (see: journalctl -u dnsmasq). The configuration is $DNSMASQ_CONF"
+    fi
+  else
+    info "[dry-run] dnsmasq would be configured (LAN address only), restarted and the result checked"
   fi
 else
   info "DNS mode external: records for the router/external DNS:"
@@ -1422,6 +1934,88 @@ if [ -n "$OPERATOR_USER" ] || [ "$DASHBOARD_RESET" = 1 ]; then
   fi
 fi
 
+# --- Self-test (spec 05 §10) ----------------------------------------------
+# aiploy selfcheck checks the API, the identity, the health, the API over
+# HTTPS against the configured CA and — with a repository — the deployment
+# of a test project. The platform ships NO built-in test repository: the
+# repository is configured (--selfcheck-repo, AIPLOY_SELFCHECK_REPO or the
+# key selfcheck_repo of the client configuration). Without it the
+# deployment part is skipped — that is NOT an error (a missing repository
+# must never fail the installation).
+#
+# The function returns 1 when the self-test FAILED (the installer then ends
+# with an error, spec 05 §10) and 0 when it was green or had to be
+# skipped (no client, no token).
+aiploy_selfcheck() {
+  local sc_bin="" sc_repo="" sc_token="" sc_ca="" sc_api="" sc_cfg=""
+  # The client binary: installed by this run or already on the host.
+  for sc_cand in /usr/local/bin/aiploy "$HOME/.local/bin/aiploy"; do
+    if [ -x "$sc_cand" ]; then sc_bin="$sc_cand"; break; fi
+  done
+  if [ -z "$sc_bin" ] && command -v aiploy >/dev/null 2>&1; then sc_bin=$(command -v aiploy); fi
+  if [ -z "$sc_bin" ]; then
+    info "the self-test is skipped: no aiploy client on this host (the release without the client asset)"
+    return 0
+  fi
+  # The token: the operator token of the bootstrap file. It is gone when the
+  # tokens were rotated — the self-test cannot authenticate itself then.
+  sc_token=$(awk '/^operator:/{print $2; exit}' "$STATE_DIR/bootstrap-tokens.txt" 2>/dev/null) || sc_token=""
+  if [ -z "$sc_token" ]; then
+    info "the self-test is skipped: no operator token is available (the bootstrap tokens were rotated) — run it by hand: aiploy selfcheck"
+    return 0
+  fi
+  # The repository of the test project (--selfcheck-repo, the environment
+  # variable or the key of the client configuration).
+  sc_repo="$SELFCHECK_REPO_OPT"
+  if [ -z "$sc_repo" ] && [ -n "${AIPLOY_SELFCHECK_REPO:-}" ]; then sc_repo="$AIPLOY_SELFCHECK_REPO"; fi
+  if [ -z "$sc_repo" ] && [ -f "$HOME/.config/aiploy/config.json" ]; then
+    sc_repo=$(jq -r '.selfcheck_repo // empty' "$HOME/.config/aiploy/config.json" 2>/dev/null) || sc_repo=""
+  fi
+  if [ -z "$sc_repo" ]; then
+    sc_repo=$(aiploy_cfg_get selfcheck_repo /etc/aiploy/config.yaml 2>/dev/null) || sc_repo=""
+  fi
+  # The root certificate of the platform: the HTTPS check of the self-test
+  # verifies the served chain against it.
+  sc_ca=""
+  if [ "$CA_OFFLINE_EFF" = 1 ] && [ -f "$CA_DIR_CFG/root.crt" ]; then
+    sc_ca="$CA_DIR_CFG/root.crt"
+  elif [ -f /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt ]; then
+    sc_ca=/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt
+  fi
+  # The API URL: the public one (HTTPS, verified against the CA) — unless
+  # the API host requires a client certificate (mtls required). This host
+  # has no client certificate, so the handshake would be rejected; the
+  # loopback API is used then and the skipped part is reported.
+  if [ "$RESOLVED_MTLS_MODE" = required ]; then
+    sc_api="http://127.0.0.1:8080"
+    info "the self-test uses the loopback API: the API host requires a client certificate (mtls required) and this host has none — the HTTPS chain of the installation was verified with openssl s_client"
+  else
+    sc_api="https://api.${DOMAIN}"
+    aiploy_hosts_add "api.${DOMAIN}"
+  fi
+  # The configuration of the client: in the private work directory (0700),
+  # mode 0600. The token is in no argument and in no environment variable.
+  aiploy_workdir
+  sc_cfg="$AIPLOY_WORK_DIR/selfcheck.json"
+  if ! jq -n --arg api "$sc_api" --arg token "$sc_token" --arg ca "$sc_ca" --arg repo "$sc_repo" \
+       '{api:$api, token:$token} + (if $ca == "" then {} else {ca_file:$ca} end) + (if $repo == "" then {} else {selfcheck_repo:$repo} end)' \
+       > "$sc_cfg" 2>/dev/null; then
+    info "the self-test is skipped: the configuration of the client could not be written"
+    return 0
+  fi
+  chmod 0600 "$sc_cfg"
+  if [ -n "$sc_repo" ]; then
+    info "the self-test deploys the test project from $sc_repo"
+  else
+    info "the self-test runs WITHOUT the deployment part: no test repository is configured (--selfcheck-repo, AIPLOY_SELFCHECK_REPO or selfcheck_repo in the client configuration) — the platform ships no built-in test repository"
+  fi
+  if AIPLOY_CONFIG="$sc_cfg" "$sc_bin" selfcheck; then
+    info "the self-test of the installation is green (aiploy selfcheck)"
+    return 0
+  fi
+  return 1
+}
+
 log "Result"
 BOOTSTRAP="$STATE_DIR/bootstrap-tokens.txt"
 if [ -f "$BOOTSTRAP" ]; then
@@ -1560,6 +2154,22 @@ if [ "$DRY" = 0 ]; then
   else
     info "host line skipped: no root certificate was found to fingerprint (CA not created yet?)"
   fi
+fi
+
+# --- Self-test (spec 05 §10) ----------------------------------------------
+# The self-test runs at the END of the installation: the platform is
+# checked end to end (API, identity, health, the HTTPS URL against the
+# configured CA and — with a repository — the deployment of a test
+# project). A FAILED self-test ends the installation with an error and a
+# pointer to the log (spec 05 §10). A self-test that could not run at all
+# (no client, no token) is reported and does not fail the installation.
+log "Self-test (aiploy selfcheck)"
+if [ "$DRY" = 0 ]; then
+  if ! aiploy_selfcheck; then
+    die "the self-test of the installation failed (aiploy selfcheck) — the installation is NOT complete. See the log of the installation (/var/log/aiploy/install.log) and 'journalctl -u aiployd -f'"
+  fi
+else
+  info "[dry-run] aiploy selfcheck would run (API, identity, health, the HTTPS URL against the configured CA and — with a repository — the deployment of a test project)"
 fi
 
 info "Done. Logs: journalctl -u aiployd -f"
