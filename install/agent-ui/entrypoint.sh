@@ -166,6 +166,20 @@ fi
 if [ -f "${AI_CFG%.json}.crt" ] && [ -f "${AI_CFG%.json}.key" ]; then
   export AIPLOY_CLIENT_CERT="${AI_CFG%.json}.crt"
   export AIPLOY_CLIENT_KEY="${AI_CFG%.json}.key"
+  # Und in die Client-Config geschrieben: jeder Aufruf des Clients
+  # (MCP-Server, Handaufrufe) nutzt dann das Zertifikat — ohne dass die
+  # Umgebung weitergereicht werden muss.
+  if command -v jq >/dev/null 2>&1; then
+    if jq --arg c "$AIPLOY_CLIENT_CERT" --arg k "$AIPLOY_CLIENT_KEY" \
+         '. + {client_cert: $c, client_key: $k}' "$AI_CFG" > "$AI_CFG.tmp" 2>/dev/null; then
+      chmod 600 "$AI_CFG.tmp" 2>/dev/null || true
+      mv "$AI_CFG.tmp" "$AI_CFG"
+      log "Client-Config um das Zertifikat ergaenzt"
+    else
+      rm -f "$AI_CFG.tmp" 2>/dev/null || true
+      warn "die Client-Config konnte nicht um das Zertifikat ergaenzt werden"
+    fi
+  fi
 fi
 
 # --- Git-Zugang des Agenten (§4.4) ---

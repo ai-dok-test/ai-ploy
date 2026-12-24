@@ -152,7 +152,7 @@ else
   else
     bad "die API antwortet mit Zertifikat, aber ohne Token, mit $R (want 401)"
   fi
-  R=$(docker exec "$CONTAINER" sh -c "aiploy whoami" 2>&1 | tr -d '\r')
+  R=$(docker exec "$CONTAINER" sh -c "AIPLOY_CONFIG=/home/opencode/.local/share/opencode/aiploy/config.json aiploy whoami" 2>&1 | tr -d '\r')
   case "$R" in
     *agent*|*operator*|*"scope"*) ok "aiploy whoami im Container: $R" ;;
     *) bad "aiploy whoami im Container: $R" ;;

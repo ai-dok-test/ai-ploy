@@ -671,8 +671,9 @@ info "the container answers on http://$LISTEN_ADDR/api/info"
 # Hilfscontainer).
 if [ -n "$PROVIDER_AUTH" ] && [ -f "$SECRETS_DIR/provider-auth.json" ]; then
   MARKER=""
-  docker exec "$CONTAINER_NAME" sh -c 'cat /home/opencode/.local/share/opencode/aiploy/provider-auth.imported 2>/dev/null' > "$AIPLOY_WORK_DIR/marker" 2>/dev/null || true
-  [ -s "$AIPLOY_WORK_DIR/marker" ] && MARKER=1
+  if docker exec "$CONTAINER_NAME" sh -c 'test -f /home/opencode/.local/share/opencode/aiploy/provider-auth.imported' >/dev/null 2>&1; then
+    MARKER=1
+  fi
   if [ -n "$MARKER" ]; then
     docker run --rm --user 0:0 --entrypoint /bin/sh \
       -v "$VOL_NAME":/dst "$IMAGE_NAME" -c 'rm -f /dst/provider-auth.json' >/dev/null 2>&1 || true
