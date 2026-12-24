@@ -285,7 +285,10 @@ else
   info "uebersprungen (kein iptables auf diesem Host)"
 fi
 # Der Neustart von aiployd darf die Route nicht verlieren.
-if systemctl list-unit-files 2>/dev/null | grep -q '^aiployd.service'; then
+# Achtung: kein 'grep -q' in einer Pipeline — bei 'set -o pipefail' bricht
+# grep nach dem Treffer ab, das SIGPIPE macht die Pipeline fehlgeschlagen
+# und die Pruefung wuerde stillschweigend uebersprungen.
+if [ "$(systemctl list-unit-files 2>/dev/null | grep -c '^aiployd\.service')" -gt 0 ]; then
   systemctl restart aiployd
   sleep 3
   C=$(code "$BASE/__aiploy/login")
