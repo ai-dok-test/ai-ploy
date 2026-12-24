@@ -342,6 +342,72 @@ func TestDarkTokenBlocksAreIdenticalAndComplete(t *testing.T) {
 	}
 }
 
+// TestSidebarUsesOnlySidebarTokens: the sidebar is dark in both themes, so
+// its text may only come from the sidebar tokens. A surface token there —
+// the accent of the light surface — is unreadable on the dark background
+// (2.8:1, caught by the browser scan); the rules of the sidebar therefore
+// use --sidebar-* only, and a link-like button inside the sidebar is
+// covered by a sidebar rule of its own.
+func TestSidebarUsesOnlySidebarTokens(t *testing.T) {
+	raw, err := fs.ReadFile(assetsRoot, "static.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forbidden := []string{"--accent", "--accent-hover", "--accent-fg", "--text", "--text-muted", "--focus-ring", "--ring"}
+	// The rules of the sidebar, in the order of the file.
+	type rule struct {
+		selector string
+		body     string
+	}
+	var rules []rule
+	selector, body := "", ""
+	for _, line := range strings.Split(string(raw), "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" || strings.HasPrefix(s, "/*") || strings.HasPrefix(s, "*") {
+			continue
+		}
+		if strings.HasSuffix(s, "{") {
+			selector = strings.TrimSuffix(s, "{")
+			body = ""
+			continue
+		}
+		if s == "}" {
+			if selector != "" {
+				rules = append(rules, rule{selector: selector, body: body})
+			}
+			selector, body = "", ""
+			continue
+		}
+		if selector != "" {
+			body += " " + s
+		}
+	}
+	sidebarRules, linkRules := 0, 0
+	for _, r := range rules {
+		if !strings.Contains(r.selector, ".sidebar") {
+			continue
+		}
+		sidebarRules++
+		for _, bad := range forbidden {
+			if strings.Contains(r.body, "var("+bad+")") {
+				t.Errorf("%s: the sidebar uses the surface token %s: %s", r.selector, bad, r.body)
+			}
+		}
+		if strings.Contains(r.selector, ".linklike") {
+			linkRules++
+			if !strings.Contains(r.body, "var(--sidebar-") {
+				t.Errorf("%s: the link-like button in the sidebar does not use a sidebar token: %s", r.selector, r.body)
+			}
+		}
+	}
+	if sidebarRules == 0 {
+		t.Error("no rule of the sidebar found")
+	}
+	if linkRules == 0 {
+		t.Error("no rule for the link-like button in the sidebar (it would take the accent of the light surface)")
+	}
+}
+
 // relLuminance is the relative luminance of a #rrggbb colour (WCAG 2.x); a
 // malformed value returns -1.
 func relLuminance(hex string) float64 {

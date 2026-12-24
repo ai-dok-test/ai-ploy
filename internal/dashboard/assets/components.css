@@ -8,9 +8,9 @@
 
 /* -------------------------------------------------------------- buttons -- */
 
-/* The variants of the base button (static.css carries the element look).
-   They are repeated here so the component layer stands on its own — the
-   declarations are identical, keep both files in sync. */
+/* The variants of the base button — static.css carries the element look.
+   The variants live here alone: a second copy in two files is a drift
+   risk, and the tokens of the theme are the only thing they need. */
 button.primary,
 .btn.primary {
   background: var(--accent);
@@ -61,25 +61,7 @@ button.danger:hover,
   background: var(--err-bg);
 }
 
-button.linklike,
-.btn.linklike,
-.linklike {
-  min-height: 0;
-  padding: 0;
-  background: transparent;
-  border-color: transparent;
-  color: var(--accent);
-  font-weight: 400;
-  text-decoration: underline;
-  text-underline-offset: .15em;
-}
 
-button.linklike:hover,
-.btn.linklike:hover,
-.linklike:hover {
-  background: transparent;
-  color: var(--accent-hover);
-}
 
 /* ---------------------------------------------------------------- cards -- */
 
@@ -108,7 +90,7 @@ button.linklike:hover,
 
 .card-title {
   margin: 0;
-  font-size: .95rem;
+  font-size: 1.05rem;
   font-weight: 600;
   letter-spacing: -.01em;
 }
@@ -244,7 +226,8 @@ button.linklike:hover,
 .grid {
   display: grid;
   gap: 1rem;
-  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+  align-items: start;
+  grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
 }
 
 .grid-2 {
@@ -629,7 +612,7 @@ html.js .tabpanel[data-active="true"] {
 
 .env-row {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: .5rem .9rem;
   flex-wrap: wrap;
 }
@@ -727,16 +710,53 @@ html.js .tabpanel[data-active="true"] {
 }
 
 /* The card table inside a card: the rows carry no second frame, the card
-   is already the frame. */
-.card table.cards tr {
-  background: none;
-  border: 0;
-  border-radius: 0;
-  padding: .35rem 0;
+   is already the frame. The rule is limited to the wide viewports — below
+   48rem the action table stacks as labelled cards (the rules of static.css),
+   and that must not be overridden here. */
+@media (min-width: 48rem) {
+  .card table.cards tr {
+    background: none;
+    border: 0;
+    border-radius: 0;
+    padding: .35rem 0;
+  }
+
+  .card table.cards td:last-child {
+    border-top: 0;
+    padding-top: .45rem;
+    margin-top: 0;
+  }
 }
 
-.card table.cards td:last-child {
-  border-top: 0;
-  padding-top: .45rem;
-  margin-top: 0;
+/* A form in a card fills the card; the fields stay readable. */
+.card form {
+  max-width: none;
+}
+
+.card .field {
+  max-width: 30rem;
+}
+
+/* The drawer of the narrow viewport: a backdrop closes it by a tap, the
+   button in the sidebar closes it explicitly (a phone has no Escape key). */
+.sidebar-close {
+  display: none;
+  align-self: flex-end;
+  width: 2.75rem;
+  height: 2.75rem;
+  padding: 0;
+  border: 1px solid var(--sidebar-border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--sidebar-fg);
+  font-size: 1.1rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.sidebar-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  background: var(--backdrop);
 }

@@ -89,16 +89,38 @@
     var button = document.querySelector(".menu-toggle");
     if (!button || !window.matchMedia) return;
     var sidebar = document.querySelector("aside.sidebar");
+    var close = document.querySelector(".sidebar-close");
+    var backdrop = null;
 
     var narrow = window.matchMedia("(max-width: 63.99rem)");
+
+    // The backdrop covers the page while the drawer is open: a tap beside
+    // the drawer closes it (a phone has no Escape key).
+    function setBackdrop(on) {
+      if (on) {
+        if (backdrop) return;
+        backdrop = document.createElement("div");
+        backdrop.className = "sidebar-backdrop";
+        backdrop.addEventListener("click", function () {
+          setOpen(false);
+          button.focus();
+        });
+        document.body.appendChild(backdrop);
+      } else if (backdrop) {
+        if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+        backdrop = null;
+      }
+    }
 
     function setOpen(open) {
       button.setAttribute("aria-expanded", open ? "true" : "false");
       if (!sidebar) return;
       if (open) {
         sidebar.classList.add("sidebar-open");
+        setBackdrop(true);
       } else {
         sidebar.classList.remove("sidebar-open");
+        setBackdrop(false);
       }
     }
 
@@ -117,6 +139,12 @@
     button.addEventListener("click", function () {
       setOpen(button.getAttribute("aria-expanded") !== "true");
     });
+    if (close) {
+      close.addEventListener("click", function () {
+        setOpen(false);
+        button.focus();
+      });
+    }
     document.addEventListener("keydown", function (ev) {
       if (ev.key !== "Escape") return;
       if (button.getAttribute("aria-expanded") !== "true") return;
@@ -273,9 +301,13 @@
       }
     });
 
-    // Escape closes the menu and returns the focus to the trigger.
+    // Escape closes the menu and returns the focus to the trigger. A modal
+    // dialog owns the Escape key: the dialog closes itself, and the menu
+    // stays open — otherwise the focus would return to a button that is
+    // hidden with the closed menu.
     document.addEventListener("keydown", function (ev) {
       if (ev.key !== "Escape") return;
+      if (document.querySelector("dialog[open]")) return;
       var open = document.querySelectorAll("details.menu");
       for (var k = 0; k < open.length; k++) {
         if (open[k].open === true) closeMenu(open[k], true);
@@ -366,10 +398,22 @@
       }
     });
     // Closing the dialog — by the button, by Escape or by the browser —
-    // returns the focus to the button that opened it.
+    // returns the focus to the button that opened it. The opener can be
+    // hidden (it lives in the menu that closed with the dialog); then the
+    // focus goes to the trigger of that menu, which is still visible.
     dialog.addEventListener("close", function () {
       opener.setAttribute("aria-expanded", "false");
-      if (typeof opener.focus === "function") opener.focus();
+      if (typeof opener.focus !== "function") return;
+      var visible = opener.getClientRects && opener.getClientRects().length > 0;
+      if (!visible && opener.closest) {
+        var menu = opener.closest("details.menu");
+        var summary = menu ? menu.querySelector("summary.menu-trigger") : null;
+        if (summary && typeof summary.focus === "function") {
+          summary.focus();
+          return;
+        }
+      }
+      opener.focus();
     });
   }
 

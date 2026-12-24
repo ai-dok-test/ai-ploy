@@ -39,7 +39,7 @@
   --sidebar-bg: #18181b;
   --sidebar-fg: #fafafa;
   --sidebar-muted: #a1a1aa;
-  --sidebar-border: #27272a;
+  --sidebar-border: #3a3a41;
   --sidebar-active-bg: #4f46e5;
   --sidebar-active-fg: #ffffff;
 
@@ -68,7 +68,8 @@
   --qr-fg: #000000;
 
   /* The single shadow tint — the only shadow of the system */
-  --shadow-color: #0f172a;
+  --shadow-color: #0f172a26;
+  --backdrop: #00000059;
 
   /* Radii (shadcn scale). Declared once, not part of the colour blocks. */
   --radius-sm: .375rem;
@@ -102,10 +103,10 @@
   --ring: #818cf8;
 
   /* The sidebar is dark in both themes — it has its own tokens */
-  --sidebar-bg: #09090b;
+  --sidebar-bg: #131316;
   --sidebar-fg: #fafafa;
   --sidebar-muted: #a1a1aa;
-  --sidebar-border: #27272a;
+  --sidebar-border: #3a3a41;
   --sidebar-active-bg: #4f46e5;
   --sidebar-active-fg: #ffffff;
 
@@ -134,7 +135,8 @@
   --qr-fg: #000000;
 
   /* The single shadow tint — the only shadow of the system */
-  --shadow-color: #0f172a;
+  --shadow-color: #00000059;
+  --backdrop: #00000059;
 }
 
 /* The dark block of the system setting — identical to the one above. */
@@ -164,10 +166,10 @@
     --ring: #818cf8;
 
     /* The sidebar is dark in both themes — it has its own tokens */
-    --sidebar-bg: #09090b;
+    --sidebar-bg: #131316;
     --sidebar-fg: #fafafa;
     --sidebar-muted: #a1a1aa;
-    --sidebar-border: #27272a;
+    --sidebar-border: #3a3a41;
     --sidebar-active-bg: #4f46e5;
     --sidebar-active-fg: #ffffff;
 
@@ -196,7 +198,8 @@
     --qr-fg: #000000;
 
     /* The single shadow tint — the only shadow of the system */
-    --shadow-color: #0f172a;
+    --shadow-color: #00000059;
+    --backdrop: #00000059;
   }
 }
 
@@ -261,11 +264,11 @@ h2 {
 }
 
 h3 {
-  font-size: 1rem;
+  font-size: .95rem;
 }
 
 h4 {
-  font-size: .9rem;
+  font-size: .85rem;
 }
 
 p {
@@ -526,7 +529,8 @@ textarea:focus {
 
 /* The base look comes from the element: a destructive button is written
    <button type="submit" class="danger">, never <button class="btn danger">.
-   The variants below repeat in components.css — keep both in sync. */
+   The variants (primary, outline, ghost, danger) live in components.css;
+   the link-like button is a form of the button and stays here. */
 button,
 .btn {
   display: inline-flex;
@@ -565,55 +569,13 @@ button:disabled,
 
 /* Variants: the main action of a form (primary), a quiet action (outline
    and ghost) and destructive actions (danger). */
-button.primary,
-.btn.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-fg);
-}
 
-button.primary:hover,
-.btn.primary:hover {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
-}
 
-button.outline,
-.btn.outline {
-  background: var(--surface);
-  border-color: var(--border-strong);
-  color: var(--text);
-}
 
-button.outline:hover,
-.btn.outline:hover {
-  background: var(--surface-2);
-}
 
-button.ghost,
-.btn.ghost {
-  background: transparent;
-  border-color: transparent;
-  color: var(--text-muted);
-}
 
-button.ghost:hover,
-.btn.ghost:hover {
-  background: var(--surface-2);
-  color: var(--text);
-}
 
-button.danger,
-.btn.danger {
-  background: var(--surface);
-  border-color: var(--err-fg);
-  color: var(--err-fg);
-}
 
-button.danger:hover,
-.btn.danger:hover {
-  background: var(--err-bg);
-}
 
 button.linklike,
 .btn.linklike,
@@ -770,6 +732,12 @@ div.muted {
   background: var(--sidebar-bg);
   color: var(--sidebar-fg);
   border-right: 1px solid var(--sidebar-border);
+  /* The rail follows the scroll: on a long page the dark band would end
+     after the first viewport otherwise. */
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
 }
 
 .sidebar-brand {
@@ -953,9 +921,17 @@ h3.sidebar-section {
   color: var(--sidebar-active-fg);
 }
 
-/* The logout of the sidebar stands left like every other entry. */
+/* The logout of the sidebar stands left like every other entry. It is a
+   link-styled button, and the accent of the light surface is unreadable
+   on the dark sidebar (2.8:1 — the browser scan caught it), so the
+   sidebar uses its own tokens for it. */
 .sidebar .linklike {
   justify-content: flex-start;
+  color: var(--sidebar-muted);
+}
+
+.sidebar .linklike:hover {
+  color: var(--sidebar-fg);
 }
 
 /* The right column: header, main and footer. */
@@ -1127,7 +1103,7 @@ pre.oneshot {
 svg[role="img"] {
   width: 100%;
   height: auto;
-  max-width: 40rem;
+  max-width: 100%;
 }
 
 /* Chart colours come from the theme's tokens — presentation attributes
@@ -1253,6 +1229,7 @@ svg[role="img"] {
     z-index: 40;
     width: 16rem;
     max-width: 85vw;
+    height: auto;
     overflow-y: auto;
     transform: translateX(-100%);
     transition: transform .22s ease;
@@ -1261,6 +1238,14 @@ svg[role="img"] {
   html.js .sidebar.sidebar-open {
     transform: none;
     box-shadow: 1rem 0 2rem var(--shadow-color);
+  }
+
+  /* The button that closes the drawer again — a phone has no Escape key.
+     It only exists with the drawer (JavaScript active, narrow viewport). */
+  html.js .sidebar .sidebar-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
 }
 

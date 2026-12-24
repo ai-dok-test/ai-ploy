@@ -27,8 +27,8 @@
           <div class="env-meta">
             <span class="env-url">{{if .URL}}<a href="{{.URL}}">{{.URL}}</a>{{else}}–{{end}}</span>
             <span class="env-ref">{{if .CurrentSHA}}<span class="muted">{{.CurrentRef}}</span> <code>{{.CurrentSHA}}</code>{{else}}–{{end}}{{if .DesiredSHA}} → <span class="muted">{{.DesiredRef}}</span> <code>{{.DesiredSHA}}</code>{{end}}</span>
-            <span class="env-drift">{{if .Drift}}<span class="badge warn">Drift</span>{{else}}–{{end}}</span>
-            <span class="env-error">{{if .LastErrorCode}}<code>{{.LastErrorCode}}</code> {{.LastErrorMessage}}{{else}}–{{end}}</span>
+            {{if .Drift}}<span class="env-drift"><span class="badge warn">Drift</span></span>{{end}}
+            {{if .LastErrorCode}}<span class="env-error"><code>{{.LastErrorCode}}</code> {{.LastErrorMessage}}</span>{{end}}
           </div>
           <details class="menu">
             <summary class="menu-trigger" aria-label="Aktionen für {{.Label}}">⋯</summary>
@@ -97,7 +97,11 @@
 {{else}}
 <p class="empty-state">Keine Projekte auf diesem Host.</p>
 {{end}}
+{{template "new-project" .}}
 </div>
+{{end}}
+
+{{define "new-project"}}
 <section class="card">
   <header class="card-header">
     <h2 class="card-title">Projekt anlegen</h2>

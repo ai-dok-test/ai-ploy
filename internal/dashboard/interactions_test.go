@@ -255,6 +255,18 @@ func TestInteractionsScriptModules(t *testing.T) {
 	if strings.Contains(js, `nav.setAttribute("hidden"`) {
 		t.Error("app.js hides the navigation — the drawer is CSS-driven")
 	}
+
+	// The drawer needs a way out: a phone has no Escape key. The script
+	// therefore puts a backdrop behind the open drawer (a tap beside it
+	// closes it) and the sidebar carries a close button.
+	for _, want := range []string{"sidebar-close", "sidebar-backdrop"} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js misses %s — the drawer has no way out on a phone", want)
+		}
+	}
+	if !strings.Contains(js, `document.querySelector(".sidebar-close")`) {
+		t.Error("app.js does not find the close button of the drawer")
+	}
 }
 
 // --- Test 2: the markup contract --------------------------------------------
@@ -264,6 +276,24 @@ func TestInteractionsScriptModules(t *testing.T) {
 // that point at each other and the opener that points at its dialog.
 func TestInteractionsMarkupContract(t *testing.T) {
 	tpls := interactionTemplates(t)
+
+	// The drawer of the narrow viewport carries a close button: without
+	// JavaScript there is no drawer, so the button stays hidden (the
+	// stylesheet shows it only with html.js).
+	closeButtons := 0
+	for _, tp := range tpls {
+		for _, el := range interactionElements(tp.source) {
+			if el.name == "button" && el.attrs["class"] == "sidebar-close" {
+				closeButtons++
+				if el.attrs["type"] != "button" {
+					t.Errorf("%s: der Schliess-Knopf des Drawers muss type=button sein", tp.path)
+				}
+			}
+		}
+	}
+	if closeButtons != 1 {
+		t.Errorf("%d Schliess-Knopf fuer den Drawer, want 1", closeButtons)
+	}
 
 	// The inventory of all templates: a target may live in another file
 	// (a partial).
