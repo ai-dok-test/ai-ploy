@@ -508,6 +508,15 @@ aiploy_set_config agent_ui_upstream "$UPSTREAM"
 aiploy_set_config agent_ui_host "$AGENT_HOST"
 info "aiployd neu starten, damit das Gate und die Route aktiv werden: systemctl restart aiployd"
 
+# Der Enrollment-Host laesst nur die CIDRs aus mtls_enroll_cidrs zu. Das
+# Agent-Netz muss dort enthalten sein, sonst bleibt der Client token-only
+# (und erreicht die API ohne Zertifikat nicht).
+ENROLL_CIDRS=$(sed -n 's/^[[:space:]]*mtls_enroll_cidrs:[[:space:]]*//p' "$AIPLOYD_CONFIG" | head -n 1)
+case ",${ENROLL_CIDRS}," in
+  *",$AGENT_SUBNET,"*) : ;;
+  *) warn "mtls_enroll_cidrs enthaelt das Agent-Netz $AGENT_SUBNET nicht (gefunden: '${ENROLL_CIDRS:-leer}') — das mTLS-Enrollment im Container wird abgelehnt (HTTP 403). Das Netz ueber den bewachten Wechsel (Dashboard → Einstellungen → Erreichbarkeit) oder in der Konfiguration ergaenzen." ;;
+esac
+
 # --- Marker-Datei für die Firewall-Ausnahme ---
 # Sie entsteht VOR dem Start des Containers: das Enrollment im Container
 # braucht den Host (enroll.<domain>) — ohne die Ausnahme blockiert die
@@ -653,6 +662,26 @@ if [ "$READY" != 1 ]; then
   die "the container did not answer on http://$LISTEN_ADDR/api/info (60 attempts, ca. 60 s)"
 fi
 info "the container answers on http://$LISTEN_ADDR/api/info"
+
+# --- Provider-Credentials aus dem Volume loeschen ---
+# Der Import passiert im Container; danach soll die Datei nicht mehr im
+# Secrets-Volume liegen (Plan §4.4: importiert, dann geloescht). Das
+# Volume ist read-only gemountet — der uid-1000-Prozess kann es nicht
+# leeren, der Installer kann es (er fuellt das Volume ohnehin mit einem
+# Hilfscontainer).
+if [ -n "$PROVIDER_AUTH" ] && [ -f "$SECRETS_DIR/provider-auth.json" ]; then
+  MARKER=""
+  docker exec "$CONTAINER_NAME" sh -c 'cat /home/opencode/.local/share/opencode/aiploy/provider-auth.imported 2>/dev/null' > "$AIPLOY_WORK_DIR/marker" 2>/dev/null || true
+  [ -s "$AIPLOY_WORK_DIR/marker" ] && MARKER=1
+  if [ -n "$MARKER" ]; then
+    docker run --rm --user 0:0 --entrypoint /bin/sh \
+      -v "$VOL_NAME":/dst "$IMAGE_NAME" -c 'rm -f /dst/provider-auth.json' >/dev/null 2>&1 || true
+    rm -f "$SECRETS_DIR/provider-auth.json"
+    info "die Provider-Credentials wurden importiert und aus dem Secrets-Volume entfernt"
+  else
+    warn "der Import der Provider-Credentials ist nicht bestaetigt — die Datei bleibt im Secrets-Volume (Host: $SECRETS_DIR/provider-auth.json)"
+  fi
+fi
 
 # --- Caddy-Hinweis ---
 log "Caddy"

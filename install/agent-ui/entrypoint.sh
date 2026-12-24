@@ -85,13 +85,20 @@ require_writable "$HOME/.local/share/opencode" "$HOME/.config/opencode" "$AI_STA
 # Die Client-Config wird in den beschreibbaren Bereich kopiert: das
 # Secrets-Volume ist read-only gemountet, das Client-Zertifikat entsteht
 # aber im Container. AIPLOY_CONFIG zeigt den Client auf die Kopie.
+# (Auch wenn die Kopie schon existiert — z. B. aus einem frueheren Lauf —
+# muss der Client dort schreiben: der Pfad im read-only Volume kann das
+# Zertifikat nicht aufnehmen.)
 AI_CFG="$AI_DIR/config.json"
-if [ -f "$AI_DIR/config.json" ] && [ ! -f "$AI_STATE_DIR/config.json" ]; then
-  if cp "$AI_DIR/config.json" "$AI_STATE_DIR/config.json" 2>/dev/null; then
-    chmod 600 "$AI_STATE_DIR/config.json" 2>/dev/null || true
+if [ -f "$AI_DIR/config.json" ]; then
+  if [ ! -f "$AI_STATE_DIR/config.json" ]; then
+    if cp "$AI_DIR/config.json" "$AI_STATE_DIR/config.json" 2>/dev/null; then
+      chmod 600 "$AI_STATE_DIR/config.json" 2>/dev/null || true
+    else
+      warn "die Client-Config konnte nicht kopiert werden — der Client nutzt $AI_DIR/config.json"
+    fi
+  fi
+  if [ -f "$AI_STATE_DIR/config.json" ]; then
     AI_CFG="$AI_STATE_DIR/config.json"
-  else
-    warn "die Client-Config konnte nicht kopiert werden — der Client nutzt $AI_DIR/config.json"
   fi
 fi
 export AIPLOY_CONFIG="$AI_CFG"
@@ -116,6 +123,9 @@ if [ -f "$AI_DIR/provider-auth.json" ]; then
   log "Provider-Credentials werden importiert"
   if opencode auth import < "$AI_DIR/provider-auth.json" >/dev/null 2>&1; then
     log "Provider-Credentials importiert"
+    # Der Installer loescht die Datei danach aus dem Volume (das
+    # read-only gemountete Volume kann der uid-1000-Prozess nicht leeren).
+    : > "$AI_STATE_DIR/provider-auth.imported" 2>/dev/null || true
   else
     warn "der Import der Provider-Credentials ist fehlgeschlagen"
   fi
