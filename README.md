@@ -196,6 +196,15 @@ host path), is published on the loopback only and reaches the host over
 exactly one firewall exception (`10.99.0.0/24 → host:443`). The OpenCode
 password never reaches the browser — Caddy injects it.
 
+The installer also writes the three start-up keys of `aiployd`
+(`agent_ui_listen`, `agent_ui_upstream`, `agent_ui_host`) into the
+configuration of the daemon — the default is empty, so an update of `aiployd`
+alone never creates a new public hostname. After the installation `aiployd`
+and Caddy have to be restarted (the environment of Caddy is read at the
+start, a reload does not re-read it). The agent network must also be part of
+`mtls_enroll_cidrs`, otherwise the enrollment of the client certificate
+inside the container is refused.
+
 The price of the variant is the collapsed machine boundary: the container runs
 on the host that holds the CA, the master key, the deploy keys and the
 production containers. Details: `docs/plan/agent-ui.md`,

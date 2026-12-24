@@ -1,13 +1,14 @@
 # ADR 0004: Agent-UI — the agent as a container on the hosting host (variant A)
 
 - Status: decided (2026-12-24, operator decision in the session of 2026-12-24);
-  implemented on the Go side (config keys, gate, rendered Caddy route, firewall
-  exception). The live check on test-03 is still open — see `docs/plan/verifikation.md`
-  (SEC-19, SEC-20, OPS-17).
+  implemented and **verified live on test-03** (2026-12-24: `test/e2e/agent-ui.sh`
+  32/32 — the isolation from inside the container, the gate with password + TOTP,
+  the agent working over the API, the firewall exception exactly once; `docs/plan/verifikation.md`
+  SEC-19, SEC-20, OPS-17). No release published.
 - Evidence: `internal/agentui/` (the gate), `internal/proxy/proxy.go` (the site
   block and `VerifyAgentUIRendered`), `internal/config/config.go` (the start-up
   keys), `install/firewall.sh` (chain `AIPLOY-AGENT`), `test/firewall-agent-ui.sh`
-  (hermetic), `test/e2e/agent-ui.sh` (live, pending)
+  (hermetic), `test/e2e/agent-ui.sh` (live on test-03, 32/32 on 2026-12-24)
 - Reference: `docs/plan/agent-ui.md` (the plan), `docs/spec/01-systemarchitektur.md`
   (the third agent variant), `docs/spec/05-installer.md` (the installer),
   `docs/spec/06-sicherheit.md` (T13), `docs/adr/0002-rootless-docker.md` (the
@@ -222,10 +223,10 @@ networked apart and published on the loopback only.
 
 ## Open points
 
-- The live check on test-03 (the 14 negative isolation probes, the sign-in,
-  the route across a restart of `aiployd`, the firewall exception exactly
-  once) is **not executed yet**. Until it is, SEC-19, SEC-20 and OPS-17 are
-  hermetic only.
+- The live check on test-03 (the negative isolation probes from inside the
+  container, the sign-in with password + TOTP, the route across a restart of
+  `aiployd`, the firewall exception exactly once) is **done** (2026-12-24,
+  `test/e2e/agent-ui.sh` 32/32; SEC-19, SEC-20 and OPS-17 are green).
 - The dashboard card for the agent-UI (plan §10) is **not implemented**; the
   status of the container, the hint to the URL and the password reset of the
   gate access are still operator commands.

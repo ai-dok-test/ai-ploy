@@ -92,7 +92,7 @@ A third variant of the agent, added on 2026-12-24 (ADR 0004): OpenCode + OMOS + 
 - In front of it a gate (`internal/agentui`): password + TOTP, own session scope (`agentui`), own cookies, own in-memory lockout. Caddy asks it via `forward_auth` before every request and injects the Basic header of the OpenCode server — the browser never sees it.
 - The access of the agent itself stays the API (`https://api.<domain>/v1` with token **and** client certificate). The private client key is created inside the container (mTLS enrollment) and never leaves it.
 - Exactly one network exception: `10.99.0.0/24 → host:443` (chain `AIPLOY-AGENT`). The LAN, the cloud metadata and foreign container networks stay blocked.
-- Switched off with an empty `agent_ui_listen` (start-up setting, default `127.0.0.1:8083`); `agent_ui_upstream` (default `127.0.0.1:4097`) points at the container, `agent_ui_host` (default `opencode.<domain>`) names the site.
+- Switched off with an empty `agent_ui_listen` — the **default is empty**: the agent-UI is only on when `install/install-agent-ui.sh` writes the key into the configuration of `aiployd` (an update of `aiployd` alone must not create a new public hostname). The values are `agent_ui_listen` (`127.0.0.1:8083`), `agent_ui_upstream` (`127.0.0.1:4097`, the published port of the container) and `agent_ui_host` (`opencode.<domain>`).
 
 ## State on the hosting host
 
