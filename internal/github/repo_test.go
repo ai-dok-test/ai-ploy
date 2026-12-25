@@ -208,6 +208,37 @@ func TestRepositoryFactsUsesTheReadToken(t *testing.T) {
 	}
 }
 
+// TestBigAnswerIsDecoded: die Antwort des echten GitHub (die Liste der
+// Commits) ist groesser als 64 KiB — sie muss dekodiert werden und nicht
+// abgeschnitten (der Drill gegen das echte GitHub fand das).
+func TestBigAnswerIsDecoded(t *testing.T) {
+	big := strings.Repeat("x", 300<<10)
+	m := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/access_tokens"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprintf(w, `{"token":"ghs_mock_token","expires_at":%q}`, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+		case strings.HasSuffix(r.URL.Path, "/commits"):
+			fmt.Fprintf(w, `[{"sha":"aaa","commit":{"message":"%s","author":{"name":"A","date":"2026-12-25T10:00:00Z"}}}]`, big)
+		case r.URL.Path == "/repos/acme/shop":
+			fmt.Fprint(w, `{"default_branch":"main"}`)
+		default:
+			fmt.Fprint(w, `[]`)
+		}
+	}))
+	defer m.Close()
+	c := newTestClient(t, m.URL)
+	facts, err := c.RepositoryFacts(context.Background(), 789, "acme", "shop")
+	if err != nil {
+		t.Fatalf("die grosse Antwort wurde nicht dekodiert: %v", err)
+	}
+	if len(facts.Commits) != 1 || len(facts.Commits[0].Message) != len(big) {
+		t.Fatalf("die Commits sind unvollstaendig: %+v", len(facts.Commits))
+	}
+}
+
 // TestIsBetaTag: the beta tags of the ladder are the v*-beta.* ones.
 func TestIsBetaTag(t *testing.T) {
 	for name, want := range map[string]bool{

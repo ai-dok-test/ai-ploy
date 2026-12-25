@@ -232,9 +232,18 @@ CSRF=$(csrfval __Host-aiploy_csrf_login)
 if [ -z "$CSRF" ]; then
   bad "das CSRF-Cookie der Anmeldung fehlt"
 else
-  # Ein falsches Passwort wird abgelehnt.
-  C=$(code -X POST -H "Origin: $ORIGIN" -d "_csrf=$CSRF" -d "username=$USER_NAME" -d "password=falsch-falsch-falsch" "$BASE/login")
-  expect "$C" "401" "ein falsches Passwort antwortet mit 401"
+  # Ein falsches Passwort wird abgelehnt. Das Dashboard antwortet mit 200
+  # und rendert das Formular mit der Meldung neu (die Anmeldung ist eine
+  # Oberflaeche des Dashboards, kein JSON-Endpunkt) — der Nachweis ist die
+  # Meldung in der Seite und die Audit-Zeile dashboard.login_failed.
+  OUT=$(req -w '\n%{http_code}' -X POST -H "Origin: $ORIGIN" -d "_csrf=$CSRF" -d "username=$USER_NAME" -d "password=falsch-falsch-falsch" "$BASE/login")
+  C=${OUT##*$'\n'}
+  T=${OUT%$'\n'*}
+  expect "$C" "200" "ein falsches Passwort antwortet mit 200 (das Formular mit der Meldung)"
+  case "$T" in
+    *"Anmeldung fehlgeschlagen"*) ok "die Seite meldet die gescheiterte Anmeldung" ;;
+    *) bad "die Seite meldet die gescheiterte Anmeldung nicht" ;;
+  esac
   # Das richtige Passwort fuehrt zum TOTP-Schritt (oder in die Einrichtung).
   RED=$(req -o /dev/null -w '%{redirect_url}' -X POST -H "Origin: $ORIGIN"     -d "_csrf=$CSRF" -d "username=$USER_NAME" --data-urlencode "password=$PW" "$BASE/login")
   case "$RED" in

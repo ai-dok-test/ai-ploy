@@ -48,8 +48,12 @@ const (
 	refreshMargin = 5 * time.Minute
 	// fallbackTTL applies when the API answer carries no parsable expiry.
 	fallbackTTL = 10 * time.Minute
-	// maxResponseBytes caps the response body of both API calls.
-	maxResponseBytes = 64 << 10
+	// maxResponseBytes caps the response body of the API calls. The limit
+	// is a safety net against a hostile endpoint, not a truncation: an
+	// answer that reaches the limit is refused with a clear error (the
+	// drill against the real GitHub found it — the list of the commits of
+	// a real repository is bigger than 64 KiB).
+	maxResponseBytes = 4 << 20
 )
 
 // ErrNotConfigured is returned when no App credentials exist (the caller
@@ -65,7 +69,14 @@ type Error struct {
 }
 
 func (e *Error) Error() string {
+	// The inner error carries the reason (the endpoint, the shape of the
+	// answer) — without it a "HTTP 200" would be the whole message and the
+	// operator would learn nothing (the drill against the real GitHub found
+	// it).
 	if e.Status != 0 {
+		if e.err != nil {
+			return fmt.Sprintf("github %s: HTTP %d (%v)", e.Op, e.Status, e.err)
+		}
 		return fmt.Sprintf("github %s: HTTP %d", e.Op, e.Status)
 	}
 	if e.err != nil {

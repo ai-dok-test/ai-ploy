@@ -180,7 +180,11 @@ sleep $(( (60 - $(date +%S) % 60) + 2 ))
 
 echo "== Kopfzeilen, Cookies, Umleitung"
 C=$(req -D "$D/h" -o "$D/page" -w '%{http_code}' "$BASE/login"); expect "$C" 200 "login page"
-CSP_EXPECTED="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://github.com; connect-src 'self'"
+# Die CSP traegt frame-src 'self' (der Frame der eingebetteten
+# Agent-Oberflaeche, spec 08 §3.2) — ohne sie blockiert der Browser den
+# Frame. frame-ancestors 'none' bleibt: das Dashboard selbst wird nicht
+# eingebettet.
+CSP_EXPECTED="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://github.com; connect-src 'self'; frame-src 'self'"
 CSP_GOT=$(grep -i '^content-security-policy:' "$D/h" | head -1 | sed -E 's/^[^:]*: //; s/\r$//')
 [ "$CSP_GOT" = "$CSP_EXPECTED" ] && ok "CSP exact (with connect-src)" || bad "CSP header differs: $CSP_GOT"
 for h in "x-frame-options: DENY" "referrer-policy: same-origin" "x-content-type-options: nosniff" "cache-control: no-store"; do

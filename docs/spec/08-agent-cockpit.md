@@ -54,13 +54,32 @@ agent is steered from** and **how the GitHub information reaches the agent** —
   written — and the platform did not create the directories it writes into (it relied on the
   entrypoint of the container).
 
+**What was verified on the real host (2026-12-25, test-03).**
+
+- The platform and the agent-UI container of the host run the new version: the Caddyfile of
+  the host carries the route `/agent/` with the `forward_auth`, the site
+  `opencode.test-03.lan` is gone. `test/e2e/agent-ui.sh` **33/33** (the isolation from
+  inside the container, the cockpit in the dashboard, the agent over the API, the firewall
+  exception exactly once, the route across a restart of `aiployd`), no regression in the
+  four other suites (90/90, 69/69, 61/61, 38/38).
+- Against the **real GitHub**: the facts of the repository, the write credential refused with
+  `409 github_write_scope_missing` (the App of the host has `contents: read` only), the
+  project token new and scoped, the two configuration files in the directory of the project
+  inside the container, the **client certificate enrolled inside the container** (the private
+  key never leaves it), the session in the directory of the project and the MCP server of the
+  project connected with `AIPLOY_CONFIG=/workspace/<project>/aiploy.json` — and **no** MCP
+  server at all without a project directory.
+- The drill found four real defects, all fixed: the path check refused the directory of the
+  git configuration (the root itself), the platform did not create the directories it writes
+  into, the global MCP registration survived in the persistent config volume, and the limit
+  of 64 KiB cut the answer of the real GitHub (the list of the commits) into invalid JSON.
+
 **What is still open.**
 
-- **The live check on the real host is open** — exactly like the evidence rows of phase E:
-  the drill against the **real container** (the isolation probes from inside), the write
-  credential against a **real repository** (a real App with `contents: write`) and the
-  firewall exception across a restart. The hermetic part and the local drill are green; the
-  evidence rows stay open until the drill runs on the host.
+- **The write credential against a real repository**: the App of the host is installed with
+  `contents: read` only. The platform refuses with `409 github_write_scope_missing` and the
+  dashboard says so — the App has to be reinstalled with `contents: write` (the operator's
+  step, once).
 
 ## 1. Basic rules
 
@@ -581,7 +600,11 @@ project or a foreign project.
   The upstream `127.0.0.1:4097` is a **constant of the render**, not a setting.
 - The global MCP registration of the container (`opencode mcp add --global aiploy`) is
   **gone**: a session without a project scope must not have a token. The MCP server comes
-  from the directory of the project (§2.2).
+  from the directory of the project (§2.2). The config volume of the container is
+  persistent — the entrypoint therefore **removes** an old registration instead of only
+  not creating one (the CLI of OpenCode knows no `mcp remove`; the file is cleaned up
+  directly). Without that, a session without a project scope would start the MCP server
+  of the container anyway.
 - The container has a **new volume for the git configuration**
   (`aiploy-agent-ui-git:/home/opencode/.config/git`): the credential helper of the agent
   path is registered there (the amendment of §4.2).

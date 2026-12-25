@@ -203,6 +203,34 @@ fi
 # git liest $HOME/.config/git/config von selbst. Es gibt hier nichts zu
 # aktivieren (ADR 0005: keine Zugangsdaten von Hand).
 
-# --- 5. Server ---
+# --- 5. Die alte globale MCP-Registrierung entfernen ---
+# Der MCP-Server 'aiploy' wird NICHT global registriert (ADR 0005): eine
+# Sitzung ohne Projekt-Bezug darf kein Token haben. Der MCP-Server kommt
+# aus dem Projekt-Verzeichnis (/workspace/<project>/opencode.json) und
+# traegt dort seinen eigenen projekt-gebundenen Token.
+#
+# Das Config-Volume ist persistent: eine Registrierung aus einer frueheren
+# Installation (vor dem Cockpit) liegt dort noch und wuerde fuer JEDE
+# Location starten — also mit dem Token des Containers. Sie wird entfernt.
+# Die CLI kennt kein 'mcp remove' (nur list/add/auth/logout) — die Datei
+# wird direkt bereinigt.
+GLOBAL_CFG="$HOME/.config/opencode/opencode.json"
+if [ -f "$GLOBAL_CFG" ] && command -v jq >/dev/null 2>&1; then
+  CFG_TMP=$(mktemp /tmp/opencode-json.XXXXXX)
+  if jq 'if (.mcp | type) == "object" then
+        if (.mcp.servers | type) == "object" then .mcp.servers |= del(.aiploy)
+        elif (.mcp | has("aiploy")) then .mcp |= del(.aiploy)
+        else . end
+      else . end' "$GLOBAL_CFG" > "$CFG_TMP" 2>/dev/null; then
+    mv "$CFG_TMP" "$GLOBAL_CFG"
+    chmod 0644 "$GLOBAL_CFG" 2>/dev/null || true
+    log "die globale MCP-Registrierung von 'aiploy' ist entfernt (sie gehoert in das Projekt-Verzeichnis)"
+  else
+    rm -f "$CFG_TMP"
+    warn "die globale MCP-Registrierung von 'aiploy' konnte nicht entfernt werden — der Agent haette in jeder Sitzung einen Token"
+  fi
+fi
+
+# --- 6. Server ---
 log "OpenCode-Server startet (0.0.0.0:4096)"
 exec opencode serve --hostname 0.0.0.0 --port 4096

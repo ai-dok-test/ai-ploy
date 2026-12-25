@@ -308,12 +308,17 @@ func (c *Client) getJSONList(ctx context.Context, token, endpoint string, query 
 		return 0, &Error{Op: "request", err: err}
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return 0, &Error{Op: "request", Status: resp.StatusCode, err: err}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return 0, &Error{Op: "request", Status: resp.StatusCode, err: fmt.Errorf("github refused the request (HTTP %d)", resp.StatusCode)}
+	}
+	// Eine Antwort, die das Limit erreicht, ist abgeschnitten — sie wird
+	// nicht stillschweigend dekodiert (das ergaebe einen kaputten JSON).
+	if len(data) > maxResponseBytes {
+		return 0, &Error{Op: "request", Status: resp.StatusCode, err: fmt.Errorf("%s: the answer is bigger than the limit of %d bytes", endpoint, maxResponseBytes)}
 	}
 	// A list is counted before it is decoded into the typed answer: the
 	// caller compares the number with its limit to see whether the list
@@ -321,12 +326,12 @@ func (c *Client) getJSONList(ctx context.Context, token, endpoint string, query 
 	var raw []json.RawMessage
 	if err := json.Unmarshal(data, &raw); err == nil {
 		if err := json.Unmarshal(data, out); err != nil {
-			return 0, &Error{Op: "request", Status: resp.StatusCode, err: errors.New("the answer does not fit the expected shape")}
+			return 0, &Error{Op: "request", Status: resp.StatusCode, err: fmt.Errorf("%s: the answer does not fit the expected shape (%v)", endpoint, err)}
 		}
 		return len(raw), nil
 	}
 	if err := json.Unmarshal(data, out); err != nil {
-		return 0, &Error{Op: "request", Status: resp.StatusCode, err: errors.New("the answer does not fit the expected shape")}
+		return 0, &Error{Op: "request", Status: resp.StatusCode, err: fmt.Errorf("%s: the answer does not fit the expected shape (%v)", endpoint, err)}
 	}
 	return 0, nil
 }
