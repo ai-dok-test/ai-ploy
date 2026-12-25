@@ -42,12 +42,25 @@ agent is steered from** and **how the GitHub information reaches the agent** —
   the absence of the gate) and `internal/config` (the two keys, the absence of the three
   old ones).
 
+**What was verified live (2026-12-25).**
+
+- A local drill on the drill host: the platform (aiployd from the source), the real Caddy
+  2.11.9 with the Caddyfile **rendered by the platform**, the real OpenCode 2.6.4 (the binary
+  of the container image), a local GitHub mock (the real protocol) and a local stand-in for
+  the container (the docker commands of the platform run locally). 55/55 checks in the shell
+  suite and 6/6 in a real browser (Chrome 161: 67 requests under `/agent/`, all of them 2xx,
+  no console errors). The drill found two real defects, both fixed: the path check refused the
+  directory of the git configuration (the root itself) — the credential helper was never
+  written — and the platform did not create the directories it writes into (it relied on the
+  entrypoint of the container).
+
 **What is still open.**
 
-- **The live check on the host is pending** — exactly like the evidence rows of phase E:
-  the drill of the embedded interface under the prefix, the session binding per directory,
-  the project scope of the token and the write credential against a real repository. The
-  evidence rows stay open until the drill runs on a host.
+- **The live check on the real host is open** — exactly like the evidence rows of phase E:
+  the drill against the **real container** (the isolation probes from inside), the write
+  credential against a **real repository** (a real App with `contents: write`) and the
+  firewall exception across a restart. The hermetic part and the local drill are green; the
+  evidence rows stay open until the drill runs on the host.
 
 ## 1. Basic rules
 

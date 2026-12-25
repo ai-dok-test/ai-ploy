@@ -388,11 +388,12 @@ func validProjectName(name string) bool {
 
 // writableRoots are the paths of the container that the platform may write
 // into: the workspace of the projects, the data volume (the credential
-// helper) and the git configuration of the container.
+// helper) and the git configuration of the container. A root itself counts
+// (the directory is created with it).
 var writableRoots = []string{
-	DefaultWorkspace + "/",
-	"/home/opencode/.local/share/opencode/",
-	"/home/opencode/.config/git/",
+	DefaultWorkspace,
+	"/home/opencode/.local/share/opencode",
+	"/home/opencode/.config/git",
 }
 
 // validProjectPath reports whether a path lies inside one of the writable
@@ -405,7 +406,7 @@ func validProjectPath(path string) bool {
 	}
 	allowed := false
 	for _, root := range writableRoots {
-		if strings.HasPrefix(path, root) {
+		if path == root || strings.HasPrefix(path, root+"/") {
 			allowed = true
 			break
 		}

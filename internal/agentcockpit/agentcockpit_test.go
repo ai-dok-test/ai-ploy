@@ -337,6 +337,11 @@ func TestValidProjectPath(t *testing.T) {
 		"/workspace/shop/aiploy.json",
 		GitHelperPath,
 		GitConfigPath,
+		// Die Wurzelordner selbst (die Verzeichnisse werden mit ihnen
+		// angelegt).
+		"/workspace",
+		"/home/opencode/.config/git",
+		"/home/opencode/.local/share/opencode/aiploy",
 	} {
 		if !validProjectPath(ok) {
 			t.Errorf("the path %s was refused", ok)

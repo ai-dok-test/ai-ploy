@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 )
 
 // The paths of the agent container that the platform writes into.
@@ -135,7 +136,16 @@ func (m *Manager) ClientConfigPath(project string) string {
 // needs one and answers git's credential protocol. The credential itself
 // never reaches a file, an argument list or a log line: it lives in the
 // memory of the git process (spec 08 §4.2).
+//
+// The directories are created first: the container makes them (the
+// entrypoint), but the platform must not depend on that — a rebuilt
+// container has the volume, not the directory.
 func (m *Manager) InstallGitCredential(ctx context.Context) error {
+	for _, dir := range []string{filepath.Dir(GitHelperPath), filepath.Dir(GitConfigPath)} {
+		if err := m.MakeDir(ctx, dir); err != nil {
+			return err
+		}
+	}
 	if err := m.WriteFile(ctx, GitHelperPath, GitHelperScript(), "0700"); err != nil {
 		return err
 	}
