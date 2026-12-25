@@ -170,16 +170,49 @@ suites that need a host were not runnable in the audit environment.
 **Live on test-03 (2026-12-25, the new binary on the host):** the migration v12
 (`projects.created_by`) ran at the start, the 21 projects and the environments stayed
 intact, the API and the health answer, the read events appear in the audit log with
-their prefix (`read.health`). The suites: `phase1-api.sh` **11/11** (the new suite with
-the status assertions), `dashboard.sh` **69/69**, `totp.sh` **29/29**,
-`full-function.sh` **90/90**, `guarded-switch.sh` **38/38**, `production.sh` **61/61**,
-`agent-ui.sh` **34/34** (with the skip counter). The live run found three defects of
-the batch, all fixed: the rollback restored a locally built image with a digest
-reference that Docker cannot resolve (AUD-07), the TOTP seed was read from the page
-with a pattern of the old markup (the enrollment page was rebuilt → the suites could
-not log in — the extraction now reads the seed from the page, not from a fixed
-markup), and a soft-deleted project keeps its name (the suite created a project whose
-name was already taken → the honest 404 of the delete was correct).
+their prefix (`read.health`). The suites with the final binary:
+
+| Suite | Result |
+|---|---|
+| `test/e2e/phase1-api.sh` | **11/11** (the new suite with the status assertions) |
+| `test/e2e/totp.sh` | **29/29** |
+| `test/e2e/dashboard.sh` | **69/69** |
+| `test/e2e/full-function.sh` | **90/90** |
+| `test/e2e/guarded-switch.sh` | **38/38** |
+| `test/e2e/production.sh` | **61/61** |
+| `test/e2e/agent-ui.sh` | **34/34** (with the skip counter) |
+| `test/e2e/phase34.sh` | **13/13** |
+| `test/e2e/phase2.sh` | **12/12** |
+
+The live run found six defects of the batch, all fixed and committed:
+
+1. The rollback restored a locally built image with a digest reference that Docker
+   cannot resolve (AUD-07) — the locally built images keep their tag, and a resolved
+   reference must really resolve locally before it is stored.
+2. The TOTP seed was read from the page with a pattern of the old markup (the
+   enrollment page was rebuilt → the suites could not log in) — the extraction now
+   reads the seed from the page, not from a fixed markup.
+3. A soft-deleted project keeps its name (the suite created a project whose name was
+   already taken → the honest 404 of the delete was correct) — the suite uses a fresh
+   name now.
+4. A tag that was moved in the origin made the fetch fail ("would clobber existing
+   tag") and the environment stayed broken with `repo_unreadable` — the fetch now
+   forces the tags of the origin (they select the beta and production versions).
+5. The marker after a restore was read while the container was being replaced — the
+   suites wait for the container now.
+6. The auto-rollback after a failed build was expected by the suite, but in a
+   blue-green environment the old slot keeps serving (no rollback deployment) — the
+   suite checks the outcome now (the good version keeps serving).
+
+Two further findings came from the run itself and are not defects of the platform: the
+per-address limit of the sign-in (10 attempts per minute) refuses the second of two
+login-heavy suites that run in the same minute (the dashboard suite answers 429 — it
+passes when it runs alone), and the window of the phase-2 suite (150 s) is too short
+for a 120 s reconcile interval on a busy host (240 s now).
+
+The state of the host: the new binary (`aiployd` from the release build), the state
+backup `/root/aiploy-backup-audit-20261225-041212`, the rollback binary
+`/root/aiployd-pre-audit` (the published v0.6.0).
 
 ## What Is Out of Scope
 
