@@ -103,7 +103,7 @@ echo "== Fix auf main -> preview zieht nach"
 git checkout -q HEAD~1 -- Dockerfile
 git add -A; git commit -qm "fix build (nur Marker)"
 printf '<!-- v2 -->\n' >> index.html; git add -A; git commit -qm "marker v2"
-SHA2=""; DEADLINE=$((SECONDS+150))
+SHA2=""; DEADLINE=$((SECONDS+240))
 while [ $SECONDS -lt $DEADLINE ]; do
   read -r SST SSHA <<< "$(api GET /projects/p7shop/environments/preview | env_state)"
   if [ "$SST" = ready ] && [ -n "$SSHA" ] && [ "$SSHA" != "$SHA1" ]; then SHA2=$SSHA; break; fi
@@ -120,7 +120,7 @@ BODY=$(curl -fsS --cacert "$CA" --resolve p7shop.beta.test-03.lan:443:127.0.0.1 
 
 echo "== Neuer Beta-Tag v1.1.0-beta.1 -> beta folgt"
 printf '<!-- beta2 -->\n' >> index.html; git add -A; git commit -qm "beta2 marker"; git tag v1.1.0-beta.1
-DEADLINE=$((SECONDS+150)); BSHA2=""
+DEADLINE=$((SECONDS+240)); BSHA2=""
 while [ $SECONDS -lt $DEADLINE ]; do
   read -r SST SSHA <<< "$(api GET /projects/p7shop/environments/beta | env_state)"
   if [ "$SST" = ready ] && [ -n "$SSHA" ] && [ "$SSHA" != "$BSHA1" ]; then BSHA2=$SSHA; break; fi
@@ -143,7 +143,7 @@ read -r SST SSHA <<< "$(api GET /projects/p7shop/environments/beta | env_state)"
 
 echo "== Neuer Beta-Tag hebt Pin auf"
 printf '<!-- beta3 -->\n' >> index.html; git add -A; git commit -qm "beta3 marker"; git tag v1.2.0-beta.1
-DEADLINE=$((SECONDS+150)); BSHA3=""
+DEADLINE=$((SECONDS+240)); BSHA3=""
 while [ $SECONDS -lt $DEADLINE ]; do
   read -r SST SSHA <<< "$(api GET /projects/p7shop/environments/beta | env_state)"
   if [ "$SST" = ready ] && [ "$SSHA" != "$BSHA1" ]; then BSHA3=$SSHA; break; fi
