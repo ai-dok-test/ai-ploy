@@ -210,7 +210,47 @@ func (f *fakeRunner) imageInspect(c fakeCall) (string, bool) {
 		f.mu.Lock()
 		id := f.imageIDs[image]
 		f.mu.Unlock()
-		return id, true
+		if id != "" {
+			return id, true
+		}
+		// An image ID resolves if the image is known: the check "does the
+		// reference resolve in the local store" must answer yes for a
+		// known ID.
+		if strings.HasPrefix(image, "sha256:") {
+			f.mu.Lock()
+			for _, known := range f.imageIDs {
+				if known == image {
+					f.mu.Unlock()
+					return image, true
+				}
+			}
+			f.mu.Unlock()
+		}
+		// A reference with a digest resolves if the image of the repository
+		// is known: the check "does the reference resolve in the local
+		// store" must answer yes for a pinned reference. The digest of a
+		// LOCALLY BUILT image does not resolve — Docker reports a
+		// "RepoDigest" for it, but it is no manifest of the local store
+		// ("No such image").
+		if i := strings.Index(image, "@sha256:"); i > 0 {
+			f.mu.Lock()
+			var known, built bool
+			for img, d := range f.imageDigests {
+				for _, cand := range d {
+					if strings.HasSuffix(cand, image[i:]) {
+						known = true
+						if f.imageIDs[img] != "" {
+							built = true
+						}
+					}
+				}
+			}
+			f.mu.Unlock()
+			if known && !built {
+				return "sha256:resolved" + image[i+1:], true
+			}
+		}
+		return "", true
 	}
 	return "", true
 }

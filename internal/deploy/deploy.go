@@ -1030,8 +1030,10 @@ func (m *Manager) RunDeployment(depID string) {
 	// deployment collects the references of the resolved configuration and
 	// resolves them to immutable ones after the start.
 	imageRefs := map[string]string{}
+	builtServices := map[string]bool{}
 	for svcName, svc := range resolved.Services {
 		if _, hasBuild := svc["build"]; hasBuild && svc["build"] != nil {
+			builtServices[svcName] = true
 			imageRefs[svcName] = BaseProjectName(proj.Name, env.Kind, env.Branch) + "-" + svcName + ":" + shortSHA(sha)
 		} else if img, _ := svc["image"].(string); img != "" {
 			imageRefs[svcName] = img
@@ -1194,17 +1196,17 @@ func (m *Manager) RunDeployment(depID string) {
 	}
 
 	// The images exist locally now: their references are resolved to
-	// immutable ones (the digest of a pulled image, the ID of a locally
-	// built image). The stored references are the ones of the rollback: it
-	// starts the stack with them and with "pull_policy: never", so the last
-	// good version is restored and not a newer build of the same tag
-	// (docs/spec/04-deployments.md, "Override" and "Rollback").
+	// immutable ones (the digest of a pulled image; the locally built images
+	// keep their tag with the commit SHA). The stored references are the ones
+	// of the rollback: it starts the stack with them and with "pull_policy:
+	// never", so the last good version is restored and not a newer build of
+	// the same tag (docs/spec/04-deployments.md, "Override" and "Rollback").
 	//
 	// A rollback keeps its stored references: they are pinned already, and
 	// a resolution that fails must not replace a pinned reference with a
 	// tag.
 	if !isRollback {
-		m.pinImageReferences(dep.ID, ctx, imageRefs)
+		m.pinImageReferences(dep.ID, ctx, imageRefs, builtServices)
 	}
 
 	// Egress allowlist (phase C3): the rules follow the INCOMING deployment

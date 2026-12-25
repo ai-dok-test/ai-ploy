@@ -46,12 +46,31 @@ func (m *Manager) resolveImageReference(ctx context.Context, image string) strin
 		// Already pinned to a digest.
 		return image
 	}
-	if digest := m.imageDigest(ctx, image); digest != "" {
+	if digest := m.imageDigest(ctx, image); digest != "" && m.imageResolvesLocal(ctx, digest) {
 		return digest
 	}
-	// A locally built image has no digest: the ID of the image addresses
-	// the image itself and is immutable.
-	return m.imageID(ctx, image)
+	// A locally built image has no manifest digest: the ID of the image
+	// addresses the image itself and is immutable. It is only used when it
+	// really resolves in the local store.
+	if id := m.imageID(ctx, image); id != "" && m.imageResolvesLocal(ctx, id) {
+		return id
+	}
+	return ""
+}
+
+// imageResolvesLocal reports whether the reference addresses an image in the
+// local store.
+//
+// The check matters for the digest of a LOCALLY BUILT image: Docker reports
+// a "RepoDigest" for it, but the digest is no manifest of the local store —
+// a reference "<repo>@sha256:<digest>" of it cannot be resolved ("No such
+// image"). Only a reference that really resolves may be stored.
+func (m *Manager) imageResolvesLocal(ctx context.Context, ref string) bool {
+	out, err := m.inspectImage(ctx, "{{.Id}}", ref)
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(strings.TrimSpace(out), "sha256:")
 }
 
 // imageDigest returns the digest reference of a pulled image
@@ -105,19 +124,29 @@ func (m *Manager) inspectImage(ctx context.Context, format, image string) (strin
 }
 
 // pinImageReferences resolves the image references of a deployment to
-// immutable references (the digest of a pulled image, the ID of a locally
-// built image).
+// immutable references (the digest of a pulled image).
 //
 // The references are the ones of the rollback: it starts the stack with
 // them and with "pull_policy: never", so the last good version is restored
 // and not a newer build of the same tag.
 //
+// The LOCALLY BUILT images keep their tag: the tag carries the commit SHA
+// ("<project>-<env>-<service>:<sha>") and is immutable enough, and the
+// digest of a locally built image is no manifest digest — a reference
+// "<repo>@sha256:<digest>" of it cannot be resolved by Docker ("No such
+// image"). The rollback starts such a service with its tag and without a
+// pull: the local image is used, a missing one fails the rollback loudly.
+//
 // A reference that cannot be resolved keeps its tag: the resolution never
 // fails a deployment.
-func (m *Manager) pinImageReferences(depID string, ctx context.Context, imageRefs map[string]string) {
+func (m *Manager) pinImageReferences(depID string, ctx context.Context, imageRefs map[string]string, built map[string]bool) {
 	for _, name := range sortedRefNames(imageRefs) {
 		ref := imageRefs[name]
 		if ref == "" {
+			continue
+		}
+		if built != nil && built[name] {
+			// A locally built image: the tag with the commit SHA stays.
 			continue
 		}
 		pinned := m.resolveImageReference(ctx, ref)

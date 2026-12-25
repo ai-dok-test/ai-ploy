@@ -75,14 +75,20 @@ func deploymentRefs(t *testing.T, d store.Deployment) map[string]string {
 }
 
 // A successful deployment stores the immutable references of its images: the
-// digest of a pulled image, the ID of a locally built image.
+// digest of a pulled image; the locally built images keep their tag with the
+// commit SHA (their digest is no manifest digest and could not be resolved
+// by Docker).
 func TestDeploymentStoresPinnedImageReferences(t *testing.T) {
 	f := setupPipeline(t)
 	seedPinStack(f, "shop", "dev")
 	// The pulled image of the database has a digest.
 	f.runner.setImageDigests("postgres:16", []string{postgresDigest})
-	// The locally built image of the web service has no digest: its ID.
+	// The locally built image: Docker reports a "RepoDigest" for it, but it
+	// is no manifest of the local store — the reference
+	// "<repo>@sha256:<digest>" cannot be resolved ("No such image"). The tag
+	// with the commit SHA stays.
 	f.runner.setImageIDs("aiploy-shop-dev-web:0123456789ab", builtImageID)
+	f.runner.setImageDigests("aiploy-shop-dev-web:0123456789ab", []string{"aiploy-shop-dev-web@sha256:2222222222222222222222222222222222222222222222222222222222222222"})
 	dep := f.newDeployment("shop", "dev", "main", "agent")
 
 	f.mgr.RunDeployment(dep.ID)
@@ -95,8 +101,11 @@ func TestDeploymentStoresPinnedImageReferences(t *testing.T) {
 	if got := refs["db"]; got != postgresDigest {
 		t.Errorf("the reference of the database = %q, want %q (the digest)", got, postgresDigest)
 	}
-	if got := refs["web"]; got != builtImageID {
-		t.Errorf("the reference of the web service = %q, want %q (the image ID)", got, builtImageID)
+	// The locally built image keeps its tag (the tag carries the commit
+	// SHA): the digest of a locally built image is no manifest digest and
+	// could not be resolved by Docker ("No such image").
+	if got := refs["web"]; got != "aiploy-shop-dev-web:0123456789ab" {
+		t.Errorf("the reference of the web service = %q, want the tag with the commit SHA", got)
 	}
 }
 
@@ -195,6 +204,17 @@ func TestResolveImageReference(t *testing.T) {
 	f.runner.setImageIDs("myapp:1", builtImageID)
 	if got := f.mgr.resolveImageReference(context.Background(), "myapp:1"); got != builtImageID {
 		t.Errorf("resolveImageReference = %q, want the image ID %q", got, builtImageID)
+	}
+	// A digest that does not resolve in the local store is not used: the
+	// tag stays (the reference of a locally built image is such a case —
+	// Docker reports a "RepoDigest" for it, but it is no manifest digest
+	// and the reference cannot be resolved: "No such image").
+	f.runner.setImageDigests("local:1", []string{"local@sha256:3333333333333333333333333333333333333333333333333333333333333333"})
+	f.runner.setImageIDs("local:1", "sha256:3333333333333333333333333333333333333333333333333333333333333333")
+	f.runner.setImageDigests("other:1", []string{"other@sha256:4444444444444444444444444444444444444444444444444444444444444444"})
+	f.runner.setImageIDs("other:1", "sha256:4444444444444444444444444444444444444444444444444444444444444444")
+	if got := f.mgr.resolveImageReference(context.Background(), "other:1"); got != "sha256:4444444444444444444444444444444444444444444444444444444444444444" {
+		t.Errorf("resolveImageReference = %q, want the image ID (the digest does not resolve locally)", got)
 	}
 	// Nothing to resolve: the empty string (the caller keeps the tag).
 	if got := f.mgr.resolveImageReference(context.Background(), "redis:7"); got != "" {
