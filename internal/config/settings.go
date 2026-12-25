@@ -42,12 +42,12 @@ var settingKeys = []SettingKey{
 	{"listen", "AIPLOY_LISTEN", "startup", KindStartup},
 	{"state_dir", "AIPLOY_STATE_DIR", "startup", KindStartup},
 	{"dashboard_listen", "AIPLOY_DASHBOARD_LISTEN", "startup", KindStartup},
-	// Agent-UI (docs/plan/agent-ui.md §6.1): the gate in front of the
-	// OpenCode container, its upstream and the hostname of the web UI.
-	// Start-up settings: the gate is a listener like the dashboard.
-	{"agent_ui_listen", "AIPLOY_AGENT_UI_LISTEN", "startup", KindStartup},
-	{"agent_ui_upstream", "AIPLOY_AGENT_UI_UPSTREAM", "startup", KindStartup},
-	{"agent_ui_host", "AIPLOY_AGENT_UI_HOST", "startup", KindStartup},
+	// The agent cockpit (spec 08 §2.2): the name of the agent container
+	// and the environment file of Caddy with the Basic header of the
+	// OpenCode server. Start-up settings: the container and the file are
+	// read once at daemon start.
+	{"agent_ui_container", "AIPLOY_AGENT_UI_CONTAINER", "startup", KindStartup},
+	{"agent_ui_env_file", "AIPLOY_AGENT_UI_ENV_FILE", "startup", KindStartup},
 	{"enroll_listen", "AIPLOY_ENROLL_LISTEN", "startup", KindStartup},
 	{"caddy_admin_socket", "AIPLOY_CADDY_ADMIN_SOCKET", "startup", KindStartup},
 	{"caddy_config_path", "AIPLOY_CADDY_CONFIG_PATH", "startup", KindStartup},
@@ -130,21 +130,16 @@ func ApplySetting(c *Config, key, value string) error {
 			return fmt.Errorf("dashboard_listen must be a loopback IP address (127.0.0.0/8 or ::1) or empty, got %q", value)
 		}
 		c.DashboardListen = value
-	case "agent_ui_listen":
-		if value != "" && !isLoopbackListen(value) {
-			return fmt.Errorf("agent_ui_listen must be a loopback IP address (127.0.0.0/8 or ::1) or empty, got %q", value)
+	case "agent_ui_container":
+		if err := validAgentContainer(value); err != nil {
+			return err
 		}
-		c.AgentUIListen = value
-	case "agent_ui_upstream":
-		if !isLoopbackListen(value) {
-			return fmt.Errorf("agent_ui_upstream must be a loopback IP address (127.0.0.0/8 or ::1), got %q", value)
+		c.AgentUIContainerName = value
+	case "agent_ui_env_file":
+		if err := validAgentEnvFile(value); err != nil {
+			return err
 		}
-		c.AgentUIUpstream = value
-	case "agent_ui_host":
-		if value != "" && !validHostname(value) {
-			return fmt.Errorf("agent_ui_host %q is not a valid hostname (labels of letters, digits and hyphens)", value)
-		}
-		c.AgentUIHost = value
+		c.AgentUIEnvFilePath = value
 	case "enroll_listen":
 		if !isLoopbackListen(value) {
 			return fmt.Errorf("enroll_listen must always be a loopback IP address (127.0.0.0/8 or ::1), got %q", value)
@@ -340,12 +335,10 @@ func ReadSetting(c Config, key string) (string, bool) {
 		return c.StateDir, true
 	case "dashboard_listen":
 		return c.DashboardListen, true
-	case "agent_ui_listen":
-		return c.AgentUIListen, true
-	case "agent_ui_upstream":
-		return c.AgentUIUpstream, true
-	case "agent_ui_host":
-		return c.AgentUIHost, true
+	case "agent_ui_container":
+		return c.AgentUIContainerName, true
+	case "agent_ui_env_file":
+		return c.AgentUIEnvFilePath, true
 	case "enroll_listen":
 		return c.EnrollListen, true
 	case "caddy_admin_socket":

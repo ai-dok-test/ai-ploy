@@ -285,6 +285,8 @@ func crumbsFor(path string) []Crumb {
 			return "Metriken"
 		case "production":
 			return "Produktion"
+		case "agent":
+			return "Agent"
 		case "pending":
 			return "Bestätigen"
 		default:

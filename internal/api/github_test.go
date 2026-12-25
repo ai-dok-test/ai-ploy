@@ -69,7 +69,7 @@ func setupGitHubAPI(t *testing.T, ghURL string) testEnv {
 	agent, _, _ := st.NewToken("agent", "agent", "")
 	oper, _, _ := st.NewToken("operator", "operator", "")
 	scoped, _, _ := st.NewToken("scoped", "agent", "shop")
-	return testEnv{srv: ts, agent: agent, oper: oper, scoped: scoped, st: st}
+	return testEnv{srv: ts, agent: agent, oper: oper, scoped: scoped, st: st, api: srv}
 }
 
 // ghAudit reports whether an audit action exists.

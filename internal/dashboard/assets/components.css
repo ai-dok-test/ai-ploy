@@ -760,3 +760,66 @@ html.js .tabpanel[data-active="true"] {
   z-index: 30;
   background: var(--backdrop);
 }
+
+/* The agent cockpit (spec 08 §2.3): the embedded interface of the agent
+   beside the sidebar of the project. The chat is the interface of
+   OpenCode — embedded, not rebuilt; the sidebar shows what OpenCode cannot
+   know. */
+.agent-grid {
+  display: grid;
+  gap: 1.25rem;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+}
+
+/* From 64rem the sidebar of the cockpit stands next to the chat. */
+@media (min-width: 64rem) {
+  .agent-grid {
+    grid-template-columns: minmax(0, 2fr) minmax(20rem, 1fr);
+  }
+}
+
+.agent-chat {
+  min-width: 0;
+}
+
+.agent-frame {
+  display: block;
+  width: 100%;
+  height: 70vh;
+  min-height: 30rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.agent-side {
+  display: grid;
+  gap: 1rem;
+  min-width: 0;
+}
+
+.agent-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .75rem;
+  align-items: center;
+  margin-top: .75rem;
+}
+
+.agent-list {
+  margin: .5rem 0 0;
+  padding-left: 1.25rem;
+}
+
+.agent-frame-missing {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 12rem;
+  padding: 1rem;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-2);
+  text-align: center;
+}

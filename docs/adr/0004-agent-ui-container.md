@@ -5,6 +5,10 @@
   32/32 — the isolation from inside the container, the gate with password + TOTP,
   the agent working over the API, the firewall exception exactly once; `docs/plan/verifikation.md`
   SEC-19, SEC-20, OPS-17). No release published.
+  **Superseded in part by ADR 0005** (2026-12-25, `docs/adr/0005-agent-cockpit-dashboard.md`):
+  the address `opencode.<domain>` and the gate in front of it disappear — the interface
+  moves into the dashboard. The container, its hardening, its network, the single firewall
+  exception and the access channel of the agent (API, token and mTLS) **stay in force**.
 - Evidence: `internal/agentui/` (the gate), `internal/proxy/proxy.go` (the site
   block and `VerifyAgentUIRendered`), `internal/config/config.go` (the start-up
   keys), `install/firewall.sh` (chain `AIPLOY-AGENT`), `test/firewall-agent-ui.sh`
@@ -12,7 +16,8 @@
 - Reference: `docs/plan/agent-ui.md` (the plan), `docs/spec/01-systemarchitektur.md`
   (the third agent variant), `docs/spec/05-installer.md` (the installer),
   `docs/spec/06-sicherheit.md` (T13), `docs/adr/0002-rootless-docker.md` (the
-  format of an ADR)
+  format of an ADR), `docs/adr/0005-agent-cockpit-dashboard.md` (the amendment),
+  `docs/intent/agent-cockpit.md` (the intent of the amendment)
 
 ## Context
 
@@ -230,5 +235,8 @@ networked apart and published on the loopback only.
 - The dashboard card for the agent-UI (plan §10) is **not implemented**; the
   status of the container, the hint to the URL and the password reset of the
   gate access are still operator commands.
+  **Superseded on 2026-12-25 (ADR 0005):** the interface is embedded in the
+  dashboard under `/agent/` (the page of the project) — the card is the cockpit
+  page, the gate is gone.
 - Vulnerabilities in OpenCode itself and in Bun/OMOS are not covered by any
   measure of this ADR — they are part of the residual risk of T13.

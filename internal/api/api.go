@@ -24,6 +24,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"aiploy/internal/agentcockpit"
 	"aiploy/internal/config"
 	"aiploy/internal/deploy"
 	"aiploy/internal/hosts"
@@ -61,10 +62,27 @@ type Server struct {
 	// hosts is the manager of the attached hosts (phase D, spec 07 §4.7);
 	// nil until the daemon start wires it (UseHosts).
 	hosts *hosts.Manager
+	// cockpit is the manager of the agent cockpit (spec 08); nil until the
+	// daemon start wires it (UseAgentCockpit). Without it the agent
+	// interface is not available — the endpoints of the cockpit answer
+	// 409 agent_not_configured.
+	cockpit *agentcockpit.Manager
+	// credMu and creds hold the write credentials of the agent path in
+	// the memory of the platform (spec 08 §5). They are never persisted:
+	// a credential lives until it expires (about an hour).
+	credMu sync.Mutex
+	creds  map[string]writeCredential
 }
 
 func NewServer(cfg config.Config, st *store.Store, mgr *deploy.Manager) *Server {
-	return &Server{cfg: cfg, st: st, mgr: mgr, rate: map[string]map[string]int{}, readAudit: map[string]map[string]int{}}
+	return &Server{cfg: cfg, st: st, mgr: mgr, rate: map[string]map[string]int{}, readAudit: map[string]map[string]int{}, creds: map[string]writeCredential{}}
+}
+
+// UseAgentCockpit wires the manager of the agent cockpit (spec 08). The
+// daemon start calls it: the manager owns the OpenCode server of the agent
+// container and the files of the project directories.
+func (s *Server) UseAgentCockpit(m *agentcockpit.Manager) {
+	s.cockpit = m
 }
 
 // Cfg returns the configuration the request handlers use: the current
@@ -606,6 +624,10 @@ func (s *Server) Handler() http.Handler {
 	// secrets (own files, same conventions: auth, operator rules, audit).
 	s.registerGitHubRoutes(mux)
 	s.registerRegistryRoutes(mux)
+	// Phase F: the agent cockpit (spec 08) — the repository facts, the
+	// write credential, the project-scoped token and the state of the
+	// agent interface.
+	s.registerAgentRoutes(mux)
 	// Phase D: production and the project extensions, environment and
 	// platform logs with the audit filters, metrics (own files).
 	s.registerProductionRoutes(mux)

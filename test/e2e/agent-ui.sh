@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Agent-UI end-to-end test (docs/plan/agent-ui.md §12.2 and §12.3).
-# Runs on the hosting host as root against the live agent-UI behind Caddy
-# (https://opencode.<domain>).
+# Agent-UI end-to-end test (docs/plan/agent-ui.md §12.2 and §12.3,
+# docs/spec/08-agent-cockpit.md §12).
+# Runs on the hosting host as root against the live agent-UI behind Caddy.
+# The interface hangs in the dashboard (ADR 0005): the route is /agent/ on
+# the dashboard host and it inherits the session of the operator.
 #
 #   Part A: the isolation of the container (the negative tests of §12.3 —
 #            from INSIDE the container: no loopback of the host, no Docker
 #            socket, no host paths, no LAN, no cloud metadata, no foreign
 #            container network, uid 1000, no capabilities)
-#   Part B: the gate (no session -> 302 to the sign-in, a wrong password
-#            -> 401, the sign-in with password + TOTP -> the web UI)
+#   Part B: the cockpit (no session -> 302 to the sign-in of the dashboard,
+#            a wrong password -> 401, the sign-in with password + TOTP ->
+#            the embedded interface and its API)
 #   Part C: the agent works over the API (token + mTLS: whoami, a project
 #            and a deploy whose URL answers)
 #   Part D: the firewall exception exists exactly once and the route
@@ -16,8 +19,8 @@
 #
 # The operator password is read from AIPLOY_DASHBOARD_PASSWORD_FILE (0600).
 # The TOTP seed is either given in AIPLOY_AGENTUI_TOTP_SECRET or taken from
-# the enrollment page of the gate (the gate and the dashboard share the
-# seed of the operator account).
+# the enrollment page of the dashboard (the account of the operator has one
+# seed).
 #
 # Discipline (a check that was never executed must not look green):
 #   * a part that cannot run is counted as SKIP and named in the summary;
@@ -37,7 +40,7 @@ set -uo pipefail
 DOMAIN=$(awk -F': ' '/^domain:/{print $2}' /etc/aiploy/config.yaml)
 CA_DIR=$(awk -F': ' '/^ca_dir:/{print $2}' /etc/aiploy/config.yaml)
 ROOT="$CA_DIR/root.crt"
-BASE="https://opencode.$DOMAIN"
+BASE="https://ai-ploy.$DOMAIN"
 CONTAINER=aiploy-agent-ui
 AGENT_NET=aiploy-agent-ui
 AGENT_SUBNET=10.99.0.0/24
@@ -72,12 +75,22 @@ container_running(){ docker ps --format '{{.Names}}' > "$D/ps.names" 2>/dev/null
 J=$(mktemp); D=$(mktemp -d); trap 'rm -f "$J"; rm -rf "$D"' EXIT
 PW=$(head -1 "$PWFILE")
 
-ORIGIN="https://opencode.$DOMAIN"
+ORIGIN="https://ai-ploy.$DOMAIN"
 req(){ curl -sS --cacert "$ROOT" --max-time 20 -H "Origin: $ORIGIN" \
-  --resolve "opencode.$DOMAIN:443:127.0.0.1" -b "$J" -c "$J" "$@"; }
+  --resolve "ai-ploy.$DOMAIN:443:127.0.0.1" -b "$J" -c "$J" "$@"; }
 code(){ req -o /dev/null -w '%{http_code}' "$@"; }
 csrfval(){ # the pre-session CSRF token of a form (the cookie holds "<issued>-<token>")
-  awk -v n="${1:-__Host-opencode_csrf_login}" '$6==n{print $7}' "$J" | head -1 | sed 's/^[0-9]*-//'
+  awk -v n="${1:-__Host-aiploy_csrf_login}" '$6==n{print $7}' "$J" | head -1 | sed 's/^[0-9]*-//'
+}
+totp_secret(){ # $1 = page file -> prints the base32 seed of the enrollment
+  python3 - "$1" <<'PYEOF2'
+import re, sys
+h = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"otpauth://[^\"'\s<>]*secret=([A-Z2-7]{16,})", h)
+if not m:
+    m = re.search(r"Schlüssel \(Base32\).{0,300}?<strong>\s*([A-Z2-7]{16,})\s*</strong>", h, re.S)
+print(m.group(1) if m else "")
+PYEOF2
 }
 totp_code(){ # base32 secret -> current 6-digit code (python3, stdlib only)
   python3 - "$1" <<'PYEOF'
@@ -191,12 +204,11 @@ else
 fi
 
 echo
-echo "== Part B: das Gate"
+echo "== Part B: das Cockpit im Dashboard"
 # Das Konto wird zurueckgesetzt (Muster der Dashboard-Suite): das Passwort
-# kommt aus der Passwortdatei, der TOTP-Seed wird geloescht. Der Seed der
-# Einrichtung ist damit bekannt — das Gate und das Dashboard teilen ihn.
-# Mit AIPLOY_AGENTUI_NO_RESET=1 wird der Seed nicht zurueckgesetzt (dann
-# muss AIPLOY_AGENTUI_TOTP_SECRET gesetzt sein).
+# kommt aus der Passwortdatei, der TOTP-Seed wird geloescht. Mit
+# AIPLOY_AGENTUI_NO_RESET=1 wird der Seed nicht zurueckgesetzt (dann muss
+# AIPLOY_AGENTUI_TOTP_SECRET gesetzt sein).
 if [ "${AIPLOY_AGENTUI_NO_RESET:-0}" != "1" ]; then
   if "${AIPLOY_BIN:-/usr/local/bin/aiployd}" operator set --user "$USER_NAME" --password-file "$PWFILE" >/dev/null 2>&1; then
     info "Konto zurueckgesetzt (Passwort aus der Passwortdatei, TOTP-Seed geloescht)"
@@ -204,45 +216,37 @@ if [ "${AIPLOY_AGENTUI_NO_RESET:-0}" != "1" ]; then
     info "das Konto konnte nicht zurueckgesetzt werden — der TOTP-Seed muss ueber AIPLOY_AGENTUI_TOTP_SECRET bekannt sein"
   fi
 fi
-C=$(code "$BASE/")
+# Ohne Sitzung antwortet die Route /agent/ mit einer Weiterleitung auf die
+# Anmeldung des Dashboards (der forward_auth von Caddy fragt das Dashboard).
+C=$(code "$BASE/agent/")
 case "$C" in
-  30[0-9]) ok "ohne Sitzung antwortet die WebUI mit $C (Weiterleitung auf die Anmeldung)" ;;
-  401|403) ok "ohne Sitzung antwortet die WebUI mit $C" ;;
-  *) bad "ohne Sitzung antwortet die WebUI mit $C (want 302/401)" ;;
+  30[0-9]) ok "ohne Sitzung antwortet die Route /agent/ mit $C (Weiterleitung auf die Anmeldung)" ;;
+  401|403) ok "ohne Sitzung antwortet die Route /agent/ mit $C" ;;
+  *) bad "ohne Sitzung antwortet die Route /agent/ mit $C (want 302/401)" ;;
 esac
-C=$(code -L "$BASE/__aiploy/login")
-expect "$C" "200" "die Anmeldeseite antwortet mit 200"
-# Die Weiterleitung der WebUI zeigt auf die Anmeldung des Gates.
-LOC=$(curl -sS --cacert "$ROOT" --max-time 20 -H "Origin: $ORIGIN" -o /dev/null -w '%{redirect_url}' \
-  --resolve "opencode.$DOMAIN:443:127.0.0.1" "$BASE/")
-case "$LOC" in
-  *"/__aiploy/login"*) ok "die Weiterleitung zeigt auf die Anmeldung ($LOC)" ;;
-  *) bad "die Weiterleitung zeigt nicht auf die Anmeldung ($LOC)" ;;
-esac
-# Ein falsches Passwort wird abgelehnt.
-CSRF=$(csrfval __Host-opencode_csrf_login)
-C=$(code -X POST -d "_csrf=$CSRF" -d "username=$USER_NAME" -d "password=falsch-falsch-falsch" "$BASE/__aiploy/login")
-expect "$C" "401" "ein falsches Passwort antwortet mit 401"
-# Die Anmeldung mit Passwort (und TOTP).
+# Die Anmeldung des Dashboards (Passwort und TOTP) oeffnet die Sitzung, die
+# die eingebettete Schnittstelle erbt.
+rm -f "$J"
+req -o "$D/page" "$BASE/login" >/dev/null
+CSRF=$(csrfval __Host-aiploy_csrf_login)
 if [ -z "$CSRF" ]; then
-  bad "das CSRF-Cookie des Gates fehlt"
+  bad "das CSRF-Cookie der Anmeldung fehlt"
 else
-  rm -f "$J"
-  CSRF=$(curl -sS --cacert "$ROOT" --max-time 20 -H "Origin: $ORIGIN" --resolve "opencode.$DOMAIN:443:127.0.0.1" -c "$J" "$BASE/__aiploy/login" \
-    | sed -n 's/.*name="_csrf" value="\([^"]*\)".*/\1/p' | head -1)
-  RED=$(curl -sS --cacert "$ROOT" --max-time 20 -H "Origin: $ORIGIN" -o /dev/null -w '%{redirect_url}' --resolve "opencode.$DOMAIN:443:127.0.0.1" \
-    -b "$J" -c "$J" -X POST -d "_csrf=$CSRF" -d "username=$USER_NAME" --data-urlencode "password=$PW" "$BASE/__aiploy/login")
+  # Ein falsches Passwort wird abgelehnt.
+  C=$(code -X POST -H "Origin: $ORIGIN" -d "_csrf=$CSRF" -d "username=$USER_NAME" -d "password=falsch-falsch-falsch" "$BASE/login")
+  expect "$C" "401" "ein falsches Passwort antwortet mit 401"
+  # Das richtige Passwort fuehrt zum TOTP-Schritt (oder in die Einrichtung).
+  RED=$(req -o /dev/null -w '%{redirect_url}' -X POST -H "Origin: $ORIGIN"     -d "_csrf=$CSRF" -d "username=$USER_NAME" --data-urlencode "password=$PW" "$BASE/login")
   case "$RED" in
     *"/login/totp-setup"*)
       ok "die Anmeldung endet in der Einrichtung des Authenticators"
-      SEC=$(curl -sS --cacert "$ROOT" --max-time 20 -H "Origin: $ORIGIN" --resolve "opencode.$DOMAIN:443:127.0.0.1" -b "$J" -c "$J" "$BASE/__aiploy/login/totp-setup" \
-        | sed -n 's/.*<code>\([A-Z2-7]\{16,\}\)<\/code>.*/\1/p' | head -1)
+      req -o "$D/page" "$BASE/login/totp-setup" >/dev/null
+      SEC=$(totp_secret "$D/page")
       if [ -z "$SEC" ]; then
         bad "der Schluessel der Einrichtung wurde nicht angezeigt"
       else
-        CSRF=$(curl -sS --cacert "$ROOT" --max-time 20 -H "Origin: $ORIGIN" --resolve "opencode.$DOMAIN:443:127.0.0.1" -b "$J" -c "$J" "$BASE/__aiploy/login/totp-setup" \
-          | sed -n 's/.*name="_csrf" value="\([^"]*\)".*/\1/p' | head -1)
-        C=$(code -X POST -d "_csrf=$CSRF" -d "code=$(totp_code "$SEC")" "$BASE/__aiploy/login/totp-setup")
+        CSRF=$(csrfval __Host-aiploy_csrf_totp_setup)
+        C=$(code -X POST -H "Origin: $ORIGIN" -d "_csrf=$CSRF" -d "code=$(totp_code "$SEC")" "$BASE/login/totp-setup")
         expect "$C" "303" "die Einrichtung des Authenticators antwortet mit 303"
       fi
       ;;
@@ -251,32 +255,33 @@ else
       if [ -z "$TOTP_SECRET" ]; then
         bad "der TOTP-Schluessel ist unbekannt (AIPLOY_AGENTUI_TOTP_SECRET fehlt)"
       else
-        CSRF=$(curl -sS --cacert "$ROOT" --max-time 20 -H "Origin: $ORIGIN" --resolve "opencode.$DOMAIN:443:127.0.0.1" -b "$J" -c "$J" "$BASE/__aiploy/login/totp" \
-          | sed -n 's/.*name="_csrf" value="\([^"]*\)".*/\1/p' | head -1)
-        C=$(code -X POST -d "_csrf=$CSRF" -d "code=$(totp_code "$TOTP_SECRET")" "$BASE/__aiploy/login/totp")
+        req -o "$D/page" "$BASE/login/totp" >/dev/null
+        CSRF=$(csrfval __Host-aiploy_csrf_totp)
+        C=$(code -X POST -H "Origin: $ORIGIN" -d "_csrf=$CSRF" -d "code=$(totp_code "$TOTP_SECRET")" "$BASE/login/totp")
         expect "$C" "303" "der TOTP-Schritt antwortet mit 303"
       fi
       ;;
     *) bad "die Anmeldung endet unerwartet ($RED)" ;;
   esac
-  # Mit der Sitzung liefert die WebUI die Seite des Agenten.
-  C=$(code "$BASE/")
+  # Mit der Sitzung liefert die eingebettete Schnittstelle die Seite des
+  # Agenten.
+  C=$(code "$BASE/agent/")
   if [ "$C" = "200" ]; then
-    ok "mit der Sitzung liefert die WebUI die Seite (200)"
-    T=$(req "$BASE/" 2>/dev/null | head -c 400)
+    ok "mit der Sitzung liefert die Route /agent/ die Seite (200)"
+    T=$(req "$BASE/agent/" 2>/dev/null | head -c 400)
     case "$T" in
-      *opencode*|*OpenCode*|*doctype*|*DOCTYPE*) ok "die WebUI liefert HTML" ;;
-      *) bad "die WebUI liefert kein HTML: ${T:0:120}" ;;
+      *opencode*|*OpenCode*|*doctype*|*DOCTYPE*) ok "die Oberflaeche liefert HTML" ;;
+      *) bad "die Oberflaeche liefert kein HTML: ${T:0:120}" ;;
     esac
     # Die API-Aufrufe der Oberflaeche MUESSEN 200 liefern: antworten sie
     # 401, fehlt der Basic-Header des OpenCode-Servers (die Variable in der
     # Umgebung von Caddy) und die Oberflaeche zeigt statt des
     # Anwendungsfensters ihre Pairing-Seite (LIVE-Befund test-03: das
     # Schema 'Basic' stand doppelt im Header).
-    ACODE=$(code "$BASE/api/info")
-    expect "$ACODE" "200" "die API der WebUI antwortet mit 200 (der Basic-Header wird gesetzt)"
+    ACODE=$(code "$BASE/agent/api/info")
+    expect "$ACODE" "200" "die API der Oberflaeche antwortet mit 200 (der Basic-Header wird gesetzt)"
   else
-    bad "mit der Sitzung antwortet die WebUI mit $C (want 200)"
+    bad "mit der Sitzung antwortet die Route /agent/ mit $C (want 200)"
   fi
 fi
 
@@ -346,8 +351,11 @@ fi
 if [ "$(systemctl list-unit-files 2>/dev/null | grep -c '^aiployd\.service')" -gt 0 ]; then
   systemctl restart aiployd
   sleep 3
-  C=$(code "$BASE/__aiploy/login")
-  expect "$C" "200" "die Route ueberlebt den Neustart von aiployd"
+  C=$(code "$BASE/agent/")
+  case "$C" in
+    200|30[0-9]) ok "die Route /agent/ ueberlebt den Neustart von aiployd (antwortet $C)" ;;
+    *) bad "die Route /agent/ antwortet nach dem Neustart mit $C" ;;
+  esac
 else
   skip_optional "der Neustart von aiployd" "kein aiployd.service"
 fi

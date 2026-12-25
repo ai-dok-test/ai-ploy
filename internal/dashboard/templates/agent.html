@@ -1,0 +1,145 @@
+{{define "page-title"}}Agent · {{.Data.Project}}{{end}}
+{{define "content"}}
+<h1>Agent · {{.Data.Project}}</h1>
+<p class="muted">Host {{.HostID}} · <a href="{{.Data.Base}}">zum Host</a> · <a href="{{.Data.ProjectPath}}">zum Projekt</a> · <a href="{{.Data.ProjectPath}}/production">zur Produktion</a></p>
+
+{{if not .Data.Available}}
+<p class="flash error">Die Agent-Schnittstelle ist nicht verfügbar: {{.Data.Reason}}</p>
+{{end}}
+
+<div class="agent-grid">
+  <section class="agent-chat">
+    <h2 class="section-title">Chat</h2>
+    {{if .Data.Available}}
+    <iframe class="agent-frame" src="{{.Data.AgentURL}}" title="Agent-Oberfläche von {{.Data.Project}}" referrerpolicy="same-origin"></iframe>
+    {{else}}
+    <p class="muted agent-frame-missing">Die eingebettete Schnittstelle ist nicht erreichbar — der Container des Agenten läuft nicht oder der OpenCode-Server antwortet nicht.</p>
+    {{end}}
+    <form method="post" action="{{.Data.Path}}/session" class="agent-actions">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <button type="submit" class="primary">Sitzung starten</button>
+      <span class="muted">Die Sitzung landet im Verzeichnis <code>{{.Data.Directory}}</code> des Projekts.</span>
+    </form>
+  </section>
+
+  <aside class="agent-side">
+
+  <section class="card">
+    <header class="card-header">
+      <h2 class="card-title">Projekt</h2>
+    </header>
+    <div class="card-body">
+      <p>Zustand: <span class="badge {{.Data.StateClass}}" data-poll="{{.Data.PollPath}}" data-poll-text="state">{{.Data.State}}</span></p>
+      <p>URL: <span data-poll="{{.Data.PollPath}}" data-poll-text="url">{{if .Data.URL}}{{.Data.URL}}{{else}}–{{end}}</span></p>
+      <p>Deployment: <span data-poll="{{.Data.PollPath}}" data-poll-text="deployment">{{if .Data.Deployment}}{{.Data.Deployment}}{{else}}–{{end}}</span>
+        <span class="muted" data-poll="{{.Data.PollPath}}" data-poll-text="ref">{{if .Data.Ref}}{{.Data.Ref}}{{end}}</span>
+        <span class="muted" data-poll="{{.Data.PollPath}}" data-poll-text="sha">{{if .Data.SHA}}{{.Data.SHA}}{{end}}</span></p>
+      <p class="muted">Verzeichnis im Container: <code data-poll="{{.Data.PollPath}}" data-poll-text="directory">{{.Data.Directory}}</code></p>
+    </div>
+  </section>
+
+  <section class="card">
+    <header class="card-header">
+      <h2 class="card-title">Leiter</h2>
+    </header>
+    <div class="card-body">
+      {{if .Data.Envs}}
+      <ul class="agent-list">
+        {{range .Data.Envs}}
+        <li>
+          {{.Kind}} · <a href="{{.Path}}">{{if .URL}}{{.URL}}{{else}}{{.Path}}{{end}}</a> · <span class="badge">{{.State}}</span>
+          {{if .CanReconcile}}
+          <form method="post" action="{{$.Data.Path}}/reconcile" class="inline">
+            <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+            <input type="hidden" name="env" value="{{.Kind}}">
+            <button type="submit">Reconciliation anstoßen</button>
+          </form>
+          {{end}}
+        </li>
+        {{end}}
+      </ul>
+      {{else}}
+      <p class="muted">Keine preview- oder beta-Umgebung vorhanden.</p>
+      {{end}}
+    </div>
+  </section>
+
+  <section class="card">
+    <header class="card-header">
+      <h2 class="card-title">Sitzungen</h2>
+    </header>
+    <div class="card-body">
+      <div class="table-scroll">
+      <table>
+        <caption>Sitzungen des Projekts</caption>
+        <thead>
+          <tr><th scope="col">Titel</th><th scope="col">ID</th><th scope="col">Aktualisiert</th></tr>
+        </thead>
+        <tbody>
+          {{range .Data.Sessions}}
+          <tr>
+            <td data-label="Titel"><a href="{{.Link}}">{{.Title}}</a></td>
+            <td data-label="ID"><code>{{.ID}}</code></td>
+            <td data-label="Aktualisiert">{{.Updated}}</td>
+          </tr>
+          {{else}}<tr><td colspan="3">Noch keine Sitzung in diesem Projekt.</td></tr>{{end}}
+        </tbody>
+      </table>
+      </div>
+    </div>
+    <div class="card-footer">
+      <p class="muted"><span data-poll="{{.Data.PollPath}}" data-poll-text="sessions">0</span> Sitzungen · Verzeichnis <code>{{.Data.Directory}}</code></p>
+    </div>
+  </section>
+
+  <section class="card">
+    <header class="card-header">
+      <h2 class="card-title">GitHub</h2>
+    </header>
+    <div class="card-body">
+      <p>Repository: {{if .Data.Owner}}<code>{{.Data.Owner}}/{{.Data.Repo}}</code>{{else}}–{{end}}{{if .Data.DefaultBranch}} · Branch <code>{{.Data.DefaultBranch}}</code>{{end}}</p>
+      <p>Installation: {{if .Data.InstallID}}<code>{{.Data.InstallID}}</code>{{else}}keine{{end}} · App: {{if .Data.AppConfigured}}konfiguriert{{else}}nicht konfiguriert{{end}}</p>
+      <p>Schreib-Credential: <span data-poll="{{.Data.PollPath}}" data-poll-text="write_credential">{{.Data.WriteCredential}}</span></p>
+      <p>Token des Agenten: <span data-poll="{{.Data.PollPath}}" data-poll-text="token">{{.Data.TokenState}}</span></p>
+      <p class="muted">Branches: <span data-poll="{{.Data.PollPath}}" data-poll-text="branches">{{.Data.Branches}}</span> · offene Pull Requests: <span data-poll="{{.Data.PollPath}}" data-poll-text="pull_requests">{{.Data.PullRequests}}</span>{{if .Data.Truncated}} · Liste gekürzt{{end}}</p>
+    </div>
+    <div class="card-footer">
+      <form method="post" action="{{.Data.Path}}/token">
+        <input type="hidden" name="_csrf" value="{{.CSRF}}">
+        <button type="submit" class="primary">Agent einrichten</button>
+      </form>
+      <form method="post" action="{{.Data.Path}}/github/delete">
+        <input type="hidden" name="_csrf" value="{{.CSRF}}">
+        <button type="submit" class="danger">GitHub trennen</button>
+      </form>
+    </div>
+  </section>
+
+  <section class="card">
+    <header class="card-header">
+      <h2 class="card-title">Stabile Tags</h2>
+    </header>
+    <div class="card-body">
+      <p>Neuester stabiler Tag: <span data-poll="{{.Data.PollPath}}" data-poll-text="tag">{{if .Data.Tags}}{{(index .Data.Tags 0).Tag}}{{else}}–{{end}}</span></p>
+      <ul class="agent-list">
+        {{range .Data.Tags}}<li><code>{{.Tag}}</code> <span class="muted">{{.SHA}}</span></li>{{else}}<li class="muted">Keine stabilen Tags gefunden.</li>{{end}}
+      </ul>
+    </div>
+    <div class="card-footer">
+      <form method="post" action="{{.Data.Path}}/promote" class="agent-actions">
+        <input type="hidden" name="_csrf" value="{{.CSRF}}">
+        <label>Tag
+          <select name="tag">
+            {{range .Data.Tags}}<option value="{{.Tag}}">{{.Tag}}</option>{{else}}<option value="">– keine Tags –</option>{{end}}
+          </select>
+        </label>
+        <label>Backup vorher <input type="checkbox" name="backup" checked></label>
+        <button type="submit" class="primary">Promoten</button>
+      </form>
+      <p class="muted">Der Agent taggt, der Operator promotet — Production wird nie automatisch ausgerollt.</p>
+    </div>
+  </section>
+
+  </aside>
+</div>
+{{end}}

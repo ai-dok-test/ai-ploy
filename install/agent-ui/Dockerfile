@@ -35,11 +35,13 @@ RUN apk add --no-cache git ca-certificates jq curl \
         /workspace \
         /home/opencode/.local/share/opencode \
         /home/opencode/.config/opencode \
+        /home/opencode/.config/git \
         /home/opencode/.config/aiploy \
  && chown -R opencode:opencode \
         /workspace \
         /home/opencode/.local \
-        /home/opencode/.config
+        /home/opencode/.config \
+        /home/opencode/.config/git
 
 COPY --from=opencode /usr/local/bin/opencode /usr/local/bin/opencode
 

@@ -6,8 +6,12 @@
 #   2. OMOS (oh-my-opencode-slim)
 #   3. Provider-Auth (Import, danach vernichtet)
 #   4. mTLS-Enrollment (der private Schlüssel entsteht im Container)
-#   5. MCP-Registrierung
-#   6. Server
+#   5. Server
+#
+# Der MCP-Server 'aiploy' wird NICHT global registriert (ADR 0005): eine
+# Sitzung ohne Projekt-Bezug darf kein Token haben. Der MCP-Server kommt
+# aus dem Projekt-Verzeichnis (/workspace/<project>/opencode.json) und
+# traegt dort seinen eigenen projekt-gebundenen Token.
 #
 # POSIX sh (Alpine/busybox ash) — keine Bashisms.
 set -eu
@@ -60,7 +64,7 @@ export XDG_CACHE_HOME="$HOME/.cache"
 # an ("EROFS: read-only file system, mkdir '/home/opencode/.local/state'").
 export XDG_STATE_HOME="$HOME/.local/share/opencode/state"
 export BUN_INSTALL_CACHE_DIR=/tmp/bun-cache
-for d in "$HOME/.cache" "$HOME/.local/share/opencode" "$HOME/.config/opencode" "$AI_STATE_DIR" "$XDG_STATE_HOME" /tmp/bun-cache; do
+for d in "$HOME/.cache" "$HOME/.local/share/opencode" "$HOME/.config/opencode" "$HOME/.config/git" "$AI_STATE_DIR" "$XDG_STATE_HOME" /tmp/bun-cache; do
   if ! mkdir -p "$d" 2>/dev/null; then
     warn "das Verzeichnis $d konnte nicht angelegt werden (Volume oder Rechte)"
   fi
@@ -192,38 +196,13 @@ if [ -f "${AI_CFG%.json}.crt" ] && [ -f "${AI_CFG%.json}.key" ]; then
   fi
 fi
 
-# --- Git-Zugang des Agenten (§4.4) ---
-if [ -f "$AI_DIR/git_key" ]; then
-  GIT_SSH_COMMAND="ssh -i $AI_DIR/git_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
-  export GIT_SSH_COMMAND
-  log "Git-SSH-Key aktiviert"
-fi
-if [ -f "$AI_DIR/git_token" ]; then
-  # Credential-Store im beschreibbaren Daten-Volume (das Secrets-Volume
-  # ist read-only); der Token steht nie in argv.
-  if { printf 'https://x-access-token:'; tr -d '\n' < "$AI_DIR/git_token"; printf '@github.com\n'; } \
-       > "$AI_STATE_DIR/git-credentials" 2>/dev/null; then
-    chmod 600 "$AI_STATE_DIR/git-credentials" 2>/dev/null || true
-    export GIT_CONFIG_COUNT=1
-    export GIT_CONFIG_KEY_0=credential.helper
-    export GIT_CONFIG_VALUE_0="store --file=$AI_STATE_DIR/git-credentials"
-    log "Git-Token aktiviert"
-  else
-    warn "der Git-Token konnte nicht in den Credential-Store geschrieben werden"
-  fi
-fi
+# --- Git-Zugang des Agenten ---
+# Der Zugang kommt NICHT mehr von Hand gestellten Zugangsdaten: die
+# Plattform schreibt den Credential-Helper der GitHub-App in das
+# Git-Konfigurations-Verzeichnis des Containers ($HOME/.config/git) —
+# git liest $HOME/.config/git/config von selbst. Es gibt hier nichts zu
+# aktivieren (ADR 0005: keine Zugangsdaten von Hand).
 
-# --- 5. MCP ---
-MCP_OUT=$(mktemp /tmp/agent-ui-mcp.XXXXXX)
-if opencode mcp add --global aiploy -- /usr/local/bin/aiploy mcp > "$MCP_OUT" 2>&1; then
-  log "MCP-Server 'aiploy' registriert"
-elif grep -qi "already exists" "$MCP_OUT"; then
-  log "MCP-Server 'aiploy' ist bereits registriert"
-else
-  warn "die MCP-Registrierung ist fehlgeschlagen (manuell: opencode mcp add --global aiploy -- /usr/local/bin/aiploy mcp)"
-fi
-rm -f "$MCP_OUT"
-
-# --- 6. Server ---
+# --- 5. Server ---
 log "OpenCode-Server startet (0.0.0.0:4096)"
 exec opencode serve --hostname 0.0.0.0 --port 4096

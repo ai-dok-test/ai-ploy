@@ -19,6 +19,10 @@ Base URL: `https://api.<domain>/v1` · Authentication: `Authorization: Bearer ai
 - The dashboard and its API extensions (settings with the guarded switch, production,
   attached hosts, platform logs, metrics) are specified in `docs/spec/07-dashboard.md`
   — implemented on 2026-12-22 (Phase D).
+- The agent cockpit (the agent interface embedded in the dashboard, the repository state
+  and the write credential for the agent) is specified in `docs/spec/08-agent-cockpit.md`
+  — a confirmed decision of 2026-12-25, **implemented on 2026-12-25**. It adds the
+  endpoints of §Agent cockpit below and changes nothing of the existing ones.
 - **Production is operator only.** Agents (global and project-scoped) have no access to
   a production environment: every route answers `403 forbidden` and production is
   omitted from every list. Nothing else changes for dev, preview and beta.
@@ -225,6 +229,18 @@ no stored installation (audit `github_installation.auto`; a failed resolution is
 fatal — the project stays on the deploy-key path).
 
 Audit: `github_app.set/delete`, `github_installation.set/delete`. New error codes: `github_app_missing` (409), `github_unavailable` (502). `GET /projects/{p}` gains `github_installation` (number or null). Projects with an installation fetch through an installation token (RS256 App JWT → `POST /app/installations/{id}/access_tokens`, `contents: read`, cached and refreshed five minutes before expiry); git receives it only through `GIT_CONFIG_COUNT/KEY/VALUE` with `http.<origin>/.extraheader` (`Authorization: Basic base64(x-access-token:…)`) — no token in argv, files or logs. SSH and non-GitHub remotes keep the deploy key. `github_api_url` (default `https://api.github.com`, env `AIPLOY_GITHUB_API_URL`) points at the API; plain http is accepted only for loopback hosts.
+
+### Agent cockpit (phase F)
+
+| Method | Path | Permission | Purpose |
+|---|---|---|---|
+| `GET` | `/projects/{p}/github/repo` | `agent` for its own project; `operator` | The state of the repository (branches, tags, commits, open pull requests), computed by the platform with its own installation token |
+| `POST` | `/projects/{p}/github/credential` | `operator`; the agent token of the project itself | Mints the write credential: an installation token with `contents: write`, limited to the one repository of the project |
+| `POST` | `/projects/{p}/agent-token` | `operator` | Creates (or reuses) the project-scoped token of the agent and writes the configuration of the directory into the container |
+| `GET` | `/projects/{p}/agent` | `operator` | The state of the agent interface: the sessions, the directory, the token state, the GitHub connection |
+| `POST` | `/projects/{p}/agent/session` | `operator` | Starts a session in the directory of the project (the directory is bound in the body) |
+
+The contract is in `docs/spec/08-agent-cockpit.md` (§4). The write credential is never persisted: it lives in the memory of the platform until it expires and reaches the git process of the agent through the credential helper of the container. The answer of `POST /projects/{p}/agent-token` carries the secret of the token in the field `token` **only in the moment of the creation** — a reused token is not shown again (the field is then absent); the dashboard shows only the id of the token, the secret never reaches a page. Audit: `read.github_repo.get`, `github_credential.mint`, `agent_token.create` / `agent_token.reuse`, `read.agent_state.get`, `agent_session.create`. New error codes: `github_repo_not_supported` (404), `github_write_scope_missing` (409), `agent_not_configured` (409), `agent_ui_unavailable` (502).
 
 ### Backups (beta)
 

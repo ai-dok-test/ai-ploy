@@ -113,7 +113,7 @@ AIPLOY_BINARY=dist-release/aiployd-amd64 bash install/install-host.sh --domain t
 | CA | `https://ca.<domain>/root.crt` | root CA of the platform |
 | API | `https://api.<domain>/v1` | agent API |
 | Dashboard | `https://ai-ploy.<domain>` | operator panel (one account) |
-| Agent-UI | `https://opencode.<domain>` | web UI of the agent (optional, behind the gate) |
+| Agent-Cockpit | `https://ai-ploy.<domain>/agent/` | web UI of the agent, embedded in the dashboard (optional) |
 
 Each environment is a docker-compose stack from the repository (`compose.yaml` plus
 `aiploy.yaml` for web service, port and health check).
@@ -143,10 +143,12 @@ up in one step (token + enrollment token together, `aiploy mtls enroll` unchange
 for machines).
 
 **v0.6.0 adds the agent-UI** (plan `docs/plan/agent-ui.md`, ADR 0004): OpenCode +
-OMOS run as a container on the hosting host, `https://opencode.<domain>` serves the
-web UI, and a gate in front of it asks for password + TOTP (the operator account of
-the dashboard, with its own session scope and its own lockout). The access of the
-agent itself stays the API — token **and** mTLS client certificate, no SSH, no
+OMOS run as a container on the hosting host; in v0.6.0 a gate with password +
+TOTP stood in front of the web UI (the operator account of the dashboard, with
+its own session scope and its own lockout) under its own address
+`opencode.<domain>` — **both are gone since 2026-12-25**: the interface hangs
+in the dashboard now (ADR 0005). The access of the agent itself stays the
+API — token **and** mTLS client certificate, no SSH, no
 Docker socket, no host filesystem. The container is hardened (uid 1000, read-only
 root filesystem, no capabilities, no host path), published on the loopback only and
 reaches the host over exactly one firewall exception
@@ -184,13 +186,15 @@ production (403, invisible). Details:
 ## Agent-UI (optional)
 
 The web UI of the agent — OpenCode + OMOS — can run as a **container on the
-hosting host** and be operated from the browser. The agent-UI is an *optional
-add-on*: the existing agent machine stays and keeps working, and the whole
-feature is switched off with an empty `agent_ui_listen`.
+hosting host** and be operated from the browser. Since 2026-12-25 the interface
+is **embedded in the dashboard**: it is served under
+`https://ai-ploy.<domain>/agent/` and hangs on the session of the operator. The
+agent-UI is an *optional add-on*: the existing agent machine stays and keeps
+working, and the platform works exactly as before without the container.
 
 | What | Where |
 |---|---|
-| Web UI | `https://opencode.<domain>` — behind the gate: password + TOTP (the operator account of the dashboard, but with an own session scope and an own lockout) |
+| Web UI | `https://ai-ploy.<domain>/agent/` — embedded in the dashboard, on the session of the operator (password + TOTP, the account of the dashboard) |
 | Access of the agent itself | unchanged: `https://api.<domain>/v1` with token **and** mTLS client certificate — no SSH, no Docker socket, no host filesystem |
 
 ```bash
@@ -210,11 +214,10 @@ host path), is published on the loopback only and reaches the host over
 exactly one firewall exception (`10.99.0.0/24 → host:443`). The OpenCode
 password never reaches the browser — Caddy injects it.
 
-The installer also writes the three start-up keys of `aiployd`
-(`agent_ui_listen`, `agent_ui_upstream`, `agent_ui_host`) into the
-configuration of the daemon — the default is empty, so an update of `aiployd`
-alone never creates a new public hostname. After the installation `aiployd`
-and Caddy have to be restarted (the environment of Caddy is read at the
+The installer writes **no start-up key** of `aiployd` any more — the two keys of
+the cockpit (`agent_ui_container`, `agent_ui_env_file`) carry their defaults, so an
+update of `aiployd` alone never creates a new public hostname. After the installation
+`aiployd` and Caddy have to be restarted (the environment of Caddy is read at the
 start, a reload does not re-read it). The agent network must also be part of
 `mtls_enroll_cidrs`, otherwise the enrollment of the client certificate
 inside the container is refused.
@@ -224,6 +227,13 @@ on the host that holds the CA, the master key, the deploy keys and the
 production containers. Details: `docs/plan/agent-ui.md`,
 `docs/adr/0004-agent-ui-container.md`, `docs/spec/06-sicherheit.md` (T13),
 runbook section "Agent-UI".
+
+**Implemented on 2026-12-25:** the agent interface has moved into the dashboard
+(the project page embeds it, the own address and the own gate of the agent-UI are
+gone) and the platform hands the agent a short-lived, repository-scoped GitHub
+credential instead of the operator staging one by hand. The live check on the host
+is still pending. Details: `docs/intent/agent-cockpit.md`,
+`docs/spec/08-agent-cockpit.md`, `docs/adr/0005-agent-cockpit-dashboard.md`.
 
 ## Security in brief
 
@@ -259,8 +269,10 @@ Details: `docs/spec/06-sicherheit.md`, `docs/plan/phaseC.md`.
 | Document | Content |
 |---|---|
 | [`docs/intent/ai-ploy.md`](docs/intent/ai-ploy.md) | Confirmed intent and v1 scope |
+| [`docs/intent/agent-cockpit.md`](docs/intent/agent-cockpit.md) | Confirmed intent of the agent cockpit |
 | [`docs/adr/0001-plattform-basis.md`](docs/adr/0001-plattform-basis.md) | Architecture decision (in-house build instead of Dokploy) |
-| [`docs/spec/`](docs/spec/) | System, agent API, data model, deployments, installer, security, dashboard |
+| [`docs/adr/0005-agent-cockpit-dashboard.md`](docs/adr/0005-agent-cockpit-dashboard.md) | The agent interface moves into the dashboard |
+| [`docs/spec/`](docs/spec/) | System, agent API, data model, deployments, installer, security, dashboard, agent cockpit |
 | [`docs/plan/umsetzungsplan.md`](docs/plan/umsetzungsplan.md) | Phase plan |
 | [`docs/plan/phase0.md`](docs/plan/phase0.md) | Spike results (S1/S1b/S2) |
 | [`docs/plan/phase1-fortschritt.md`](docs/plan/phase1-fortschritt.md) | Build progress phases 1–5 with evidence |
@@ -268,7 +280,7 @@ Details: `docs/spec/06-sicherheit.md`, `docs/plan/phaseC.md`.
 | [`docs/plan/fehlende-features.md`](docs/plan/fehlende-features.md) | Still missing features and their status (P0–P3) |
 | [`docs/plan/phaseC.md`](docs/plan/phaseC.md) | Phase C: hardening, validator in Go, mTLS — spikes, decisions, results |
 | [`docs/plan/phaseD.md`](docs/plan/phaseD.md) | Phase D: dashboard, production, settings, attached hosts — spikes, decisions, results |
-| [`docs/plan/agent-ui.md`](docs/plan/agent-ui.md) | Agent-UI: OpenCode + OMOS als Container auf dem Hosting-Host, `opencode.<domain>` mit Passwort + TOTP |
+| [`docs/plan/agent-ui.md`](docs/plan/agent-ui.md) | Agent-UI: OpenCode + OMOS als Container auf dem Hosting-Host (Plan, ADR 0004) |
 | [`docs/adr/0002-rootless-docker.md`](docs/adr/0002-rootless-docker.md) | Decision: rootless Docker evaluated, not adopted |
 | [`docs/adr/0004-agent-ui-container.md`](docs/adr/0004-agent-ui-container.md) | Decision: the agent-UI as a container on the hosting host (variant A) |
 | [`docs/runbook.md`](docs/runbook.md) | Operations: backup, rotation, incident response |

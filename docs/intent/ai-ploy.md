@@ -12,6 +12,7 @@ A self-hosted hosting platform through which AI coding agents independently crea
 
 You as operator and reviewer. The agents are the operators; humans do not click.
 One exception since 2026-12-22: the operator works in the dashboard (`intent/dashboard.md`) — projects, environments, credentials, production, hosts. **The exception is real since Phase D (implemented 2026-12-22):** the dashboard runs under `ai-ploy.<domain>` with one operator account.
+A second exception since 2026-12-25 (**implemented on 2026-12-25**): the operator also starts and steers the agent sessions from the dashboard (`intent/agent-cockpit.md`).
 
 ## Why now
 
@@ -68,7 +69,7 @@ Ladder: dev → preview → beta → production. The higher the stage, the less 
 
 ## Decisions
 
-- GitHub is the source for code, branches, and tags; the hosting host reads via read-only deploy key or — since phase C6 — via a GitHub App installation token (`contents: read`).
+- GitHub is the source for code, branches, and tags; the hosting host reads via read-only deploy key or — since phase C6 — via a GitHub App installation token (`contents: read`). **Since 2026-12-25 (implemented on 2026-12-25):** the agent receives a short-lived, repository-scoped write credential (`contents: write`, one repository) from the platform instead of a hand-staged token, and the repository state is served read-only by the platform (`intent/agent-cockpit.md`).
 - preview and beta run via reconciliation (polling): the hosting host compares the desired state (HEAD of `main` or newest beta tag) with the actual state and deploys on drift. The agent may trigger "check now" but may not determine what runs there.
 - dev is triggered explicitly by the agent, with the branch of its choice. v1 has one dev environment per project (last call wins); per-branch environments with TTL are a later extension.
 - Channels are defined via tag patterns, not via the GitHub release object. Which beta tag is the newest is decided by the date, not by Semver sorting.

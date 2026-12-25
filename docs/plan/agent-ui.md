@@ -8,6 +8,11 @@ Basis: `docs/intent/ai-ploy.md`, `docs/spec/01-systemarchitektur.md`, `docs/spec
 **Status:** Plan, nichts implementiert. Kein Release veröffentlicht. Der Operator gibt das
 Go-ahead für die Umsetzung.
 
+**Superseded in part (2026-12-25, ADR 0005):** die Oberfläche wandert ins Dashboard
+(`docs/spec/08-agent-cockpit.md`) — die eigene Adresse `opencode.<domain>`, das eigene
+Gate und die drei Start-up-Keys `agent_ui_listen`, `agent_ui_upstream`, `agent_ui_host`
+entfallen. Der Container, die Härtung, das Netz und die Firewall-Ausnahme bleiben.
+
 **Start einer neuen Session:** Dieses Dokument ist der Auftrag. Lies zuerst §2 (Entscheidungen),
 §3 (Sicherheitsmodell) und §13 (Ausführungsreihenfolge). Jeder Pass endet mit
 `go vet ./... && go test ./...` (Exit 0), einem Live-Check auf `test-03`, einem Commit und einer

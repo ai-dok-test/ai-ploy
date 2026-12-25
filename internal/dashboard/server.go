@@ -36,7 +36,12 @@ import (
 
 // Security headers (spec 07 §7.1, design review "Pages"). The CSP is exact —
 // the design review pinned it; a test compares it byte for byte.
-const CSPHeader = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://github.com; connect-src 'self'"
+//
+// The frame-src 'self' is the frame of the agent cockpit (spec 08 §3.2): the
+// embedded interface of the agent needs it — with default-src 'none' the
+// browser blocks the frame. frame-ancestors 'none' stays: the dashboard
+// itself is not embedded anywhere.
+const CSPHeader = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://github.com; connect-src 'self'; frame-src 'self'"
 
 // Limits (spec 07 §7.1, §10).
 const (
@@ -218,6 +223,7 @@ func NewServer(cfg Config) (*Server, error) {
 	RegisterProductionPages(s)
 	RegisterTokenPages(s)
 	RegisterGitHubAppPages(s)
+	RegisterAgentPages(s)
 	RegisterSettingsPages(s)
 	RegisterLogPages(s)
 	RegisterAuditPages(s)
@@ -239,7 +245,8 @@ func (s *Server) origin() string { return "https://ai-ploy." + s.cfg.Domain }
 
 // publicPath reports whether the path is reachable without a session.
 func publicPath(p string) bool {
-	return p == "/login" || p == "/setup" || p == "/login/totp" || p == "/login/totp-setup" || strings.HasPrefix(p, "/static/")
+	return p == "/login" || p == "/setup" || p == "/login/totp" || p == "/login/totp-setup" ||
+		strings.HasPrefix(p, "/static/") || p == agentAuthPath
 }
 
 // authFormPath reports whether the path belongs to the pre-session forms

@@ -10,6 +10,12 @@ for app id and private key works (`PUT /v1/github-app`). Where this
 specification extends the REST API, it uses the base URL, authentication, error format
 and audit log of spec 02. The dashboard itself is reachable at `https://ai-ploy.<domain>`.
 
+**Amendment of 2026-12-25 (implemented):** the agent interface moves into this
+dashboard — the page `/projects/{p}/agent` embeds it, and the address `opencode.<domain>`
+with its own gate disappears. See `docs/spec/08-agent-cockpit.md` and
+`docs/adr/0005-agent-cockpit-dashboard.md`. This specification keeps its force for
+everything else; the CSP of §7.1 gains `frame-src 'self'` (spec 08 §3.2).
+
 ## 1. Basic rules
 
 - **One operator, one account.** The dashboard has exactly one account (username and
@@ -100,6 +106,7 @@ for the local host only.
 | `/projects/{p}` | Project form (repository, default branch, compose path), deploy key, GitHub connection, registry credentials, build secrets | Save (§4.2), verify repository, connect and disconnect GitHub, maintain credentials, delete project | |
 | `/projects/{p}/environments/{env}` | Status, deployments, logs, secrets, access protection, backups (beta, production) | Create environment, deploy, cancel, rollback, trigger, destroy, set secrets, access mode, create and restore backup, download logs | |
 | `/projects/{p}/production` | Current release, newest stable tag, list of stable tags, backups | Create production, **promote** a tag, rollback, backups (§4.3) | |
+| `/projects/{p}/agent` | The embedded interface of the agent (the OpenCode interface in an iframe under `/agent/`), beside it a server-rendered sidebar: the state of the project, the URL, the running deployment, the stable tags with the one to promote, the sessions of the project, the GitHub connection | Start a session, set the agent up (the token and the configuration of the directory), trigger a reconciliation (preview, beta), promote a stable tag, disconnect GitHub (spec 08) | |
 | `/tokens`, `/mtls` | API tokens, enrollment tokens, client certificates; bundled agent setup (token + enrollment token in one step) | Create, revoke, mint (as spec 02); bundled setup shows both secrets once with a ready installer setup file | |
 | `/github-app` | Status of the GitHub App, registration, installation hint | Register (§4.8), enter app id and key, remove | yes |
 | `/settings` | Platform settings, grouped: runtime, reachability (TLS, exposure, mTLS), read-only startup settings | Save runtime settings (§4.1), start a guarded switch, confirm or revert on `/settings/pending` | yes |
@@ -113,6 +120,10 @@ for the local host only.
   destroying beta or production and deleting a project require typing the name.
 - Pages poll status (deployments, pending switch) every 2–5 s over JSON endpoints of the
   dashboard; no page reloads by itself.
+- The page of the agent polls its own JSON endpoint (`/hosts/{id}/json/projects/{p}/agent`);
+  the frame carries the session of the page as its source (`/agent/?session=ses_…`).
+  The promotion of a stable tag stays a click of the operator — the agent tags, the
+  operator promotes (spec 08 §2.3).
 - Language of the surface: German (the only user); identifiers, codes and API names stay
   as in the API.
 - Technology: server-rendered HTML from Go (`html/template`, assets embedded in the
@@ -562,7 +573,7 @@ Lockout and the dashboard's own rate limit answer `429 rate_limited`.
 |---|---|
 | Session theft | `HttpOnly`, `Secure`, `SameSite=Lax`, `__Host-` prefix; only the SHA-256 of the session id is stored; idle and absolute timeout; "log out everywhere" |
 | CSRF | Token per session for every state-changing request plus `Origin` check (`Origin: null` is a foreign Origin); a `Referer` of exactly this origin is accepted when a browser sends no `Origin` at all; `Referrer-Policy: same-origin` — never `no-referrer`: by the Fetch Standard a browser then sends `Origin: null` on every form POST, which locked real browsers out of the login (operator report of 2026-12-23) |
-| XSS through logs or names | `html/template` auto-escaping everywhere; log output only in `<pre>`; `Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://github.com`; no inline script or style |
+| XSS through logs or names | `html/template` auto-escaping everywhere; log output only in `<pre>`; `Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://github.com; connect-src 'self'; frame-src 'self'`; no inline script or style. `frame-src 'self'` is required by the embedded agent interface — with `default-src 'none'` the browser blocks the frame (spec 08 §3.2) |
 | Clickjacking | `frame-ancestors 'none'` and `X-Frame-Options: DENY` |
 | Brute force | argon2id, account lockout, per-IP limit on `/login` and `/setup` |
 | Claiming the first run | Setup only with a one-time code from the host; no code is valid twice |

@@ -18,16 +18,18 @@ Git, gh, Docker CLI optional            Docker Engine + Compose v2 + BuildKit
 
 No SSH, no Docker socket, no host shell access for the agent machine. The hosting host is the only place that starts containers.
 
-A third variant is optional and exists since 2026-12-24: the agent (OpenCode + OMOS) can run **as a container on the hosting host** and be operated from the browser under `https://opencode.<domain>` (ADR 0004, `docs/plan/agent-ui.md`). It does not change the channel between the agent machine and the platform — the access of the agent itself stays the API (token **and** mTLS client certificate) — but it collapses the machine boundary between the agent and the host: the guarantee "no host access" is then no longer **impossible by construction**, but **per configuration** (no Docker socket, no host path, a hardened container, exactly one firewall exception; spec 06 T13).
+A third variant is optional and exists since 2026-12-24: the agent (OpenCode + OMOS) can run **as a container on the hosting host** and be operated from the browser (ADR 0004, `docs/plan/agent-ui.md`). Since 2026-12-25 its interface is embedded in the dashboard under `/agent/` and hangs on the dashboard session (ADR 0005). It does not change the channel between the agent machine and the platform — the access of the agent itself stays the API (token **and** mTLS client certificate) — but it collapses the machine boundary between the agent and the host: the guarantee "no host access" is then no longer **impossible by construction**, but **per configuration** (no Docker socket, no host path, a hardened container, exactly one firewall exception; spec 06 T13).
+
+**Implemented on 2026-12-25:** the address `opencode.<domain>` and the gate in front of it are gone — the interface is served under `/agent/` on the dashboard host and hangs on the dashboard session, and the platform hands the agent a short-lived, repository-scoped GitHub credential (ADR 0005, `docs/spec/08-agent-cockpit.md`, spec 06 T14). The container, its hardening, its network and the single firewall exception stay as they are.
 
 ```
 Third variant — the agent as a container on the hosting host (optional)
 
 Hosting machine
 ──────────────────────────────────────────────────────────────────────────────
-Caddy :80/:443 ──► opencode.<domain>
-                     ├──► gate       127.0.0.1:8083   password + TOTP
-                     └──► container  127.0.0.1:4097   OpenCode + OMOS
+Caddy :80/:443 ──► ai-ploy.<domain>
+                     ├──► dashboard  127.0.0.1:8082   password + TOTP
+                     └──► /agent/*   127.0.0.1:4097   OpenCode + OMOS
                         own network 10.99.0.0/24, uid 1000, no Docker socket,
                         no host path, cap_drop ALL, read_only
 ```
@@ -86,13 +88,13 @@ Configuration in `~/.config/aiploy/config.json` (mode 0600): API URL, token, CA 
 
 ### OpenCode container — agent-UI (optional)
 
-A third variant of the agent, added on 2026-12-24 (ADR 0004): OpenCode + OMOS + the `aiploy` client in one Docker container on the hosting host, published on `127.0.0.1:4097` only and operated from the browser under `https://opencode.<domain>`.
+A third variant of the agent, added on 2026-12-24 (ADR 0004): OpenCode + OMOS + the `aiploy` client in one Docker container on the hosting host, published on `127.0.0.1:4097` only and operated from the browser — since 2026-12-25 embedded in the dashboard under `https://ai-ploy.<domain>/agent/` (ADR 0005).
 
 - Own bridge network `10.99.0.0/24` (outside the pinned pool `172.16.0.0/12`), `user: "1000:1000"`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, limits for processes, memory and CPU; four named volumes (the secrets volume read-only). No Docker socket, no host path, no privileged mode, no host namespaces.
-- In front of it a gate (`internal/agentui`): password + TOTP, own session scope (`agentui`), own cookies, own in-memory lockout. Caddy asks it via `forward_auth` before every request and injects the Basic header of the OpenCode server — the browser never sees it.
+- In front of it the **dashboard** (since 2026-12-25, ADR 0005): the own gate of ADR 0004 (`internal/agentui` — password + TOTP, own session scope, own cookies, own in-memory lockout) is gone, the interface hangs on the session of the dashboard (one operator account, password + TOTP). Caddy injects the Basic header of the OpenCode server from its environment — the browser never sees it.
 - The access of the agent itself stays the API (`https://api.<domain>/v1` with token **and** client certificate). The private client key is created inside the container (mTLS enrollment) and never leaves it.
 - Exactly one network exception: `10.99.0.0/24 → host:443` (chain `AIPLOY-AGENT`). The LAN, the cloud metadata and foreign container networks stay blocked.
-- Switched off with an empty `agent_ui_listen` — the **default is empty**: the agent-UI is only on when `install/install-agent-ui.sh` writes the key into the configuration of `aiployd` (an update of `aiployd` alone must not create a new public hostname). The values are `agent_ui_listen` (`127.0.0.1:8083`), `agent_ui_upstream` (`127.0.0.1:4097`, the published port of the container) and `agent_ui_host` (`opencode.<domain>`).
+- Two start-up keys name the container and the file with the Basic header: `agent_ui_container` (default `aiploy-agent-ui`) and `agent_ui_env_file` (default `/etc/aiploy/agent-ui.env`). The upstream `127.0.0.1:4097` is a constant of the render, not a setting. The agent-UI is only on when its container runs — an update of `aiployd` alone creates no new public hostname.
 
 ## State on the hosting host
 
@@ -151,7 +153,7 @@ internal/api/           HTTP handlers, authentication, permissions, rate limits
 internal/store/         SQLite access and migrations
 internal/deploy/        Git, Compose policy, override, build, start, health, rollback
 internal/proxy/         Generate and load Caddy JSON
-internal/agentui/       Gate in front of the agent-UI web UI (password + TOTP)
+internal/agentcockpit/     The OpenCode server of the agent container, the directories of the projects
 internal/reconcile/     Desired-actual reconciliation for preview and beta
 internal/secrets/       Encryption and env files
 internal/backup/        restic for beta volumes

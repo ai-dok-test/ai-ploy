@@ -23,6 +23,7 @@ services:
       - aiploy-agent-ui-data:/home/opencode/.local/share/opencode   # DB + Sessions
       - aiploy-agent-ui-config:/home/opencode/.config/opencode      # opencode.json, OMOS, Skills
       - aiploy-agent-ui-work:/workspace                            # Repos des Agenten
+      - aiploy-agent-ui-git:/home/opencode/.config/git             # Git-Konfiguration (Credential-Helper der Plattform)
       - aiploy-agent-ui-secrets:/home/opencode/.config/aiploy:ro    # config.json, ca.crt (nur lesbar)
     networks:
       - agent
@@ -50,4 +51,5 @@ volumes:
   aiploy-agent-ui-data:
   aiploy-agent-ui-config:
   aiploy-agent-ui-work:
+  aiploy-agent-ui-git:
   aiploy-agent-ui-secrets:

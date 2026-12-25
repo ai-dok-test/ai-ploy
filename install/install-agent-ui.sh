@@ -26,8 +26,10 @@
 #                          OpenCode credential store; '-' reads the JSON from
 #                          stdin (default: $AIPLOY_PROVIDER_AUTH)
 #   --preset NAME          OMOS preset (default: openai)
-#   --git-ssh-key PATH     SSH key of the agent (read-only in the container)
-#   --git-token TOKEN      alternative to the SSH key
+#   --git-ssh-key PATH     IGNORIERT (kein Ersatz): der GitHub-Zugang des
+#                          Agenten kommt aus der GitHub-App der Plattform
+#                          (das Dashboard konfiguriert sie)
+#   --git-token TOKEN      IGNORIERT (kein Ersatz), siehe --git-ssh-key
 #   --release URL          base URL of the SIGNED release (required)
 #   --binary PATH          local aiploy client (instead of the release asset)
 #   --verify-only          verify the signed release only, change nothing
@@ -86,6 +88,15 @@ log()  { printf '\n== %s\n' "$*"; }
 info() { printf '   %s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
 die()  { printf 'FEHLER: %s\n' "$*" >&2; exit 1; }
+
+# --git-ssh-key/--git-token haben keine Bedeutung mehr (ADR 0005): der
+# GitHub-Zugang des Agenten kommt aus der GitHub-App der Plattform, die
+# im Dashboard konfiguriert wird. Die Optionen werden angenommen (alte
+# Aufrufe sollen nicht brechen), aber ignoriert — es gibt keinen Ersatz.
+# Der Wert wird nirgends ausgegeben (ein Token darf nicht im Log stehen).
+if [ -n "$GIT_SSH_KEY" ] || [ -n "$GIT_TOKEN" ]; then
+  warn "--git-ssh-key/--git-token werden ignoriert — der GitHub-Zugang des Agenten kommt jetzt aus der GitHub-App der Plattform (im Dashboard konfigurieren); fuer diese Optionen gibt es keinen Ersatz."
+fi
 # Das Verzeichnis dieses Skripts (die Firewall liegt neben ihm im Release).
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo .)"
 
@@ -312,7 +323,9 @@ if [ "$DRY_RUN" = 1 ]; then
   info "8. docker compose up -d → Netz aiploy-agent-ui mit Subnetz $AGENT_SUBNET"
   info "9. Readiness: GET http://$LISTEN_ADDR/api/info mit Basic-Auth (max. 60 s)"
   info "10. $CONF_FILE schreiben (0600 root): subnet=$AGENT_SUBNET, enabled=1"
-  info "11. URL: https://opencode.<domain> — Caddy-Drop-in $CADDY_DROPIN prüfen"
+  info "11. Caddy neu starten (EnvironmentFile $ENV_FILE) und aiployd neu starten — Caddy-Drop-in $CADDY_DROPIN prüfen"
+  info "12. Persistierte Caddy-Konfiguration prüfen: sie muss 'handle_path /agent/*' tragen"
+  info "13. URL: https://ai-ploy.$DOMAIN/agent/ — die WebUI hängt an der Sitzung des Dashboards"
   echo
   echo "[dry-run] nichts geändert."
   exit 0
@@ -434,16 +447,12 @@ if [ -n "$PROVIDER_AUTH" ]; then
   info "provider credentials staged for the container"
 fi
 
-# Git-Zugang des Agenten (§4.4): SSH-Key oder Token.
-if [ -n "$GIT_SSH_KEY" ]; then
-  [ -f "$GIT_SSH_KEY" ] || die "--git-ssh-key is not a file: $GIT_SSH_KEY"
-  install -m 0600 "$GIT_SSH_KEY" "$SECRETS_DIR/git_key"
-  info "git SSH key staged for the container"
-fi
-if [ -n "$GIT_TOKEN" ]; then
-  (umask 077; printf '%s' "$GIT_TOKEN" > "$SECRETS_DIR/git_token")
-  info "git token staged for the container"
-fi
+# Git-Zugang des Agenten: es gibt keinen mehr von Hand (ADR 0005). Die
+# GitHub-App der Plattform liefert den Zugang — der Credential-Helper
+# steht in $HOME/.config/git/config im Container (Volume
+# aiploy-agent-ui-git) und wird von der Plattform geschrieben. Der
+# Installer stellt deshalb keine SSH-Keys und keine Tokens mehr bereit;
+# --git-ssh-key/--git-token werden oben nur mit einer Warnung quittiert.
 
 # Alles im Secrets-Verzeichnis gehört uid 1000 (dem Container-Benutzer).
 chown -R 1000 "$SECRETS_DIR"
@@ -477,36 +486,21 @@ chmod 0600 "$ENV_FILE"
 info "$ENV_FILE written (0600 root): OPENCODE_PASSWORD, AIPLOY_AGENTUI_BASIC, AIPLOY_PRESET=$PRESET"
 unset PW BASIC EXISTING_PW
 
-# --- aiployd-Konfiguration: das Gate muss laufen ---
-# Die drei Start-up-Keys der Agent-UI stehen in /etc/aiploy/config.yaml.
-# Sie fehlen in einer frischen Installation (der Default ist "aus": ein
-# Upgrade von aiployd darf keine neue oeffentliche Hostname erzeugen).
-# Ein vorhandener Wert wird NICHT ueberschrieben — der Operator hat ihn
-# bewusst gesetzt; der Installer meldet einen Widerspruch und bricht ab.
+# --- aiployd-Konfiguration ---
+# Die Agent-UI hat keinen eigenen Listener mehr: das Gate und die drei
+# Start-up-Keys (agent_ui_listen, agent_ui_upstream, agent_ui_host) sind
+# weg (ADR 0005) — die WebUI haengt unter /agent/ am Dashboard-Host,
+# geschuetzt durch die Sitzung des Dashboards. Der Installer schreibt
+# darum keine Start-up-Keys mehr; er liest aus der Konfiguration nur den
+# Pfad der persistierten Caddy-Konfiguration (fuer die Pruefung der
+# Route) und die Enrollment-CIDRs.
 log "aiployd-Konfiguration"
 AIPLOYD_CONFIG=/etc/aiploy/config.yaml
-GATE_LISTEN=127.0.0.1:8083
-UPSTREAM=127.0.0.1:4097
-AGENT_HOST="opencode.${DOMAIN}"
 [ -f "$AIPLOYD_CONFIG" ] || die "the aiployd configuration $AIPLOYD_CONFIG is missing — the agent-UI installer runs on an installed hosting host"
-aiploy_set_config() { # aiploy_set_config KEY VALUE
-  local key="$1" want="$2" have
-  have=$(sed -n "s/^[[:space:]]*${key}:[[:space:]]*//p" "$AIPLOYD_CONFIG" | head -n 1 | sed 's/[[:space:]]*$//')
-  if [ -n "$have" ]; then
-    if [ "$have" = "$want" ]; then
-      info "$key: $have (unveraendert)"
-    else
-      die "$key steht in $AIPLOYD_CONFIG auf '$have', der Installer braucht '$want' — bitte den Wert anpassen und den Installer erneut laufen lassen"
-    fi
-    return 0
-  fi
-  printf '%s: %s\n' "$key" "$want" >> "$AIPLOYD_CONFIG"
-  info "$key: $want (in $AIPLOYD_CONFIG ergaenzt)"
-}
-aiploy_set_config agent_ui_listen "$GATE_LISTEN"
-aiploy_set_config agent_ui_upstream "$UPSTREAM"
-aiploy_set_config agent_ui_host "$AGENT_HOST"
-info "aiployd neu starten, damit das Gate und die Route aktiv werden: systemctl restart aiployd"
+# Der Pfad, an dem aiployd die gerenderte Caddy-Konfiguration ablegt
+# (caddy_config_path; Default: /var/lib/aiploy/caddy/Caddyfile).
+CADDYFILE=$(sed -n 's/^[[:space:]]*caddy_config_path:[[:space:]]*//p' "$AIPLOYD_CONFIG" | head -n 1 | sed -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//')
+[ -n "$CADDYFILE" ] || CADDYFILE=/var/lib/aiploy/caddy/Caddyfile
 
 # Der Enrollment-Host laesst nur die CIDRs aus mtls_enroll_cidrs zu. Das
 # Agent-Netz muss dort enthalten sein, sonst bleibt der Client token-only
@@ -524,7 +518,7 @@ esac
 log "Marker-Datei"
 case "$API_HOST" in
   api.*) ;;
-  *) warn "the API host '$API_HOST' does not follow the api.<domain> scheme — the agent-ui host must match aiployd's agent_ui_host setting" ;;
+  *) warn "the API host '$API_HOST' does not follow the api.<domain> scheme — the platform hosts (api./enroll./ca.) are derived from it and must match the aiployd configuration" ;;
 esac
 (umask 077; {
   printf '# Agent-UI marker file: the firewall chain AIPLOY-AGENT exists only while this file is present and enabled.\n'
@@ -585,7 +579,7 @@ OVERRIDE_FILE="$COMPOSE_DIR/compose.override.yaml"
   printf 'services:\n'
   printf '  opencode:\n'
   printf '    extra_hosts:\n'
-  for h in "api.$DOMAIN" "enroll.$DOMAIN" "ca.$DOMAIN" "$AGENT_HOST"; do
+  for h in "api.$DOMAIN" "enroll.$DOMAIN" "ca.$DOMAIN"; do
     printf '      - "%s:%s"\n' "$h" "$AGENT_GATEWAY"
   done
 } > "$OVERRIDE_FILE"
@@ -719,37 +713,47 @@ else
   warn "kein systemctl — der Caddy-Neustart (fuer die EnvironmentFile) muss von Hand erfolgen"
 fi
 
-# --- aiployd neu starten: das Gate und die Route ---
-# Die drei Keys stehen jetzt in der Konfiguration, aber aiployd liest sie
-# nur beim Start. Ohne den Neustart gibt es kein Gate und keine Route —
-# die WebUI waere nicht erreichbar.
+# --- aiployd neu starten: die Route der WebUI ---
+# aiployd rendert beim Start die Caddy-Konfiguration neu: die WebUI
+# haengt danach unter /agent/ am Dashboard-Host (handle_path /agent/*).
+# Ohne den Neustart traegt die persistierte Konfiguration die Route
+# nicht — die WebUI waere nicht erreichbar.
 log "aiployd"
 # Achtung: kein 'grep -q' in einer Pipeline — bei 'set -o pipefail' bricht
 # grep nach dem Treffer ab, das SIGPIPE macht die Pipeline fehlgeschlagen
 # und die Unit wuerde nicht erkannt.
 if command -v systemctl >/dev/null 2>&1 && [ "$(systemctl list-unit-files 2>/dev/null | grep -c '^aiployd\.service')" -gt 0 ]; then
   if systemctl restart aiployd >/dev/null 2>&1; then
-    info "aiployd neu gestartet (Gate und Route aktiv)"
+    info "aiployd neu gestartet (die Route der WebUI ist aktiv)"
   else
-    warn "aiployd konnte nicht neu gestartet werden — bitte 'systemctl restart aiployd' von Hand, sonst gibt es kein Gate und keine Route"
+    warn "aiployd konnte nicht neu gestartet werden — bitte 'systemctl restart aiployd' von Hand, sonst traegt die Caddy-Konfiguration die Route nicht"
   fi
-  # Das Gate muss antworten (die Anmeldeseite).
+else
+  warn "kein aiployd.service gefunden — bitte 'systemctl restart aiployd' von Hand (die Route der WebUI wird beim Start gerendert)"
+fi
+
+# --- Die persistierte Caddy-Konfiguration muss die Route tragen ---
+# Die WebUI haengt unter /agent/ am Dashboard-Host; die gerenderte
+# Konfiguration muss den Block 'handle_path /agent/*' enthalten. Der
+# Pfad kommt aus der aiployd-Konfiguration (caddy_config_path) — ist
+# die Datei nicht auffindbar, ist das eine Warnung und kein Fehler.
+if [ -f "$CADDYFILE" ]; then
   i=0
   while [ "$i" -lt 20 ]; do
-    if curl -fsS --max-time 2 -o /dev/null "http://$GATE_LISTEN/__aiploy/login" 2>/dev/null; then
-      info "das Gate antwortet auf http://$GATE_LISTEN/__aiploy/login"
+    if grep -Fq 'handle_path /agent/*' "$CADDYFILE"; then
+      info "die persistierte Caddy-Konfiguration $CADDYFILE traegt die Route 'handle_path /agent/*'"
       break
     fi
     sleep 1
     i=$((i + 1))
   done
-  [ "$i" -lt 20 ] || warn "das Gate antwortet nicht — bitte 'journalctl -u aiployd' pruefen"
+  [ "$i" -lt 20 ] || warn "die persistierte Caddy-Konfiguration $CADDYFILE traegt die Route 'handle_path /agent/*' NICHT — bitte 'journalctl -u aiployd' pruefen und aiployd neu starten"
 else
-  warn "kein aiployd.service gefunden — bitte 'systemctl restart aiployd' von Hand (das Gate und die Route sind Start-up-Einstellungen)"
+  warn "die persistierte Caddy-Konfiguration $CADDYFILE wurde nicht gefunden — die Route 'handle_path /agent/*' konnte nicht geprueft werden (bitte 'journalctl -u aiployd' pruefen)"
 fi
 
 echo
 echo "Done. Die Agent-UI ist erreichbar unter:"
-echo "   https://opencode.$DOMAIN"
-echo "   (Caddy injiziert den Basic-Header; der Browser kennt nur das TOTP-Gate)"
+echo "   https://ai-ploy.$DOMAIN/agent/"
+echo "   (Caddy injiziert den Basic-Header; die WebUI haengt an der Sitzung des Dashboards)"
 echo "   Firewall-Ausnahme: subnet=$AGENT_SUBNET (aktiviert über $CONF_FILE)"

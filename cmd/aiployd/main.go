@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	"aiploy/internal/agentui"
+	"aiploy/internal/agentcockpit"
 	"aiploy/internal/api"
 	"aiploy/internal/config"
 	"aiploy/internal/dashboard"
@@ -206,19 +206,19 @@ func main() {
 			log.Fatalf("mTLS is enabled (%s) but the persisted Caddyfile does not enforce it: %v — refusing to start with an API that is reachable without client certificates.", mgr.Cfg().MTLSMode, err)
 		}
 	}
-	// The agent-UI (docs/plan/agent-ui.md §6.2): the gate in front of the
-	// OpenCode container is a password + TOTP gate, not a client
-	// certificate. Its block must exist as soon as the gate is switched
-	// on — and it must not demand a client certificate (that would lock
-	// the operator out of the sign-in). The check runs independently of
-	// the mTLS mode.
-	if cfg.AgentUIEnabled() {
+	// The agent cockpit (spec 08 §3.1): the OpenCode server of the agent
+	// container is served under /agent/ on the dashboard host. The block
+	// must exist as soon as the dashboard is switched on — and it must not
+	// demand a client certificate (that would lock the operator out of the
+	// sign-in: the embedded interface hangs on the session of the
+	// dashboard). The check runs independently of the mTLS mode.
+	if cfg.DashboardListen != "" {
 		data, rerr := os.ReadFile(mgr.Cfg().CaddyConfigPath)
 		if rerr != nil {
-			log.Fatalf("the agent-UI is enabled but the persisted Caddyfile is not readable: %v", rerr)
+			log.Fatalf("the dashboard is enabled but the persisted Caddyfile is not readable: %v", rerr)
 		}
-		if err := proxy.VerifyAgentUIRendered(string(data), mgr.Cfg()); err != nil {
-			log.Fatalf("the agent-UI is enabled but the persisted Caddyfile does not enforce it: %v — refusing to start with a web UI that is reachable without the gate.", err)
+		if err := proxy.VerifyAgentRouteRendered(string(data), mgr.Cfg()); err != nil {
+			log.Fatalf("the dashboard is enabled but the persisted Caddyfile does not carry the cockpit route: %v — refusing to start with an agent interface that is not reachable under /agent/.", err)
 		}
 	}
 
@@ -266,6 +266,17 @@ func main() {
 	})
 	srv := api.NewServer(cfg, st, mgr)
 	srv.UseSettings(set)
+	// The agent cockpit (spec 08): the manager of the OpenCode server of
+	// the agent container. It talks to the server over the loopback of the
+	// host and writes the configuration of the project directories into
+	// the container. It needs no listener and no goroutine of its own: the
+	// interface is served by Caddy under /agent/ on the dashboard host.
+	cockpit := agentcockpit.New(agentcockpit.Config{
+		Domain:    cfg.Domain,
+		Container: cfg.AgentUIContainer(),
+		BasicFile: cfg.AgentUIEnvFile(),
+	})
+	srv.UseAgentCockpit(cockpit)
 	srv.DashboardAccountStatus(accounts.Exists)
 	// Attached hosts (phase D, spec 07 §4.7): wired before the first
 	// Handler() call (the routes exist only with a manager); the check
@@ -307,41 +318,6 @@ func main() {
 			log.Printf("dashboard listener on %s (domain %s)", cfg.DashboardListen, cfg.Domain)
 			if err := dashHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Printf("warn: dashboard listener failed: %v", err)
-			}
-		}()
-	}
-
-	// The gate of the agent-UI (docs/plan/agent-ui.md §6.3): the sign-in
-	// (password + TOTP) in front of the web UI of the OpenCode container.
-	// It uses the operator account of the dashboard, but its own instance
-	// with the scope "agentui": its own in-memory lockout (a brute-force
-	// attack against the gate never locks the dashboard account) and its
-	// own session population (a cookie of one side is not a session of the
-	// other). An empty agent_ui_listen switches the whole agent-UI off.
-	if cfg.AgentUIEnabled() {
-		gate, gerr := agentui.New(agentui.Config{
-			Domain:   cfg.Domain,
-			Host:     cfg.AgentUIHostname(),
-			Accounts: dashboard.NewScoped(st, store.SessionScopeAgentUI),
-			Audit: func(action string, status int, ip string) {
-				id := ""
-				if full, terr := st.DashboardToken(); terr == nil {
-					if tok, ok := st.TokenByFull(full); ok {
-						id = tok.ID
-					}
-				}
-				st.Audit(id, action, "agent_ui", status, ip)
-			},
-		})
-		if gerr != nil {
-			log.Fatalf("agent-ui gate: %v", gerr)
-		}
-		gateHTTP := &http.Server{Addr: cfg.AgentUIListen, Handler: gate.Handler(),
-			ReadTimeout: 30 * time.Second, WriteTimeout: 120 * time.Second}
-		go func() {
-			log.Printf("agent-ui gate on %s (host %s, upstream %s)", cfg.AgentUIListen, cfg.AgentUIHostname(), cfg.AgentUIUpstream)
-			if err := gateHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				log.Printf("warn: agent-ui gate failed: %v", err)
 			}
 		}()
 	}
