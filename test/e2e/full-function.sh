@@ -246,9 +246,13 @@ fi
 
 echo "== Destroy-Rechte"
 api DELETE /projects/fulltest3/environments/beta "$AGENT"; expect "$CODE" 403 "agent must not destroy beta"
-api POST /projects "$AGENT" '{"name":"wegdamit","repo_url":"/srv/aiploy-test/shop"}' >/dev/null
-api DELETE /projects/wegdamit "$AGENT"; expect "$CODE" 200 "delete project (without beta)"
-api GET /projects/wegdamit; expect "$CODE" 404 "project after deletion 404"
+# Der Name muss neu sein: ein weich geloeschtes Projekt behaelt seinen Namen
+# (das Projekt gibt es in der Liste nicht mehr, der Name bleibt belegt) —
+# das Loeschen eines nicht vorhandenen Projekts antwortet 404.
+WEGNAME="wegdamit-$(date +%s)"
+api POST /projects "$AGENT" "{\"name\":\"$WEGNAME\",\"repo_url\":\"/srv/aiploy-test/shop\"}" >/dev/null
+api DELETE "/projects/$WEGNAME" "$AGENT"; expect "$CODE" 200 "delete project (without beta)"
+api GET "/projects/$WEGNAME"; expect "$CODE" 404 "project after deletion 404"
 
 echo "== Audit"
 api GET /audit "$OPER"; expect "$CODE" 200 "read audit"

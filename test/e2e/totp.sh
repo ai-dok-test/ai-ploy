@@ -62,6 +62,20 @@ o = d[-1] & 0x0F
 print("%06d" % ((int.from_bytes(d[o:o+4], "big") & 0x7FFFFFFF) % 1000000))
 PYEOF
 }
+totp_secret(){ # $1 = page file -> prints the base32 seed of the enrollment
+  # The seed is read from the page, not from a fixed markup: the layout of
+  # the enrollment page may change (the label and the value may stand in
+  # different elements), the seed is always the same value. The otpauth URI
+  # is the first source (it carries the seed), the labelled value the second.
+  python3 - "$1" <<'PYEOF'
+import re, sys
+h = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"otpauth://[^\"'\s<>]*secret=([A-Z2-7]{16,})", h)
+if not m:
+    m = re.search(r"Schlüssel \(Base32\).{0,300}?<strong>\s*([A-Z2-7]{16,})\s*</strong>", h, re.S)
+print(m.group(1) if m else "")
+PYEOF
+}
 wait_fresh_minute(){ # stay clear of the per-minute login limit spillover
   local s=$(date +%S)
   [ "$s" -gt 45 ] && sleep $((62 - s))
@@ -85,7 +99,7 @@ C=$(req -o "$D/page" -w '%{http_code} %{redirect_url}' -X POST -H "Origin: $BASE
 case "$C" in *"/login/totp-setup"*) ok "setup lands on TOTP enrollment ($C)" ;; *) bad "setup redirect (got $C)" ;; esac
 grep -q "__Host-aiploy_session" "$J" && bad "session cookie issued before TOTP enrollment" || ok "no session before TOTP enrollment"
 req -o "$D/page" "$BASE/login/totp-setup"
-SEC=$(sed -n 's/.*Schlüssel (Base32): <strong>\([^<]*\)<\/strong>.*/\1/p' "$D/page" | head -1)
+SEC=$(totp_secret "$D/page")
 [ -n "$SEC" ] && ok "base32 secret shown once at enrollment" || bad "no secret on the enrollment page"
 grep -q "otpauth://totp/aiploy:$USER_NAME" "$D/page" && ok "otpauth URI shown" || bad "otpauth URI missing"
 TOTP_CODE=$(totp_code "$SEC")
@@ -143,7 +157,7 @@ C=$(req -o /dev/null -w '%{http_code} %{redirect_url}' -X POST -H "Origin: $BASE
   --data-urlencode "username=$USER_NAME" --data-urlencode "password=$PW" "$BASE/setup")
 case "$C" in *"/login/totp-setup"*) ok "recovery setup enrolls again (old seed cleared)" ;; *) bad "recovery redirect (got $C)" ;; esac
 req -o "$D/page" "$BASE/login/totp-setup"
-SEC2=$(sed -n 's/.*Schlüssel (Base32): <strong>\([^<]*\)<\/strong>.*/\1/p' "$D/page" | head -1)
+SEC2=$(totp_secret "$D/page")
 [ -n "$SEC2" ] && [ "$SEC2" != "$SEC" ] && ok "new secret after recovery" || bad "secret unchanged after recovery"
 C=$(req -o /dev/null -w '%{http_code} %{redirect_url}' -X POST -H "Origin: $BASE" \
   --data-urlencode "_csrf=$(csrfc __Host-aiploy_csrf_totp_setup)" --data-urlencode "code=$(totp_code "$SEC2")" "$BASE/login/totp-setup")

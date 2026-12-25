@@ -70,6 +70,20 @@ for s in (step, step + 1, step - 1):
     break
 PYEOF
 }
+totp_secret(){ # $1 = page file -> prints the base32 seed of the enrollment
+  # The seed is read from the page, not from a fixed markup: the layout of
+  # the enrollment page may change (the label and the value may stand in
+  # different elements), the seed is always the same value. The otpauth URI
+  # is the first source (it carries the seed), the labelled value the second.
+  python3 - "$1" <<'PYEOF'
+import re, sys
+h = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"otpauth://[^\"'\s<>]*secret=([A-Z2-7]{16,})", h)
+if not m:
+    m = re.search(r"Schlüssel \(Base32\).{0,300}?<strong>\s*([A-Z2-7]{16,})\s*</strong>", h, re.S)
+print(m.group(1) if m else "")
+PYEOF
+}
 finish_totp(){ # $1 = redirect target of the password step -> prints "code redirect_url" of the TOTP step
   local url=$1 sec="" c code try
   # $url is the absolute redirect_url (https://ai-ploy.<domain>/login/totp...)
@@ -80,7 +94,7 @@ finish_totp(){ # $1 = redirect target of the password step -> prints "code redir
   esac
   case "$url" in
     *totp-setup*)
-      sec=$(sed -n 's/.*Schlüssel (Base32): <strong>\([^<]*\)<\/strong>.*/\1/p' "$D/page" | head -1)
+      sec=$(totp_secret "$D/page")
       [ -n "$sec" ] && printf '%s' "$sec" > "$D/totp-secret"
       ;;
   esac
@@ -210,7 +224,7 @@ if [ -z "$PROJ" ]; then
   bad "kein Projekt fuer den Marker-Test (der Secret-Leck-Test pruefte nichts)"
 fi
 ENVS=""
-[ -n "$PROJ" ] && ENVS=$(curl -sS -H "Authorization: Bearer $OPER" "$API/projects/$PROJ" | python3 -c "import json,sys; print(' '.join(e['env'] for e in json.load(sys.stdin)['project']['environments'])))")
+[ -n "$PROJ" ] && ENVS=$(curl -sS -H "Authorization: Bearer $OPER" "$API/projects/$PROJ" | python3 -c "import json,sys; print(' '.join(e['env'] for e in json.load(sys.stdin)['project']['environments']))")
 # Der Marker wird gesetzt und danach nachgelesen: die API gibt nur die
 # NAMEN der Geheimnisse zurueck, der gesetzte NAME beweist aber, dass der
 # Schreibpfad gearbeitet hat (vorher konnte der Marker nie gesetzt
