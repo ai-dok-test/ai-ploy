@@ -291,7 +291,14 @@ func (m *Manager) ensureCheckoutCtx(ctx context.Context, project, kind, branch, 
 	lock.Lock()
 	defer lock.Unlock()
 	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
-		if out, err := runCmdC(ctx, gitEnv, dir, "git", "fetch", "origin", "--tags", "--prune"); err != nil {
+		// The tags of the origin are the truth — they select the beta and
+		// the production version (spec 04, "Fetch": the checkout is brought
+		// to the state of the ref). A tag that was moved in the origin must
+		// therefore be updated in the checkout: without the force git
+		// refuses it ("would clobber existing tag"), the fetch fails and
+		// the environment stays broken with "repo_unreadable" until
+		// somebody deletes the checkout.
+		if out, err := runCmdC(ctx, gitEnv, dir, "git", "fetch", "origin", "--prune", "--force", "+refs/tags/*:refs/tags/*"); err != nil {
 			return fmt.Errorf("git fetch: %v\n%s", err, tailLines(out, 20))
 		}
 		// Explicitly update branches (fetch without a ref does this for remote tracking).
