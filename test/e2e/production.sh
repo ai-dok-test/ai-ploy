@@ -83,9 +83,19 @@ prod_content(){ # Inhalt der Production-URL über HTTPS (Platform-CA, --resolve)
   curl -fsS --max-time 15 --cacert "$CA" --resolve "$PROJ.$DOMAIN:443:127.0.0.1" "https://$PROJ.$DOMAIN/" 2>/dev/null || echo FETCH-FAIL
 }
 prod_worker(){ # Container des worker-Service (Named Volume) im base-Projekt ODER im
-  # aktiven Blue-Green-Slot (nach einem Restore stellt der Redeploy in einem Slot bereit)
-  docker ps --format '{{.ID}} {{.Label "com.docker.compose.project"}} {{.Label "com.docker.compose.service"}}' 2>/dev/null \
-    | awk -v p="aiploy-$PROJ-production" -v s=worker '$2==p || $2==p"-a" || $2==p"-b" {if ($3==s) {print $1; exit}}'
+  # aktiven Blue-Green-Slot (nach einem Restore stellt der Redeploy in einem Slot bereit).
+  # Der Restore stellt den Stack neu auf: der Container ist in diesem Moment
+  # nicht da — die Abfrage wartet, bis er laeuft (sonst meldete der Test
+  # einen falschen Fehler).
+  local i out
+  for i in $(seq 1 30); do
+    out=$(docker ps --format '{{.ID}} {{.Label "com.docker.compose.project"}} {{.Label "com.docker.compose.service"}}' 2>/dev/null \
+      | awk -v p="aiploy-$PROJ-production" -v s=worker '$2==p || $2==p"-a" || $2==p"-b" {if ($3==s) {print $1; exit}}')
+    if [ -n "$out" ]; then echo "$out"; return 0; fi
+    sleep 2
+  done
+  echo ""
+  return 1
 }
 
 # A previous run leaves project prodshop behind (deleted names stay

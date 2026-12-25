@@ -56,43 +56,48 @@ echo "== Agent must not choose a ref in preview"
 CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$H" -H 'Content-Type: application/json' -d '{"ref":"feature/x"}' "$API/projects/p7shop/environments/preview/deployments")
 [ "$CODE" = 409 ] && ok "fremder Ref abgelehnt (409)" || bad "fremder Ref code=$CODE (erwartet 409)"
 
-echo "== Defekten Commit auf main pushen -> Auto-Rollback erwartet"
+echo "== Defekten Commit auf main pushen -> der gute Stand muss weiterlaufen"
 printf '\nRUN exit 1\n' >> Dockerfile
 git add -A; git commit -qm "break build"
-# warte auf ein fehlgeschlagenes Deployment und danach einen erfolgreichen Rollback
-DEADLINE=$((SECONDS+180)); SEEN_FAIL=0; SEEN_RB=0
+# Der fehlschlagene Build darf den guten Stand nicht zerstoeren: in einer
+# Blue-Green-Umgebung bleibt der alte Slot aktiv (kein Rollback-Deployment),
+# im In-Place-Betrieb rollt die Plattform auf den letzten guten Stand
+# zurueck. Der Test prueft das ERGEBNIS (der gute Stand laeuft), nicht den
+# Mechanismus.
+DEADLINE=$((SECONDS+180)); SEEN_FAIL=0; GOOD_RUNNING=0
 while [ $SECONDS -lt $DEADLINE ]; do
   DEP=$(api GET /projects/p7shop/environments/preview/deployments)
   if printf '%s' "$DEP" | grep -q '"code": "build_failed"\|"code": *"build_failed"\|build_failed'; then SEEN_FAIL=1; fi
-  # alternative detection via python
-  if python3 -c "
-import json,sys
-d=json.loads(sys.argv[1])
-ds=d.get('deployments') or d.get('deployment') or []
-if isinstance(ds,dict): ds=[ds]
-states=[x.get('state') for x in ds]
-srcs=[x.get('source') for x in ds]
-ok_rb=any(s=='succeeded' and src=='rollback' for s,src in zip(states,srcs))
-print('RB_OK' if ok_rb else '')
-" "$DEP" | grep -q RB_OK; then
-    SEEN_RB=1
-    # The environment status can lag the deployment status briefly: wait until ready.
-    RB_OK=0; RBDL=$((SECONDS+60))
-    while [ $SECONDS -lt $RBDL ]; do
-      read -r SST SSHA <<< "$(api GET /projects/p7shop/environments/preview | env_state)"
-      if [ "$SST" = ready ] && [ "$SSHA" = "$SHA1" ]; then RB_OK=1; break; fi
-      sleep 3
-    done
-    if [ "$RB_OK" = 1 ]; then ok "Auto-Rollback: preview wieder auf gutem Stand ${SHA1:0:8}"; else bad "Auto-Rollback Zustand: $SST $SSHA"; fi
-    break
+  # Erst wenn der fehlerhafte Commit gescheitert ist, zaehlt der Zustand:
+  # vorher laeuft der gute Stand noch (die Umgebung ist auf dem alten SHA
+  # "ready") und der Test waere zu frueh weiter.
+  if [ "$SEEN_FAIL" = 1 ]; then
+    read -r SST SSHA <<< "$(api GET /projects/p7shop/environments/preview | env_state)"
+    if [ "$SST" = ready ] && [ "$SSHA" = "$SHA1" ]; then
+      GOOD_RUNNING=1
+      break
+    fi
   fi
   sleep 5
 done
 [ "$SEEN_FAIL" = 1 ] && ok "fehlgeschlagenes Deployment sichtbar" || bad "kein fehlgeschlagenes Deployment gesehen"
-# Der Rollback muss gesehen worden sein: ohne diese Zeile endete die
-# Schleife nach 180 s ohne eine Fehlermeldung — der Test meldete Erfolg,
-# obwohl der Auto-Rollback nie stattgefunden hatte.
-[ "$SEEN_RB" = 1 ] && ok "Auto-Rollback als Deployment gesehen" || bad "kein Auto-Rollback gesehen (die Schleife endete nach 180 s)"
+# Der gute Stand muss weiterlaufen: ohne diese Zeile endete die Schleife nach
+# 180 s ohne eine Fehlermeldung — der Test meldete Erfolg, obwohl der
+# fehlerhafte Commit die Umgebung zerstoert hatte.
+if [ "$GOOD_RUNNING" = 1 ]; then
+  ok "der gute Stand laeuft weiter (preview ready auf ${SSHA:0:8})"
+else
+  bad "der gute Stand laeuft nicht (Zustand $SST $SSHA)"
+fi
+# Ein Rollback-Deployment ist nur im In-Place-Betrieb zu erwarten: in einer
+# Blue-Green-Umgebung bleibt der alte Slot aktiv (der Kommentar im Code:
+# "No automatic rollback: the old slot is the last good state"). Seine
+# Anwesenheit wird gemeldet, aber nicht verlangt.
+if printf '%s' "$(api GET /projects/p7shop/environments/preview/deployments)" | grep -q '"source": *"rollback"'; then
+  echo "   ein Rollback-Deployment wurde gesehen (In-Place)"
+else
+  echo "   kein Rollback-Deployment: der alte Slot bleibt aktiv (Blue-Green)"
+fi
 
 echo "== Fix auf main -> preview zieht nach"
 git checkout -q HEAD~1 -- Dockerfile

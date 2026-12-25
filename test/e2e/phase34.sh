@@ -43,6 +43,18 @@ wait_state(){ # $1 env $2 wanted $3 timeout
 }
 wait_state beta ready 120 && ok "beta ready" || bad "beta not ready"
 
+# wait_worker: the container of the worker service of the beta stack (the
+# restore replaces the stack — the container is not there for a moment).
+wait_worker(){
+  local i w
+  for i in $(seq 1 30); do
+    w=$(docker ps -q --filter label=com.docker.compose.project=aiploy-p9shop-beta --filter label=com.docker.compose.service=worker | head -1)
+    if [ -n "$w" ]; then echo "$w"; return 0; fi
+    sleep 2
+  done
+  echo ""
+  return 1
+}
 WORKER=$(docker ps -q --filter label=com.docker.compose.project=aiploy-p9shop-beta --filter label=com.docker.compose.service=worker | head -1)
 echo "   worker=$WORKER"
 docker exec "$WORKER" sh -c 'echo MARKER1 > /state/marker'
@@ -64,7 +76,10 @@ echo "== Restore als operator"
 CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $OPER" -H 'Content-Type: application/json' -d '{}' "$API/projects/p9shop/environments/beta/backups/$BID/restore")
 [ "$CODE" = 202 ] && ok "Restore angenommen (202)" || bad "Restore code=$CODE"
 wait_state beta ready 150 && ok "beta ready after restore" || bad "beta not ready after restore"
-WORKER=$(docker ps -q --filter label=com.docker.compose.project=aiploy-p9shop-beta --filter label=com.docker.compose.service=worker | head -1)
+# Der Restore stellt den Stack neu auf: der Worker-Container ist in diesem
+# Moment nicht da (die Abfrage lief vorher ins Leere und meldete einen
+# falschen Fehler). Die Abfrage wartet, bis der Container laeuft.
+WORKER=$(wait_worker)
 MARKER=$(docker exec "$WORKER" cat /state/marker 2>/dev/null || echo "?")
 [ "$MARKER" = MARKER1 ] && ok "Marker nach Restore = MARKER1" || bad "Marker nach Restore = $MARKER"
 
