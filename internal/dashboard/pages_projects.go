@@ -645,7 +645,10 @@ func actionCreateProject(cx *Context) (string, error) {
 type regRow struct{ Host, Username string }
 
 type projectPage struct {
-	Host, Base, Path                          string
+	Host, Base, Path string
+	// AgentPath is the page of the agent cockpit (spec 08 §2.3): the
+	// embedded interface of the agent beside the state of the project.
+	AgentPath                                 string
 	Name, RepoURL, DefaultBranch, ComposePath string
 	State, StateClass                         string
 	DeployKey                                 string
@@ -689,7 +692,8 @@ func pageProject(w http.ResponseWriter, r *http.Request, cx *Context) (any, erro
 	ap := pr.Project
 	p := projectPage{
 		Host: host, Base: hostPath(host), Path: projectPath(host, name),
-		Name: ap.Name, RepoURL: ap.RepoURL, DefaultBranch: ap.DefaultBranch,
+		AgentPath: projectPath(host, name) + "/agent",
+		Name:      ap.Name, RepoURL: ap.RepoURL, DefaultBranch: ap.DefaultBranch,
 		ComposePath: ap.ComposePath, State: ap.State, StateClass: stateClass(ap.State),
 		GHAppLink: host == "local",
 		GHLocal:   host == "local",

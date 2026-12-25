@@ -150,6 +150,22 @@ func TestCockpitPageWithoutTheContainer(t *testing.T) {
 	}
 }
 
+// The project page links to the cockpit: the operator has to be able to
+// find the chat (the live run on test-03 showed the page without a link).
+func TestProjectPageLinksToTheCockpit(t *testing.T) {
+	env, _ := newCockpitEnv(t)
+	code, _, body := env.c.get("/hosts/local/projects/shop", nil)
+	if code != 200 {
+		t.Fatalf("project page code=%d", code)
+	}
+	if !strings.Contains(body, "/hosts/local/projects/shop/agent") {
+		t.Error("die Projektseite verweist nicht auf das Cockpit")
+	}
+	if !strings.Contains(body, "zum Agenten") {
+		t.Error("die Projektseite verweist nicht auf das Cockpit")
+	}
+}
+
 // The forward_auth endpoint of Caddy answers the question of the session:
 // 204 with a session, a redirect to the sign-in without one.
 func TestCockpitAgentAuth(t *testing.T) {

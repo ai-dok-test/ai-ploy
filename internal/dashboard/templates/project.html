@@ -3,7 +3,7 @@
 {{$tab := .Tab}}{{if not $tab}}{{$tab = "uebersicht"}}{{end}}
 {{if not (or (eq $tab "uebersicht") (eq $tab "registry") (eq $tab "secrets") (eq $tab "aktionen"))}}{{$tab = "uebersicht"}}{{end}}
 <h1>Projekt {{.Data.Name}}</h1>
-<p class="muted">Host {{.HostID}} · <a href="{{.Data.Base}}">zur Übersicht</a></p>
+<p class="muted">Host {{.HostID}} · <a href="{{.Data.Base}}">zur Übersicht</a> · <a href="{{.Data.AgentPath}}">zum Agenten</a></p>
 
 <div class="tabs">
   <div class="tablist" role="tablist" aria-label="Projekt">
